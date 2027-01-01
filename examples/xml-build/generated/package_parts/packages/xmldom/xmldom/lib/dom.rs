@@ -164,6 +164,16 @@ impl Handle<SharedDict2TsrObject> {
     }
 }
 
+impl Handle<SharedDict2TsrObject> {
+    pub fn get(&self, key: &[u16]) -> Option<Option<Option<Vec<u16>>>> {
+        self.with(|o| o.ref_entries().get(key))
+    }
+
+    pub fn has(&self, key: &[u16], inherited_names: bool) -> bool {
+        self.with(|o| o.ref_entries().has(key, inherited_names))
+    }
+}
+
 impl __tsr_object::Object for SharedDict2TsrObject {}
 /// A handle to one dictionary: each clone of it is the same dictionary.
 pub type SharedDict1 = Handle<SharedDict1TsrObject>;
@@ -190,6 +200,16 @@ impl Handle<SharedDict1TsrObject> {
     /// A new shared dictionary of `entries`.
     pub fn of(entries: Dict<Option<Node>>) -> Self {
         Self::new(SharedDict1TsrObject::SharedDict1 { entries })
+    }
+}
+
+impl Handle<SharedDict1TsrObject> {
+    pub fn get(&self, key: &[u16]) -> Option<Option<Node>> {
+        self.with(|o| o.ref_entries().get(key))
+    }
+
+    pub fn has(&self, key: &[u16], inherited_names: bool) -> bool {
+        self.with(|o| o.ref_entries().has(key, inherited_names))
     }
 }
 
@@ -3352,36 +3372,29 @@ pub(super) fn u_nnm_bucket(
     namespace_uri: &Option<Vec<u16>>,
     create: bool,
 ) -> Option<SharedDict1> {
-    if !namespace_uri
-        .as_deref()
-        .is_some_and(|text| !text.is_empty())
-    {
+    let Some(namespace_uri) = namespace_uri
+        .as_ref()
+        .filter(|namespace_uri| !namespace_uri.is_empty())
+    else {
         return Some(map.no_ns_index());
-    }
-    let mut bucket: Option<SharedDict1> = __tsr_object::operand(
-        namespace_uri
-            .as_ref()
-            .expect("value is not undefined")
-            .as_slice(),
-        |__tsr_key| map.with(|o| o.ref_ns_index().get(__tsr_key)),
-    )
-    .flatten();
+    };
+    let mut bucket: Option<SharedDict1> =
+        __tsr_object::operand(namespace_uri.as_slice(), |__tsr_key| {
+            map.with(|o| o.ref_ns_index().get(__tsr_key))
+        })
+        .flatten();
     if !bucket.is_some() && create {
         {
-            let arg0 = namespace_uri.clone().expect("value is not undefined");
+            let arg0 = namespace_uri.clone();
             let arg1 = Some(shared_dict1_new(&Dict::<Option<Node>>::from_entries(
                 Vec::new(),
             )));
             map.with_mut(|o| o.mut_ns_index().set(arg0, arg1))
         };
         bucket = Some(
-            __tsr_object::operand(
-                namespace_uri
-                    .as_ref()
-                    .expect("value is not undefined")
-                    .as_slice(),
-                |__tsr_key| map.with(|o| o.ref_ns_index().get(__tsr_key)),
-            )
+            __tsr_object::operand(namespace_uri.as_slice(), |__tsr_key| {
+                map.with(|o| o.ref_ns_index().get(__tsr_key))
+            })
             .flatten()
             .expect("value is not undefined"),
         );
@@ -3395,57 +3408,30 @@ pub(super) fn u_nnm_index_find(
     local_name: &Option<Option<Vec<u16>>>,
 ) -> Option<Node> {
     let bucket: Option<SharedDict1> = u_nnm_bucket(map, namespace_uri, false);
-    let found: Option<Node> = if bucket.is_some() {
+    let found: Option<Node> = if let Some(bucket) = &bucket {
         __tsr_object::operand(
-            ({
-                let byte_optional = local_name.as_ref().map(|chain1| {
-                    let byte_optional = chain1.clone();
-                    match byte_optional {
-                        Some(byte_value) => byte_value,
-                        None => js!("null").to_vec(),
-                    }
-                });
-                match byte_optional {
-                    Some(byte_value) => byte_value,
-                    None => js!("undefined").to_vec(),
-                }
-            })
-            .as_slice(),
-            |__tsr_key| {
-                bucket
-                    .as_ref()
-                    .expect("value is not undefined")
-                    .with(|o| o.ref_entries().get(__tsr_key))
-            },
+            local_name
+                .as_ref()
+                .map(|chain1| chain1.clone().unwrap_or_else(|| js!("null").to_vec()))
+                .unwrap_or_else(|| js!("undefined").to_vec())
+                .as_slice(),
+            |__tsr_key| bucket.get(__tsr_key),
         )
         .flatten()
     } else {
         None
     };
-    if found.is_some() {
-        Some(found.clone().expect("value is not undefined"))
-    } else {
-        None
-    }
+    found.clone()
 }
 
 pub(super) fn u_nnm_index_add(map: &NamedNodeMap, attr: &Node) {
     {
         let __tsr_object =
             u_nnm_bucket(map, &attr.namespace_uri(), true).expect("value is not undefined");
-        let arg0 = {
-            let byte_optional = attr.local_name().map(|chain2| {
-                let byte_optional = chain2;
-                match byte_optional {
-                    Some(byte_value) => byte_value,
-                    None => js!("null").to_vec(),
-                }
-            });
-            match byte_optional {
-                Some(byte_value) => byte_value,
-                None => js!("undefined").to_vec(),
-            }
-        };
+        let arg0 = attr
+            .local_name()
+            .map(|chain2| chain2.unwrap_or_else(|| js!("null").to_vec()))
+            .unwrap_or_else(|| js!("undefined").to_vec());
         let arg1 = Some(attr.clone());
         __tsr_object.with_mut(|o| o.mut_entries().set(arg0, arg1))
     };
@@ -3457,10 +3443,9 @@ pub(super) fn u_add_named_node(
     new_attr: &Node,
     old_attr: Option<Node>,
 ) {
-    if old_attr.is_some() {
+    if let Some(old_attr) = &old_attr {
         {
-            let arg0 = u_find_node_index(list, old_attr.as_ref().expect("value is not undefined"))
-                .expect("value is not undefined");
+            let arg0 = u_find_node_index(list, old_attr).expect("value is not undefined");
             let arg1 = Some(new_attr.clone());
             list.with_mut(|o| {
                 o.mut_tsr_index()
@@ -3477,33 +3462,21 @@ pub(super) fn u_add_named_node(
             })
         };
         list.with_mut(|o| {
-            *o.mut_length() += 1.0;
+            *o.mut_length() += 1_f64;
         });
     }
     // Keep the membership index in sync with the ordered list. On replacement
     // `oldAttr` shares `newAttr`'s (namespace, localName) key, so this overwrites
     // its entry; on append it adds a new one.
     u_nnm_index_add(list, new_attr);
-    if el.is_some() {
-        new_attr.set_owner_element(Some(Some(el.clone().expect("value is not undefined"))));
-        let doc: Option<Node> = el
-            .as_ref()
-            .expect("value is not undefined")
-            .owner_document();
-        if doc.is_some() {
-            if old_attr.is_some() {
-                u_on_remove_attribute(
-                    doc.as_ref().expect("value is not undefined"),
-                    el.as_ref().expect("value is not undefined"),
-                    old_attr.as_ref().expect("value is not undefined"),
-                    (),
-                );
+    if let Some(el) = &el {
+        new_attr.set_owner_element(Some(Some(el.clone())));
+        let doc: Option<Node> = el.owner_document();
+        if let Some(doc) = &doc {
+            if let Some(old_attr) = &old_attr {
+                u_on_remove_attribute(doc, el, old_attr, ());
             }
-            u_on_add_attribute(
-                doc.as_ref().expect("value is not undefined"),
-                el.as_ref().expect("value is not undefined"),
-                new_attr,
-            );
+            u_on_add_attribute(doc, el, new_attr);
         }
     }
 }
@@ -3556,15 +3529,11 @@ pub(super) fn dom_implementation_create_document(
                 .expect("value is not undefined"),
         )?;
     }
-    if qualified_name
-        .as_deref()
-        .is_some_and(|text| !text.is_empty())
+    if let Some(qualified_name) = qualified_name
+        .as_ref()
+        .filter(|qualified_name| !qualified_name.is_empty())
     {
-        let root: Node = document_create_element_ns(
-            &doc,
-            namespace_uri,
-            qualified_name.as_ref().expect("value is not undefined"),
-        )?;
+        let root: Node = document_create_element_ns(&doc, namespace_uri, qualified_name)?;
         node_append_child(&doc, &root)?;
     }
     Ok(doc)
@@ -3653,23 +3622,12 @@ pub(super) fn node_lookup_prefix(
     while el.is_some() {
         let map: Option<SharedDict2> = el.as_ref().expect("value is not undefined").ns_map();
         // console.dir(map)
-        if map.is_some() {
-            for n in map
-                .as_ref()
-                .expect("value is not undefined")
-                .with(|o| o.ref_entries().keys())
-                .as_slice()
-                .iter()
-            {
-                if map
-                    .as_ref()
-                    .expect("value is not undefined")
-                    .with(|o| o.ref_entries().has(n.as_slice(), false))
-                    && has_own_3(map.as_ref().expect("value is not undefined"), n)
+        if let Some(map) = &map {
+            for n in map.with(|o| o.ref_entries().keys()).as_slice().iter() {
+                if map.has(n.as_slice(), false)
+                    && has_own_3(map, n)
                     && map
-                        .as_ref()
-                        .expect("value is not undefined")
-                        .with(|o| o.ref_entries().get(n.as_slice()))
+                        .get(n.as_slice())
                         .flatten()
                         .as_ref()
                         .map(|value| value.as_deref())
@@ -3679,7 +3637,7 @@ pub(super) fn node_lookup_prefix(
                 }
             }
         }
-        el = if el.as_ref().expect("value is not undefined").node_type() == Some(2.0)
+        el = if el.as_ref().expect("value is not undefined").node_type() == Some(2_f64)
             && el
                 .as_ref()
                 .expect("value is not undefined")
@@ -3753,10 +3711,10 @@ pub(super) fn walk_dom(
                 context: child_context.clone(),
                 phase: 1.0,
             });
-            if child_context.is_none() {
+            let Some(child_context) = &child_context else {
                 // skip children
                 continue;
-            }
+            };
             // lastChild is read after enter returns, so enter may modify the child list.
             let mut child: Option<Node> = frame
                 .as_ref()
@@ -3768,7 +3726,7 @@ pub(super) fn walk_dom(
             while child.is_some() {
                 stack.push(Record10 {
                     node: child.clone().expect("value is not undefined"),
-                    context: Some(child_context.clone().expect("value is not undefined")),
+                    context: Some(child_context.clone()),
                     phase: 0.0,
                 });
                 child = child
@@ -3800,13 +3758,9 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     let mut field_node_type: Option<f64>;
     field_node_type = Some(9.0);
     check_symbol(Some(symbol))?;
-    let opt: Record3 = {
-        let byte_optional = options.clone();
-        match byte_optional {
-            Some(byte_value) => byte_value,
-            None => Record3 { content_type: None },
-        }
-    };
+    let opt: Record3 = options
+        .clone()
+        .unwrap_or_else(|| Record3 { content_type: None });
     let this: Node = Handle::new(NodeTsrObject::Document {
         tsr_data: None,
         value: None,
@@ -3871,14 +3825,11 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     // @see https://dom.spec.whatwg.org/#concept-document-type
     // @see {@link DOMImplementation}
     // @readonly
-    {
-        let __tsr_value = Some(if is_html_mime_type(&this.content_type()) {
-            js!("html").to_vec()
-        } else {
-            js!("xml").to_vec()
-        });
-        this.set_field_type(__tsr_value);
-    }
+    this.set_field_type(Some(if is_html_mime_type(&this.content_type()) {
+        js!("html").to_vec()
+    } else {
+        js!("xml").to_vec()
+    }));
     Ok(this)
 }
 
@@ -4049,31 +4000,20 @@ pub(super) fn u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
         // update namespace
         {
             let __tsr_object = el.ns_map().expect("value is not undefined");
-            let arg0 = {
-                let byte_optional = (if new_attr
-                    .with(|o| {
-                        o.ref_prefix()
-                            .as_ref()
-                            .map(|chain5| chain5.as_deref().is_some_and(|text| !text.is_empty()))
-                    })
-                    .unwrap_or(false)
-                {
-                    new_attr.local_name()
-                } else {
-                    Some(Some(vec![]))
+            let arg0 = (if new_attr
+                .with(|o| {
+                    o.ref_prefix()
+                        .as_ref()
+                        .map(|chain5| chain5.as_deref().is_some_and(|text| !text.is_empty()))
                 })
-                .map(|chain6| {
-                    let byte_optional = chain6;
-                    match byte_optional {
-                        Some(byte_value) => byte_value,
-                        None => js!("null").to_vec(),
-                    }
-                });
-                match byte_optional {
-                    Some(byte_value) => byte_value,
-                    None => js!("undefined").to_vec(),
-                }
-            };
+                .unwrap_or(false)
+            {
+                new_attr.local_name()
+            } else {
+                Some(Some(vec![]))
+            })
+            .map(|chain6| chain6.unwrap_or_else(|| js!("null").to_vec()))
+            .unwrap_or_else(|| js!("undefined").to_vec());
             let arg1 = new_attr.value();
             __tsr_object.with_mut(|o| o.mut_entries().set(arg0, arg1))
         };
@@ -4090,64 +4030,37 @@ pub(super) fn u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _rem
         // update namespace
         {
             let __tsr_object = el.ns_map().expect("value is not undefined");
-            let arg0 = {
-                let byte_optional = (if new_attr
-                    .with(|o| {
-                        o.ref_prefix()
-                            .as_ref()
-                            .map(|chain7| chain7.as_deref().is_some_and(|text| !text.is_empty()))
-                    })
-                    .unwrap_or(false)
-                {
-                    new_attr.local_name()
-                } else {
-                    Some(Some(vec![]))
+            let arg0 = (if new_attr
+                .with(|o| {
+                    o.ref_prefix()
+                        .as_ref()
+                        .map(|chain7| chain7.as_deref().is_some_and(|text| !text.is_empty()))
                 })
-                .map(|chain8| {
-                    let byte_optional = chain8;
-                    match byte_optional {
-                        Some(byte_value) => byte_value,
-                        None => js!("null").to_vec(),
-                    }
-                });
-                match byte_optional {
-                    Some(byte_value) => byte_value,
-                    None => js!("undefined").to_vec(),
-                }
-            };
+                .unwrap_or(false)
+            {
+                new_attr.local_name()
+            } else {
+                Some(Some(vec![]))
+            })
+            .map(|chain8| chain8.unwrap_or_else(|| js!("null").to_vec()))
+            .unwrap_or_else(|| js!("undefined").to_vec());
             __tsr_object.with_mut(|o| o.mut_entries().remove(arg0.as_slice()))
         };
     }
 }
 
 pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Option<Node>) {
-    if doc.is_some()
-        && doc
-            .as_ref()
-            .expect("value is not undefined")
-            .inc()
-            .is_some_and(__tsr_int_ops::truthy)
+    if let Some(doc) = &doc
+        && doc.inc().is_some_and(__tsr_int_ops::truthy)
     {
         {
-            let __tsr_value = Some(
-                doc.as_ref()
-                    .expect("value is not undefined")
-                    .inc()
-                    .expect("value is not undefined")
-                    + 1.0,
-            );
-            doc.as_ref()
-                .expect("value is not undefined")
-                .set_inc(__tsr_value);
+            let __tsr_value = Some(doc.inc().expect("value is not undefined") + 1.0);
+            doc.set_inc(__tsr_value);
         }
         let child_nodes: Option<NodeList> = parent.child_nodes();
         // assumes nextSibling and previousSibling were already configured upfront
-        if new_child.is_some()
-            && !new_child
-                .as_ref()
-                .expect("value is not undefined")
-                .next_sibling()
-                .is_some()
+        if let Some(new_child) = &new_child
+            && !new_child.next_sibling().is_some()
         {
             // if an item has been appended, we only need to update the last index and the length
             let assigned_2: f64 =
@@ -4158,7 +4071,7 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
             );
             {
                 let arg0 = assigned_2;
-                let arg1 = Some(new_child.clone().expect("value is not undefined"));
+                let arg1 = Some(new_child.clone());
                 child_nodes
                     .as_ref()
                     .expect("value is not undefined")
@@ -4171,7 +4084,7 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
             // otherwise we need to reindex all items,
             // which can take a while when processing nodes with a lot of children
             let mut child: Option<Node> = parent.first_child();
-            let mut i: f64 = 0.0;
+            let mut i: f64 = 0_f64;
             while child.is_some() {
                 {
                     let arg0 = __tsr_int_ops::increment(&mut i, 1.0, false);
@@ -4217,19 +4130,13 @@ pub(super) fn u_remove_child(parent_node: &Node, child: &Node) -> Result<Node, E
     }
     let old_previous_sibling: Option<Node> = child.previous_sibling();
     let old_next_sibling: Option<Node> = child.next_sibling();
-    if old_previous_sibling.is_some() {
-        old_previous_sibling
-            .as_ref()
-            .expect("value is not undefined")
-            .set_next_sibling(old_next_sibling.clone());
+    if let Some(old_previous_sibling) = &old_previous_sibling {
+        old_previous_sibling.set_next_sibling(old_next_sibling.clone());
     } else {
         parent_node.set_first_child(old_next_sibling.clone());
     }
-    if old_next_sibling.is_some() {
-        old_next_sibling
-            .as_ref()
-            .expect("value is not undefined")
-            .set_previous_sibling(old_previous_sibling.clone());
+    if let Some(old_next_sibling) = &old_next_sibling {
+        old_next_sibling.set_previous_sibling(old_previous_sibling.clone());
     } else {
         parent_node.set_last_child(old_previous_sibling.clone());
     }
@@ -4276,18 +4183,10 @@ pub(super) fn has_insertable_node_type(node: &Node) -> bool {
 }
 
 pub(super) fn is_doc_type_node(node: Option<Node>) -> Option<bool> {
-    if node.is_some() {
-        Some(
-            node.as_ref().expect("value is not undefined").node_type()
-                == Some(NODE_DOCUMENT_TYPE_NODE)
-                && node
-                    .as_ref()
-                    .expect("value is not undefined")
-                    .with(|o| matches!(o, NodeTsrObject::DocumentType { .. })),
-        )
-    } else {
-        None
-    }
+    node.as_ref().map(|node| {
+        node.node_type() == Some(NODE_DOCUMENT_TYPE_NODE)
+            && node.with(|o| matches!(o, NodeTsrObject::DocumentType { .. }))
+    })
 }
 
 pub(super) fn is_doc_type_node_2(node: Option<Option<Node>>) -> Option<Option<bool>> {
@@ -4318,17 +4217,10 @@ pub(super) fn is_doc_type_node_2(node: Option<Option<Node>>) -> Option<Option<bo
 }
 
 pub(super) fn is_element_node(node: Option<Node>) -> Option<bool> {
-    if node.is_some() {
-        Some(
-            node.as_ref().expect("value is not undefined").node_type() == Some(NODE_ELEMENT_NODE)
-                && node
-                    .as_ref()
-                    .expect("value is not undefined")
-                    .with(|o| matches!(o, NodeTsrObject::Element { .. })),
-        )
-    } else {
-        None
-    }
+    node.as_ref().map(|node| {
+        node.node_type() == Some(NODE_ELEMENT_NODE)
+            && node.with(|o| matches!(o, NodeTsrObject::Element { .. }))
+    })
 }
 
 pub(super) fn is_element_node_2(node: &Node) -> bool {
@@ -4338,19 +4230,15 @@ pub(super) fn is_element_node_2(node: &Node) -> bool {
 }
 
 pub(super) fn is_text_node(node: Option<Node>) -> Option<bool> {
-    if node.is_some() {
-        Some(
-            node.as_ref().expect("value is not undefined").node_type() == Some(NODE_TEXT_NODE)
-                && node.as_ref().expect("value is not undefined").with(|o| {
-                    matches!(
-                        o,
-                        NodeTsrObject::Text { .. } | NodeTsrObject::CDATASection { .. }
-                    )
-                }),
-        )
-    } else {
-        None
-    }
+    node.as_ref().map(|node| {
+        node.node_type() == Some(NODE_TEXT_NODE)
+            && node.with(|o| {
+                matches!(
+                    o,
+                    NodeTsrObject::Text { .. } | NodeTsrObject::CDATASection { .. }
+                )
+            })
+    })
 }
 
 pub(super) fn is_element_insertion_possible(doc: &Node, child: Option<Option<Node>>) -> bool {
@@ -4363,14 +4251,11 @@ pub(super) fn is_element_insertion_possible(doc: &Node, child: Option<Option<Nod
         || (is_doc_type_node_2(child.clone())
             .map(|chain10| chain10 == Some(true))
             .unwrap_or(false)
-            && child.is_some()
-            && child.as_ref().expect("value is not undefined").is_some()
-            && child
-                .as_ref()
-                .expect("value is not undefined")
-                .as_ref()
-                .expect("value is not undefined")
-                .with(|o| matches!(o, NodeTsrObject::DocumentType { .. })))
+            && child.as_ref().is_some_and(|child| {
+                child.as_ref().is_some_and(|child| {
+                    child.with(|o| matches!(o, NodeTsrObject::DocumentType { .. }))
+                })
+            }))
     {
         return false;
     }
@@ -4405,28 +4290,24 @@ pub(super) fn assert_pre_insertion_validity1to5(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
             )),
-            &Some(join_text!(js!("Unexpected parent node type "), {
-                let byte_optional = parent.node_type().map(__tsr_int_ops::number_text);
-                match byte_optional {
-                    Some(byte_value) => byte_value,
-                    None => js!("undefined").to_vec(),
-                }
-            })),
+            &Some(join_text!(
+                js!("Unexpected parent node type "),
+                parent
+                    .node_type()
+                    .map(__tsr_int_ops::number_text)
+                    .unwrap_or_else(|| js!("undefined").to_vec())
+            )),
         )));
     }
     // 2. If `node` is a host-including inclusive ancestor of `parent`, then throw a "HierarchyRequestError" DOMException.
     // not implemented!
     // 3. If `child` is non-null and its parent is not `parent`, then throw a "NotFoundError" DOMException.
-    if child.is_some()
-        && !::core::cmp::PartialEq::eq(
-            &child
-                .as_ref()
-                .expect("value is not undefined")
-                .parent_node()
-                .as_ref(),
+    if child.as_ref().is_some_and(|child| {
+        !::core::cmp::PartialEq::eq(
+            &child.parent_node().as_ref(),
             &Some(parent.clone()).as_ref(),
         )
-    {
+    }) {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_NOT_FOUND_ERR,
@@ -4453,13 +4334,9 @@ pub(super) fn assert_pre_insertion_validity1to5(
             )),
             &Some(join_text!(
                 js!("Unexpected node type "),
-                {
-                    let byte_optional = node.node_type().map(__tsr_int_ops::number_text);
-                    match byte_optional {
-                        Some(byte_value) => byte_value,
-                        None => js!("undefined").to_vec(),
-                    }
-                },
+                node.node_type()
+                    .map(__tsr_int_ops::number_text)
+                    .unwrap_or_else(|| js!("undefined").to_vec()),
                 js!(" for parent node type "),
                 __tsr_int_ops::number_text(parent.node_type().expect("value is not undefined"))
             )),
@@ -4602,12 +4479,12 @@ pub(super) fn u_insert_before(
         assert_pre_insertion_validity_in_document(parent, node, Some(child.clone()))?;
     }
     let cp: Option<Node> = node.parent_node();
-    if cp.is_some() {
+    if let Some(cp) = &cp {
         // remove and update
-        node_remove_child_dyn(cp.as_ref().expect("value is not undefined"), node)?;
+        node_remove_child_dyn(cp, node)?;
     }
     if node.with(|o| {
-        *o.ref_node_type() == Some(11.0) && matches!(o, NodeTsrObject::DocumentFragment { .. })
+        *o.ref_node_type() == Some(11_f64) && matches!(o, NodeTsrObject::DocumentFragment { .. })
     }) {
         new_first = node.first_child();
         if new_first.is_none() {
@@ -4618,11 +4495,8 @@ pub(super) fn u_insert_before(
         new_last = Some(node.clone());
         new_first = Some(new_last.clone().expect("value is not undefined"));
     }
-    let pre: Option<Node> = if child.is_some() {
-        child
-            .as_ref()
-            .expect("value is not undefined")
-            .previous_sibling()
+    let pre: Option<Node> = if let Some(child) = &child {
+        child.previous_sibling()
     } else {
         parent.last_child()
     };
@@ -4634,26 +4508,21 @@ pub(super) fn u_insert_before(
         .as_ref()
         .expect("value is not undefined")
         .set_next_sibling(child.clone());
-    if pre.is_some() {
+    if let Some(pre) = &pre {
         {
             let __tsr_value = Some(new_first.clone().expect("value is not undefined"));
-            pre.as_ref()
-                .expect("value is not undefined")
-                .set_next_sibling(__tsr_value);
+            pre.set_next_sibling(__tsr_value);
         }
     } else {
         parent.set_first_child(Some(new_first.clone().expect("value is not undefined")));
     }
-    if child.is_none() {
-        parent.set_last_child(Some(new_last.clone().expect("value is not undefined")));
-    } else {
+    if let Some(child) = &child {
         {
             let __tsr_value = Some(new_last.clone().expect("value is not undefined"));
-            child
-                .as_ref()
-                .expect("value is not undefined")
-                .set_previous_sibling(__tsr_value);
+            child.set_previous_sibling(__tsr_value);
         }
+    } else {
+        parent.set_last_child(Some(new_last.clone().expect("value is not undefined")));
     }
     {
         let mut again_3: bool = true;
@@ -4750,12 +4619,11 @@ pub(super) fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
             "_isInHTMLDocumentAndNamespace of the class Element was used on an object of another class"
         )
     }
-    ({
-        let __tsr_object = this.owner_document().expect("value is not undefined");
-        __tsr_object.field_type()
-    }
-    .expect("value is not undefined"))
-    .as_slice()
+    this.owner_document()
+        .expect("value is not undefined")
+        .field_type()
+        .expect("value is not undefined")
+        .as_slice()
         == js!("html")
         && this.with(|o| (*o.ref_namespace_uri()).as_deref() == Some(NAMESPACE.html.as_slice()))
 }
@@ -5423,18 +5291,10 @@ pub(super) fn node_serialize_to_string(
     // internal serializer always works with a consistent shape rather than positional flags.
     #[allow(unused_assignments)]
     let mut opts: Option<Record5> = None;
-    if options.is_some() {
+    if let Some(options) = &options {
         opts = Some(Record5 {
-            require_well_formed: !(!(options
-                .as_ref()
-                .expect("value is not undefined")
-                .require_well_formed
-                == Some(true))),
-            split_cdata_sections: options
-                .as_ref()
-                .expect("value is not undefined")
-                .split_cdata_sections
-                != Some(false),
+            require_well_formed: !(!(options.require_well_formed == Some(true))),
+            split_cdata_sections: options.split_cdata_sections != Some(false),
             node_filter: (),
         });
     } else {
@@ -5466,16 +5326,15 @@ pub(super) fn node_serialize_to_string(
     };
     prefix = ref_node.prefix();
     let uri: Option<Vec<u16>> = ref_node.namespace_uri();
-    if uri.as_deref().is_some_and(|text| !text.is_empty()) && !matches!(prefix, Some(Some(_))) {
-        prefix = Some(node_lookup_prefix(
-            &ref_node,
-            &Some(uri.clone().expect("value is not undefined")),
-        ));
+    if let Some(uri) = uri.as_ref().filter(|uri| !uri.is_empty())
+        && !matches!(prefix, Some(Some(_)))
+    {
+        prefix = Some(node_lookup_prefix(&ref_node, &Some(uri.clone())));
         if prefix.as_ref().expect("value is not undefined").is_none() {
             // {namespace:uri,prefix:''}
             visible_namespaces = Some(shared_array3_new(
                 vec![{
-                    let property23 = Some(Some(uri.clone().expect("value is not undefined")));
+                    let property23 = Some(Some(uri.clone()));
                     Record {
                         prefix: Some(None),
                         namespace: property23,
@@ -5545,12 +5404,11 @@ pub(super) fn need_namespace_define(
     // and more specifically https://www.w3.org/TR/xml-names11/#nsc-NSDeclared :
     // > [...] Furthermore, the attribute value [...] must not be an empty string.
     // so serializing empty namespace value like xmlns:ds="" would produce an invalid XML document.
-    if !uri.as_deref().is_some_and(|text| !text.is_empty()) {
+    let Some(uri) = uri.as_ref().filter(|uri| !uri.is_empty()) else {
         return false;
-    }
-    if (prefix.as_slice() == js!("xml")
-        && uri.as_ref().expect("value is not undefined").as_slice() == NAMESPACE.xml.as_slice())
-        || uri.as_ref().expect("value is not undefined").as_slice() == NAMESPACE.xmlns.as_slice()
+    };
+    if (prefix.as_slice() == js!("xml") && uri.as_slice() == NAMESPACE.xml.as_slice())
+        || uri.as_slice() == NAMESPACE.xmlns.as_slice()
     {
         return false;
     }
@@ -5572,9 +5430,7 @@ pub(super) fn need_namespace_define(
                     .namespace
                     .as_ref()
                     .map(|value| value.as_deref())
-                    != Some(Some(
-                        uri.as_ref().expect("value is not undefined").as_slice(),
-                    ))
+                    != Some(Some(uri.as_slice()))
             });
         }
     }
@@ -5661,13 +5517,10 @@ pub(super) fn serialize_to_string(
         .split_cdata_sections;
     let doc: Option<Node> = if node.as_ref().expect("value is not undefined").node_type()
         == Some(9.0)
-        && node.is_some()
-        && node
-            .as_ref()
-            .expect("value is not undefined")
-            .with(|o| matches!(o, NodeTsrObject::Document { .. }))
+        && let Some(node) = &node
+        && node.with(|o| matches!(o, NodeTsrObject::Document { .. }))
     {
-        Some(node.clone().expect("value is not undefined"))
+        Some(node.clone())
     } else {
         node.as_ref()
             .expect("value is not undefined")
@@ -5731,8 +5584,21 @@ pub(super) fn serialize_to_string(
                                 .expect("value is not undefined")
                                 .length()
                         {
-                            if ({
-                                let __tsr_object = named_node_map_item(
+                            if named_node_map_item(
+                                attrs
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .as_ref()
+                                    .expect("value is not undefined"),
+                                ai,
+                            )
+                            .expect("value is not undefined")
+                            .expect("value is not undefined")
+                            .name()
+                            .as_deref()
+                                == Some(js!("xmlns"))
+                            {
+                                default_ns = named_node_map_item(
                                     attrs
                                         .as_ref()
                                         .expect("value is not undefined")
@@ -5741,25 +5607,8 @@ pub(super) fn serialize_to_string(
                                     ai,
                                 )
                                 .expect("value is not undefined")
-                                .expect("value is not undefined");
-                                __tsr_object.name()
-                            })
-                            .as_deref()
-                                == Some(js!("xmlns"))
-                            {
-                                default_ns = {
-                                    let __tsr_object = named_node_map_item(
-                                        attrs
-                                            .as_ref()
-                                            .expect("value is not undefined")
-                                            .as_ref()
-                                            .expect("value is not undefined"),
-                                        ai,
-                                    )
-                                    .expect("value is not undefined")
-                                    .expect("value is not undefined");
-                                    __tsr_object.value()
-                                };
+                                .expect("value is not undefined")
+                                .value();
                                 break;
                             }
                             ai += 1.0;
@@ -5906,23 +5755,20 @@ pub(super) fn serialize_to_string(
                                     == Some(Some(js!("xmlns")))
                             })
                         {
-                            {
-                                let arg0 = Record {
-                                    prefix: attr
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .local_name(),
-                                    namespace: attr
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .value(),
-                                };
-                                child_namespaces.push(arg0)
-                            };
+                            child_namespaces.push(Record {
+                                prefix: attr
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .local_name(),
+                                namespace: attr
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .value(),
+                            });
                         } else if attr
                             .as_ref()
                             .expect("value is not undefined")
@@ -5930,18 +5776,15 @@ pub(super) fn serialize_to_string(
                             .expect("value is not undefined")
                             .with(|o| (*o.ref_node_name()).as_deref() == Some(js!("xmlns")))
                         {
-                            {
-                                let arg0 = Record {
-                                    prefix: Some(Some(vec![])),
-                                    namespace: attr
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .value(),
-                                };
-                                child_namespaces.push(arg0)
-                            };
+                            child_namespaces.push(Record {
+                                prefix: Some(Some(vec![])),
+                                namespace: attr
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .value(),
+                            });
                         }
                         i += 1.0;
                     }
@@ -5996,13 +5839,10 @@ pub(super) fn serialize_to_string(
                                 &Some(uri.clone()),
                                 require_well_formed,
                             )?;
-                            {
-                                let arg0 = Record {
-                                    prefix: Some(Some(attr_prefix.clone())),
-                                    namespace: Some(uri.clone()),
-                                };
-                                child_namespaces.push(arg0)
-                            };
+                            child_namespaces.push(Record {
+                                prefix: Some(Some(attr_prefix.clone())),
+                                namespace: Some(uri.clone()),
+                            });
                         }
                         // Apply nodeFilter and serialize the attribute.
                         let filtered_attr: Option<Option<Node>> = attr.clone();
@@ -6060,13 +5900,10 @@ pub(super) fn serialize_to_string(
                         &Some(uri.clone()),
                         require_well_formed,
                     )?;
-                    {
-                        let arg0 = Record {
-                            prefix: Some(Some(node_prefix.clone())),
-                            namespace: Some(uri.clone()),
-                        };
-                        child_namespaces.push(arg0)
-                    };
+                    child_namespaces.push(Record {
+                        prefix: Some(Some(node_prefix.clone())),
+                        namespace: Some(uri.clone()),
+                    });
                 }
                 // in XML elements can be closed when they have no children
                 let mut can_close_tag: bool = !n.first_child().is_some();
@@ -6093,12 +5930,9 @@ pub(super) fn serialize_to_string(
                             .map(|chain37| chain37.as_deref().is_some_and(|text| !text.is_empty()))
                             .unwrap_or(false)
                         {
-                            {
-                                let arg0 = node_get_data_dyn(
-                                    child.as_ref().expect("value is not undefined"),
-                                );
-                                buf.push(arg0)
-                            };
+                            buf.push(node_get_data_dyn(
+                                child.as_ref().expect("value is not undefined"),
+                            ));
                         } else {
                             serialize_to_string(
                                 Some(child.clone().expect("value is not undefined")),
@@ -6183,49 +6017,36 @@ pub(super) fn serialize_to_string(
                 if require_well_formed
                     && __tsr_regex::test(
                         &__TSR_REGEX_4,
-                        ({
-                            let byte_optional = node_get_data_dyn(n).map(|chain30| {
-                                let byte_optional = chain30;
-                                match byte_optional {
-                                    Some(byte_value) => byte_value,
-                                    None => js!("null").to_vec(),
-                                }
-                            });
-                            match byte_optional {
-                                Some(byte_value) => byte_value,
-                                None => js!("undefined").to_vec(),
-                            }
-                        })
-                        .as_slice(),
+                        node_get_data_dyn(n)
+                            .map(|chain30| chain30.unwrap_or_else(|| js!("null").to_vec()))
+                            .unwrap_or_else(|| js!("undefined").to_vec())
+                            .as_slice(),
                     )
                 {
                     return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The Text node data contains characters outside the XML Char production").to_vec())), &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()))));
                 }
-                {
-                    let arg0 = Some(Some({
-                        let __tsr_text: Vec<u16> = node_get_data_dyn(n)
-                            .expect("value is not undefined")
-                            .expect("value is not undefined")
-                            .as_slice()
-                            .to_vec();
-                        let mut replace =
-                            |replace_arg0: Vec<u16>| -> Vec<u16> { u_xml_encoder(&replace_arg0) };
-                        let mut output: Vec<u16> = Vec::with_capacity(__tsr_text.len());
-                        let mut copied = 0usize;
-                        for caps in __tsr_regex::found(&__TSR_REGEX_8, &__tsr_text) {
-                            let range = caps[0].expect("a match has a range");
-                            let piece = replace(__tsr_text[range.0..range.1].to_vec());
-                            if range.0 >= copied {
-                                output.extend_from_slice(&__tsr_text[copied..range.0]);
-                                output.extend(piece);
-                                copied = range.1;
-                            }
+                buf.push(Some(Some({
+                    let __tsr_text: Vec<u16> = node_get_data_dyn(n)
+                        .expect("value is not undefined")
+                        .expect("value is not undefined")
+                        .as_slice()
+                        .to_vec();
+                    let mut replace =
+                        |replace_arg0: Vec<u16>| -> Vec<u16> { u_xml_encoder(&replace_arg0) };
+                    let mut output: Vec<u16> = Vec::with_capacity(__tsr_text.len());
+                    let mut copied = 0usize;
+                    for caps in __tsr_regex::found(&__TSR_REGEX_8, &__tsr_text) {
+                        let range = caps[0].expect("a match has a range");
+                        let piece = replace(__tsr_text[range.0..range.1].to_vec());
+                        if range.0 >= copied {
+                            output.extend_from_slice(&__tsr_text[copied..range.0]);
+                            output.extend(piece);
+                            copied = range.1;
                         }
-                        output.extend_from_slice(&__tsr_text[copied.min(__tsr_text.len())..]);
-                        output
-                    }));
-                    buf.push(arg0)
-                };
+                    }
+                    output.extend_from_slice(&__tsr_text[copied.min(__tsr_text.len())..]);
+                    output
+                })));
                 Ok(None)
             } else if switch26 == Some(4.0) {
                 if require_well_formed
@@ -6272,20 +6093,10 @@ pub(super) fn serialize_to_string(
                 if require_well_formed {
                     if __tsr_regex::test(
                         &__TSR_REGEX_4,
-                        ({
-                            let byte_optional = node_get_data_dyn(n).map(|chain29| {
-                                let byte_optional = chain29;
-                                match byte_optional {
-                                    Some(byte_value) => byte_value,
-                                    None => js!("null").to_vec(),
-                                }
-                            });
-                            match byte_optional {
-                                Some(byte_value) => byte_value,
-                                None => js!("undefined").to_vec(),
-                            }
-                        })
-                        .as_slice(),
+                        node_get_data_dyn(n)
+                            .map(|chain29| chain29.unwrap_or_else(|| js!("null").to_vec()))
+                            .unwrap_or_else(|| js!("undefined").to_vec())
+                            .as_slice(),
                     ) {
                         return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The comment node data contains characters outside the XML Char production").to_vec())), &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()))));
                     }
@@ -6333,35 +6144,21 @@ pub(super) fn serialize_to_string(
                 if require_well_formed {
                     if !__tsr_regex::test(
                         &__TSR_REGEX_2,
-                        ({
-                            let byte_optional = n.name();
-                            match byte_optional {
-                                Some(byte_value) => byte_value,
-                                None => js!("undefined").to_vec(),
-                            }
-                        })
-                        .as_slice(),
+                        n.name()
+                            .unwrap_or_else(|| js!("undefined").to_vec())
+                            .as_slice(),
                     ) {
                         return Err(__tsr_error_of(dom_exception_new(
                             Some(__tsr_union::NumberOrString::String(join_text!(
                                 js!("The doctype name \""),
-                                {
-                                    let byte_optional = n.name();
-                                    match byte_optional {
-                                        Some(byte_value) => byte_value,
-                                        None => js!("undefined").to_vec(),
-                                    }
-                                },
+                                n.name().unwrap_or_else(|| js!("undefined").to_vec()),
                                 js!("\" is not a valid XML Name")
                             ))),
                             &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
                         )));
                     }
-                    if pubid.as_deref().is_some_and(|text| !text.is_empty())
-                        && !__tsr_regex::test(
-                            &__TSR_REGEX_5,
-                            pubid.as_ref().expect("value is not undefined").as_slice(),
-                        )
+                    if let Some(pubid) = pubid.as_ref().filter(|pubid| !pubid.is_empty())
+                        && !__tsr_regex::test(&__TSR_REGEX_5, pubid.as_slice())
                     {
                         return Err(__tsr_error_of(dom_exception_new(
                             Some(__tsr_union::NumberOrString::String(
@@ -6370,12 +6167,9 @@ pub(super) fn serialize_to_string(
                             &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
                         )));
                     }
-                    if sysid.as_deref().is_some_and(|text| !text.is_empty())
-                        && sysid.as_ref().expect("value is not undefined").as_slice() != js!(".")
-                        && !__tsr_regex::test(
-                            &__TSR_REGEX_6,
-                            sysid.as_ref().expect("value is not undefined").as_slice(),
-                        )
+                    if let Some(sysid) = sysid.as_ref().filter(|sysid| !sysid.is_empty())
+                        && sysid.as_slice() != js!(".")
+                        && !__tsr_regex::test(&__TSR_REGEX_6, sysid.as_slice())
                     {
                         return Err(__tsr_error_of(dom_exception_new(
                             Some(__tsr_union::NumberOrString::String(
@@ -6394,7 +6188,7 @@ pub(super) fn serialize_to_string(
                             .as_slice(),
                         js!("]>"),
                         0.0,
-                    ) != (-1.0)
+                    ) != (-1_f64)
                     {
                         return Err(__tsr_error_of(dom_exception_new(
                             Some(__tsr_union::NumberOrString::String(
@@ -6410,31 +6204,31 @@ pub(super) fn serialize_to_string(
                     let arg2 = n.name().map(Some);
                     buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
                 };
-                if pubid.as_deref().is_some_and(|text| !text.is_empty()) {
+                if let Some(pubid) = pubid.as_ref().filter(|pubid| !pubid.is_empty()) {
                     {
                         let arg0 = Some(Some(js!(" ").to_vec()));
                         let arg1 = Some(Some(js!("PUBLIC").to_vec()));
                         let arg2 = Some(Some(js!(" ").to_vec()));
-                        let arg3 = Some(Some(pubid.clone().expect("value is not undefined")));
+                        let arg3 = Some(Some(pubid.clone()));
                         buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2, arg3]))
                     };
-                    if sysid.as_deref().is_some_and(|text| !text.is_empty())
-                        && sysid.as_ref().expect("value is not undefined").as_slice() != js!(".")
+                    if let Some(sysid) = sysid.as_ref().filter(|sysid| !sysid.is_empty())
+                        && sysid.as_slice() != js!(".")
                     {
                         {
                             let arg0 = Some(Some(js!(" ").to_vec()));
-                            let arg1 = Some(Some(sysid.clone().expect("value is not undefined")));
+                            let arg1 = Some(Some(sysid.clone()));
                             buf.with_mut(|o| o.mut_items().extend([arg0, arg1]))
                         };
                     }
-                } else if sysid.as_deref().is_some_and(|text| !text.is_empty())
-                    && sysid.as_ref().expect("value is not undefined").as_slice() != js!(".")
+                } else if let Some(sysid) = sysid.as_ref().filter(|sysid| !sysid.is_empty())
+                    && sysid.as_slice() != js!(".")
                 {
                     {
                         let arg0 = Some(Some(js!(" ").to_vec()));
                         let arg1 = Some(Some(js!("SYSTEM").to_vec()));
                         let arg2 = Some(Some(js!(" ").to_vec()));
-                        let arg3 = Some(Some(sysid.clone().expect("value is not undefined")));
+                        let arg3 = Some(Some(sysid.clone()));
                         buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2, arg3]))
                     };
                 }
@@ -6456,14 +6250,9 @@ pub(super) fn serialize_to_string(
                 if require_well_formed {
                     if !__tsr_regex::test(
                         &__TSR_REGEX_3,
-                        ({
-                            let byte_optional = n.target();
-                            match byte_optional {
-                                Some(byte_value) => byte_value,
-                                None => js!("undefined").to_vec(),
-                            }
-                        })
-                        .as_slice(),
+                        n.target()
+                            .unwrap_or_else(|| js!("undefined").to_vec())
+                            .as_slice(),
                     ) || __tsr_text_ops::change_case(
                         n.target().expect("value is not undefined").as_slice(),
                         false,
@@ -6474,13 +6263,7 @@ pub(super) fn serialize_to_string(
                         return Err(__tsr_error_of(dom_exception_new(
                             Some(__tsr_union::NumberOrString::String(join_text!(
                                 js!("The processing instruction target \""),
-                                {
-                                    let byte_optional = n.target();
-                                    match byte_optional {
-                                        Some(byte_value) => byte_value,
-                                        None => js!("undefined").to_vec(),
-                                    }
-                                },
+                                n.target().unwrap_or_else(|| js!("undefined").to_vec()),
                                 js!("\" is not a valid XML NCName or is reserved")
                             ))),
                             &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
@@ -6488,20 +6271,10 @@ pub(super) fn serialize_to_string(
                     }
                     if __tsr_regex::test(
                         &__TSR_REGEX_4,
-                        ({
-                            let byte_optional = node_get_data_dyn(n).map(|chain28| {
-                                let byte_optional = chain28;
-                                match byte_optional {
-                                    Some(byte_value) => byte_value,
-                                    None => js!("null").to_vec(),
-                                }
-                            });
-                            match byte_optional {
-                                Some(byte_value) => byte_value,
-                                None => js!("undefined").to_vec(),
-                            }
-                        })
-                        .as_slice(),
+                        node_get_data_dyn(n)
+                            .map(|chain28| chain28.unwrap_or_else(|| js!("null").to_vec()))
+                            .unwrap_or_else(|| js!("undefined").to_vec())
+                            .as_slice(),
                     ) {
                         return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The ProcessingInstruction data contains characters outside the XML Char production").to_vec())), &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()))));
                     }
@@ -6535,26 +6308,15 @@ pub(super) fn serialize_to_string(
                 if require_well_formed
                     && !__tsr_regex::test(
                         &__TSR_REGEX_2,
-                        ({
-                            let byte_optional = n.node_name();
-                            match byte_optional {
-                                Some(byte_value) => byte_value,
-                                None => js!("undefined").to_vec(),
-                            }
-                        })
-                        .as_slice(),
+                        n.node_name()
+                            .unwrap_or_else(|| js!("undefined").to_vec())
+                            .as_slice(),
                     )
                 {
                     return Err(__tsr_error_of(dom_exception_new(
                         Some(__tsr_union::NumberOrString::String(join_text!(
                             js!("The entity reference name \""),
-                            {
-                                let byte_optional = n.node_name();
-                                match byte_optional {
-                                    Some(byte_value) => byte_value,
-                                    None => js!("undefined").to_vec(),
-                                }
-                            },
+                            n.node_name().unwrap_or_else(|| js!("undefined").to_vec()),
                             js!("\" is not a valid XML Name")
                         ))),
                         &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
@@ -6578,24 +6340,15 @@ pub(super) fn serialize_to_string(
         },
         &mut |_n: &Node, child_ctx: Option<Record4>| {
             // Emit the closing tag for elements that were opened (not self-closed, not raw text).
-            if child_ctx.is_some()
+            if let Some(child_ctx) = &child_ctx
                 && child_ctx
-                    .as_ref()
-                    .expect("value is not undefined")
                     .tag
                     .as_deref()
                     .is_some_and(|text| !text.is_empty())
             {
                 {
                     let arg0 = Some(Some(js!("</").to_vec()));
-                    let arg1 = Some(Some(
-                        child_ctx
-                            .as_ref()
-                            .expect("value is not undefined")
-                            .tag
-                            .clone()
-                            .expect("value is not undefined"),
-                    ));
+                    let arg1 = Some(Some(child_ctx.tag.clone().expect("value is not undefined")));
                     let arg2 = Some(Some(js!(">").to_vec()));
                     buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
                 };
@@ -6609,7 +6362,7 @@ pub(super) fn filter_node_list_builtin1(
     list: &NodeList,
     predicate: &mut dyn FnMut(Option<Node>) -> Option<bool>,
 ) -> Vec<Option<Node>> {
-    let mut found: Vec<Option<Node>> = Vec::<Option<Node>>::new();
+    let mut found: Vec<Option<Node>> = Vec::new();
     let length: f64 = node_list_get_length(list);
     {
         let mut index: f64 = 0.0;

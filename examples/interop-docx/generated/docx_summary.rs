@@ -36,6 +36,7 @@
 
 use self::__tsr_async::Promise;
 use self::__tsr_error::Error;
+use self::__tsr_func::Func;
 use self::__tsr_object::Handle;
 
 /// The UTF-16 code units of a string literal, as JavaScript stores text.
@@ -148,7 +149,7 @@ fn texts(
 ) -> Result<Vec<Vec<u16>>, Error> {
     let found: __tsr_js::Object =
         __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
-    let mut out: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+    let mut out: Vec<Vec<u16>> = Vec::new();
     {
         let mut i: f64 = 0.0;
         while i < __tsr_js_op1_get_length(found.clone())? {
@@ -171,6 +172,7 @@ fn texts(
     clippy::nonminimal_bool,
     clippy::overly_complex_bool_expr,
     clippy::same_item_push,
+    clippy::unnecessary_lazy_evaluations,
     path_statements,
     clippy::no_effect,
     clippy::unnecessary_operation,
@@ -182,8 +184,8 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
             __tsr_host_fs::read_file(path.as_slice())?.as_slice(),
         )?)
         .await?;
-        let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
-        let mut parts: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+        let mut lines: Vec<Vec<u16>> = Vec::new();
+        let mut parts: Vec<Vec<u16>> = Vec::new();
         __tsr_js_op6_method_for_each(zip.clone(), &mut |__tsr_values: Vec<__tsr_js::Value>| {
             __tsr_js_cbe_12(__tsr_values, &mut |name: Vec<u16>,
                                                 entry: __tsr_js::Object|
@@ -325,16 +327,15 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                         .enumerate()
                         .map(|(k, c)| {
                             let k = k as f64;
-                            join_text!(c.as_slice(), js!("="), {
-                                let byte_optional = __tsr_array_ops::at(values.as_slice(), k)
-                                    .map(__tsr_int_ops::number_text);
-                                match byte_optional {
-                                    Some(byte_value) => byte_value,
-                                    None => js!("undefined").to_vec(),
-                                }
-                            })
+                            join_text!(
+                                c.as_slice(),
+                                js!("="),
+                                __tsr_array_ops::at(values.as_slice(), k)
+                                    .map(__tsr_int_ops::number_text)
+                                    .unwrap_or_else(|| js!("undefined").to_vec())
+                            )
                         })
-                        .collect::<Vec<Vec<u16>>>()
+                        .collect::<Vec<_>>()
                         .as_slice()
                         .join(js!(", ")),
                     js!(" (total "),
@@ -382,21 +383,12 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
         let count: __tsr_cell::Cell<f64> = <__tsr_cell::Cell<f64>>::new(0.0);
         __tsr_js_op16_method_for_each(reread.clone(), {
             let count = count.clone();
-            self::__TsrFn17 {
-                0: ::std::sync::Arc::new(
-                    move |___tsr_arg0: Vec<u16>,
-                          ___tsr_arg1: __tsr_js::Object|
-                          -> Result<(), Error> {
-                        {
-                            let __tsr_value = count.get() + 1.0;
-                            count.set(__tsr_value)
-                        };
-                        Ok(())
-                    },
-                ),
-                1: Default::default(),
-                2: 0,
-            }
+            self::__TsrFn17::new(::std::sync::Arc::new(
+                move |___tsr_arg0: Vec<u16>, ___tsr_arg1: __tsr_js::Object| -> Result<(), Error> {
+                    count.set(count.get() + 1.0);
+                    Ok(())
+                },
+            ))
         })?;
         lines.push(join_text!(
             js!("rewritten: "),
@@ -25315,8 +25307,7 @@ pub mod __tsr_host_console;
 #[path = "docx_summary/runtime/dyn.rs"]
 pub mod __tsr_dyn;
 
-pub type __TsrFn17 =
-    __tsr_func::Func<dyn Fn(Vec<u16>, __tsr_js::Object) -> Result<(), Error> + Send + Sync>;
+pub type __TsrFn17 = Func<dyn Fn(Vec<u16>, __tsr_js::Object) -> Result<(), Error> + Send + Sync>;
 
 #[path = "docx_summary/runtime/func.rs"]
 pub mod __tsr_func;

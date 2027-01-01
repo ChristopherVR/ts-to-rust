@@ -269,7 +269,8 @@ impl Docs {
 fn documentation(lines: &[String]) -> Vec<String> {
     let mut output: Vec<String> = Vec::new();
     let mut fenced = false;
-    let mut listed = false;
+    // How far the text of the list item that is open is set in.
+    let mut listed: Option<usize> = None;
     for line in lines {
         let line = clean(line);
         let trimmed = line.trim();
@@ -281,7 +282,7 @@ fn documentation(lines: &[String]) -> Vec<String> {
             } else {
                 trimmed.to_owned()
             });
-            listed = false;
+            listed = None;
             continue;
         }
         if fenced {
@@ -290,29 +291,31 @@ fn documentation(lines: &[String]) -> Vec<String> {
         }
         if trimmed.is_empty() {
             output.push(String::new());
-            listed = false;
+            listed = None;
             continue;
         }
-        let (item, text) = if let Some(tag) = trimmed.strip_prefix('@') {
-            (true, tagged(tag))
+        let (mark, text) = if let Some(tag) = trimmed.strip_prefix('@') {
+            ("-", tagged(tag))
+        } else if let Some((mark, text)) = trimmed.split_once(' ').filter(|(mark, _)| {
+            matches!(*mark, "-" | "*" | "+")
+                || mark
+                    .strip_suffix(['.', ')'])
+                    .is_some_and(|number| number.len() < 4 && number.parse::<u16>().is_ok())
+        }) {
+            let bullet = if mark.len() == 1 { "-" } else { mark };
+            (bullet, text.trim_start().to_owned())
         } else {
-            let bullet = trimmed
-                .strip_prefix(['-', '*', '+'])
-                .filter(|rest| rest.starts_with(' '));
-            match bullet {
-                Some(text) => (true, text.trim_start().to_owned()),
-                None => (false, trimmed.to_owned()),
-            }
+            ("", trimmed.to_owned())
         };
         let text = escaped(&text);
-        if item {
-            if !listed && output.last().is_some_and(|last| !last.is_empty()) {
+        if !mark.is_empty() {
+            if listed.is_none() && output.last().is_some_and(|last| !last.is_empty()) {
                 output.push(String::new());
             }
-            output.push(format!("- {text}"));
-            listed = true;
-        } else if listed {
-            output.push(format!("  {text}"));
+            output.push(format!("{mark} {text}"));
+            listed = Some(mark.len() + 1);
+        } else if let Some(indent) = listed {
+            output.push(format!("{}{text}", " ".repeat(indent)));
         } else {
             output.push(text);
         }

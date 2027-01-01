@@ -168,7 +168,7 @@ pub fn ascii_art(view: &View) -> Vec<u16> {
             }
         }
     };
-    let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+    let mut lines: Vec<Vec<u16>> = Vec::new();
     {
         let mut row: f64 = 0.0;
         while row < view.height {

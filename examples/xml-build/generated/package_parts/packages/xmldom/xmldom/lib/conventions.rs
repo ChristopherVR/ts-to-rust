@@ -74,7 +74,7 @@ pub(super) fn has_own_2(object: &Dict<Option<bool>>, key: &Vec<u16>) -> bool {
 }
 
 pub(super) fn has_own_3(object: &SharedDict2, key: &Vec<u16>) -> bool {
-    object.with(|o| o.ref_entries().has(key.as_slice(), false))
+    object.has(key.as_slice(), false)
 }
 
 pub(super) fn is_html_void_element(tag_name: &Option<Vec<u16>>) -> bool {

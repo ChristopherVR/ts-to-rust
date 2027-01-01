@@ -257,6 +257,9 @@ fn shapes(item: &str) -> Vec<&'static str> {
     if item.contains(".is_empty() {") && item.contains(".pop().expect(") {
         lints.push("clippy::manual_while_let_some");
     }
+    if item.contains(".unwrap_or_else(|| ") {
+        lints.push("clippy::unnecessary_lazy_evaluations");
+    }
     if item.contains("match ") {
         lints.extend([
             "unreachable_patterns",

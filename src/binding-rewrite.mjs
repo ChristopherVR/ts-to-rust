@@ -16,6 +16,7 @@ import { projectModules } from './class-rewrite.mjs';
 import { mapPosition } from './js-emit.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits } from './source-edits.mjs';
+import { scriptEntry } from './load-init.mjs';
 
 const K = ts.SyntaxKind;
 const NOTE = ' (in the code as the compiler rewrote it for its var declarations, destructuring assignments or loop heads)';
@@ -168,7 +169,8 @@ export function rewriteBindings(program, entry, host, errorsOf, fail) {
     const checker = current.getTypeChecker();
     const files = [...projectModules(current, checker, current.getSourceFile(entry.fileName))];
     for (;;) {
-      const plan = collect(files, checker, fail, round === 0 ? { unassigned, hoisted } : undefined, current);
+      const script = scriptEntry(current.getSourceFile(entry.fileName), checker);
+      const plan = collect(files, checker, fail, round === 0 ? { unassigned, hoisted } : undefined, current, script);
       if (!plan.edits.size) return changed ? current : undefined;
       for (const file of plan.edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       const next = rebuild(current, host, plan.edits, evaluated);
@@ -236,7 +238,7 @@ export function rebuild(program, host, edits, evaluated) {
 
 // The edits of one round: each file's list, and `varAt(diagnostic)`, the hoisted `var` symbol a
 // diagnostic of the rebuilt program names (first round only).
-function collect(files, checker, fail, vars, program) {
+function collect(files, checker, fail, vars, program, script) {
   const edits = new Map();
   const places = [];
   for (const file of files) {
@@ -247,7 +249,7 @@ function collect(files, checker, fail, vars, program) {
       do name = `${base}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [],
+    const context = { file, checker, fail, fresh, list, script, text: node => node.getText(file), claimed: [],
       isLibrary: source => program.isSourceFileDefaultLibrary(source) };
     if (vars) {
       hoistVars(context, vars, places);
@@ -277,9 +279,10 @@ function collect(files, checker, fail, vars, program) {
 // Rewrites `node` if it is one of the forms; true when its text is replaced (its children are
 // rewritten in a later round).
 function rewriteNode(context, node) {
-  // Module code runs no statements but declarations (the lowering reports them).
-  if (node.parent && ts.isSourceFile(node.parent) && !ts.isVariableStatement(node) && !isFunctionLike(node) && !ts.isClassDeclaration(node)
-      && !ts.isModuleDeclaration(node) && !ts.isExportAssignment(node)) return true;
+  // The top-level statements of a library run at compile time, as written (a script's run when
+  // the program does).
+  if (!context.script && node.parent && ts.isSourceFile(node.parent) && !ts.isVariableStatement(node) && !isFunctionLike(node)
+      && !ts.isClassDeclaration(node) && !ts.isModuleDeclaration(node) && !ts.isExportAssignment(node)) return true;
   if (isDestructuring(node)) return destructuringAssignment(context, node);
   if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
     loopHead(context, node);

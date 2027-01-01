@@ -27,7 +27,8 @@ function sum(chunks: Chunks): string {
 function watch(name: string, s: Gzip, log: Log, chunks: Chunks): void {
   s.on('data', (chunk: Buffer) => { log.put(name + ' data ' + chunk.length); chunks.push(chunk); });
   s.on('end', () => log.put(name + ' end'));
-  s.on('finish', () => log.put(name + ' finish'));
+  // (In a chain of pipes, whether 'finish' or the last 'data' comes first is up to Node.js's threads.)
+  if (!name.startsWith('pipe')) s.on('finish', () => log.put(name + ' finish'));
   s.on('close', () => log.put(name + ' close'));
   s.on('drain', () => log.put(name + ' drain ' + String(s.writableLength)));
   s.on('error', (err: Error) => log.put(name + ' error ' + err.message + ' ' + String((err as { code?: unknown }).code)));
@@ -93,9 +94,9 @@ export async function piped(): Promise<string> {
   const i = createInflateRaw();
   const u = createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: 5 } });
   const v = createBrotliDecompress();
-  watch('d', d, log, a);
-  watch('u', u, log, b);
-  watch('v', v, log, c);
+  watch('pipe d', d, log, a);
+  watch('pipe u', u, log, b);
+  watch('pipe v', v, log, c);
   i.on('end', () => log.put('i end'));
   d.pipe(i).pipe(u).pipe(v);
   d.end(${lit(Buffer.from(text.slice(0, 60000)))});

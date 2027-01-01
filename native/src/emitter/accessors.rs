@@ -51,9 +51,9 @@ const TAKEN: &[&str] = &[
     "push",
     "readable",
     "same",
-    // (Of a module's constant that is set while the program loads, which holds the handle.)
-    "set",
     "shown",
+    // (Of a module's constant that is set while the program loads, which holds the handle.)
+    "store",
     "takes",
     "text",
     "to_json",
@@ -83,6 +83,8 @@ pub(super) fn mark(root: &str) -> String {
 pub(super) struct Class {
     pub(super) fields: Vec<(String, Scalar)>,
     pub(super) array: bool,
+    /// The same for a `Map`, a `Set` or a dictionary.
+    pub(super) keyed: bool,
 }
 
 /// What the program's own code calls.
@@ -92,6 +94,10 @@ struct Used {
     written: BTreeSet<String>,
     /// `at`, `item`, `len`, `is_empty` and `push`.
     array: BTreeSet<&'static str>,
+    /// Those of `KEYED`.
+    keyed: BTreeSet<&'static str>,
+    /// Those the program's dictionaries have (the runtime holds only what is used).
+    dictionary: BTreeSet<&'static str>,
 }
 
 struct Names<'a> {
@@ -100,7 +106,22 @@ struct Names<'a> {
     empty: HashSet<&'a str>,
     /// The field that only shared arrays have.
     items: Option<&'a str>,
+    /// The field that only shared maps, sets and dictionaries have.
+    entries: Option<&'a str>,
 }
+
+/// The methods of shared maps, sets and dictionaries, and whether they change them.
+const KEYED: &[(&str, bool)] = &[
+    ("get", false),
+    ("has", false),
+    ("size", false),
+    ("set", true),
+    ("set_ref", true),
+    ("update_ref", true),
+    ("add", true),
+    ("add_ref", true),
+    ("delete", true),
+];
 
 impl Names<'_> {
     /// The method that reads `field`. (`text()` is a method every object has.)
@@ -129,11 +150,19 @@ impl Names<'_> {
 
 /// `source` with the fields of `classes` (by their hierarchy's root) read and written by methods.
 pub(super) fn with_methods(source: &str, classes: &BTreeMap<String, Class>) -> String {
-    let items: BTreeSet<&str> = classes
-        .values()
-        .filter(|class| class.array)
-        .flat_map(|class| class.fields.iter().map(|(name, _)| name.as_str()))
-        .collect();
+    // The one field of the classes that are `shared`, if no other class has one called so.
+    let only = |shared: fn(&Class) -> bool| {
+        let mut found = classes
+            .values()
+            .filter(|class| shared(class))
+            .flat_map(|class| class.fields.iter().map(|(name, _)| name.as_str()));
+        let name = found.next()?;
+        (found.all(|other| other == name)
+            && !classes
+                .values()
+                .any(|class| !shared(class) && class.fields.iter().any(|(field, _)| field == name)))
+        .then_some(name)
+    };
     let names = Names {
         fields: classes
             .values()
@@ -145,14 +174,17 @@ pub(super) fn with_methods(source: &str, classes: &BTreeMap<String, Class>) -> S
             .filter(|(_, ty)| ty.to_string() == "()")
             .map(|(name, _)| name.as_str())
             .collect(),
-        items: items.first().copied().filter(|name| {
-            items.len() == 1
-                && !classes.values().any(|class| {
-                    !class.array && class.fields.iter().any(|(field, _)| field == name)
-                })
-        }),
+        items: only(|class| class.array),
+        entries: only(|class| class.keyed),
     };
-    let mut used = Used::default();
+    let mut used = Used {
+        dictionary: KEYED
+            .iter()
+            .map(|(method, _)| *method)
+            .filter(|method| has_dictionary_method(source, method))
+            .collect(),
+        ..Used::default()
+    };
     let text = without_steps(&calls(source, &names, &mut used), &mut used);
     let mut result = String::with_capacity(text.len());
     let mut rest = text.as_str();
@@ -235,6 +267,9 @@ fn methods(root: &str, class: &Class, names: &Names, used: &Used) -> String {
             }
         }
     }
+    if let (true, [(field, ty)]) = (class.keyed, class.fields.as_slice()) {
+        text.push_str(&keyed_methods(field, *ty, used));
+    }
     let Some(text) = text.strip_prefix('\n') else {
         return text;
     };
@@ -250,6 +285,128 @@ fn methods(root: &str, class: &Class, names: &Names, used: &Used) -> String {
     format!(
         "\n#[allow(dead_code, clippy::len_without_is_empty, clippy::wrong_self_convention{complexity})]\nimpl self::__tsr_object::Handle<{root}TsrObject> {{\n{text}}}\n"
     )
+}
+
+/// Whether the dictionaries' module in `source` has this method.
+fn has_dictionary_method(source: &str, method: &str) -> bool {
+    source
+        .split_once("mod __tsr_dict {")
+        .is_some_and(|(_, module)| {
+            let end = module.find("\n}").unwrap_or(module.len());
+            module[..end].contains(&format!("pub fn {method}("))
+        })
+}
+
+/// The methods of a handle of a `Map`, a `Set` or a dictionary that the program calls.
+fn keyed_methods(field: &str, ty: Scalar, used: &Used) -> String {
+    let text_key = "::std::vec::Vec<::core::primitive::u16>".to_owned();
+    let (key, value, dict) = if let Some(key) = ty.map_key() {
+        (key.to_string(), ty.map_value(), false)
+    } else if let Some(value) = ty.dict_value() {
+        (text_key.clone(), Some(value), true)
+    } else {
+        return String::new();
+    };
+    let query = if key == text_key {
+        "&[::core::primitive::u16]".to_owned()
+    } else {
+        format!("&<{key} as self::__tsr_map::Key>::Query")
+    };
+    let value = value.map(|value| value.to_string());
+    let mut text = String::new();
+    for (method, changes) in KEYED {
+        if !used.keyed.contains(method) || dict && !used.dictionary.contains(method) {
+            continue;
+        }
+        let (parameters, arguments, result) = match (*method, &value) {
+            ("get", Some(value)) => (
+                format!("key: {query}"),
+                "key",
+                format!(" -> ::core::option::Option<{value}>"),
+            ),
+            ("has", _) if dict => (
+                format!("key: {query}, inherited_names: bool"),
+                "key, inherited_names",
+                " -> bool".to_owned(),
+            ),
+            ("has" | "delete", _) if !dict => {
+                (format!("key: {query}"), "key", " -> bool".to_owned())
+            }
+            ("size", _) if !dict => (String::new(), "", " -> ::core::primitive::f64".to_owned()),
+            ("set", Some(value)) => (
+                format!("key: {key}, value: {value}"),
+                "key, value",
+                String::new(),
+            ),
+            ("set_ref", Some(value)) if !dict => (
+                format!("key: {query}, value: {value}"),
+                "key, value",
+                String::new(),
+            ),
+            ("update_ref", Some(value)) if !dict => (
+                format!(
+                    "key: {query}, value: impl FnOnce(::core::option::Option<{value}>) -> {value}"
+                ),
+                "key, value",
+                String::new(),
+            ),
+            ("add", None) => (format!("value: {key}"), "value", String::new()),
+            ("add_ref", None) => (format!("value: {query}"), "value", String::new()),
+            _ => continue,
+        };
+        let separator = if parameters.is_empty() { "" } else { ", " };
+        let body = match (*changes, result.is_empty()) {
+            (false, _) => format!("self.with(|o| o.ref_{field}().{method}({arguments}))"),
+            (true, false) => {
+                format!("self.with_mut(|o| o.mut_{field}().{method}({arguments}))")
+            }
+            (true, true) => format!(
+                "self.with_mut(|o| {{\n            o.mut_{field}().{method}({arguments});\n        }});"
+            ),
+        };
+        write!(
+            text,
+            "\n    pub fn {method}(&self{separator}{parameters}){result} {{\n        {body}\n    }}\n"
+        )
+        .expect("writing to a String");
+    }
+    text
+}
+
+/// The call of a map's, set's or dictionary's own method that the closure of `.with(..)` or
+/// `.with_mut(..)` in `body` only makes, and where the closure's `)` ends.
+fn keyed_call(
+    body: &str,
+    changes: bool,
+    names: &Names,
+    used: &mut Used,
+) -> Option<(String, usize)> {
+    let access = if changes { "mut" } else { "ref" };
+    let (rest, block) = match body.strip_prefix('{') {
+        Some(rest) => (rest.trim_start(), true),
+        None => (body, false),
+    };
+    let rest = rest.strip_prefix(&format!("o.{access}_{}().", names.entries?))?;
+    // (`set` is not `set_ref`: a `(` follows.)
+    let (method, _) = KEYED.iter().find(|(method, change)| {
+        *change == changes
+            && rest
+                .strip_prefix(method)
+                .is_some_and(|rest| rest.starts_with('('))
+    })?;
+    let list = &rest[method.len() + 1..];
+    let (arguments, end) = arguments(list, names, used)?;
+    // (Only `delete` gives something that is used.)
+    if changes && block == (*method == "delete") {
+        return None;
+    }
+    let mut after = list[end..].strip_prefix(')')?;
+    if block {
+        after = after.strip_prefix(';')?.trim_start().strip_prefix('}')?;
+    }
+    let after = after.strip_prefix(')')?;
+    used.keyed.insert(method);
+    Some((format!(".{method}({arguments})"), body.len() - after.len()))
 }
 
 /// `source` with each closure that only reads or writes a field as a call.
@@ -318,6 +475,9 @@ fn call(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize)> {
                 return Some((call, start + head.len() + end + tail.len()));
             }
         }
+        if let Some((call, end)) = keyed_call(body, false, names, used) {
+            return Some((call, start + end));
+        }
         let items = names.items?;
         for method in ["len", "is_empty"] {
             let read = format!("o.ref_{items}().{method}())");
@@ -351,6 +511,9 @@ fn call(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize)> {
         used.written.insert(field);
         return Some((call, text.len() - value.len() + end + 1));
     }
+    if let Some((call, end)) = keyed_call(body, true, names, used) {
+        return Some((call, start + end));
+    }
     let push = format!("o.mut_{}().push(", names.items?);
     let item = body.strip_prefix(&push)?;
     let (item, end) =
@@ -362,6 +525,21 @@ fn call(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize)> {
 /// The argument at the start of `text` with its own fields read by methods, and where it ends; none
 /// if it is not one expression or needs the object `o` whose lock the closure holds.
 fn argument(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize)> {
+    let end = list_end(text, false)?;
+    let argument = calls(&text[..end], names, used);
+    (!super::classes::names(&argument, "o")).then_some((argument, end))
+}
+
+/// The same of the arguments up to a call's `)`.
+fn arguments(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize)> {
+    let end = list_end(text, true)?;
+    let arguments = calls(&text[..end], names, used);
+    (!super::classes::names(&arguments, "o")).then_some((arguments, end))
+}
+
+/// Where the `)` is that closes the list `text` is the rest of; none if there is more than one
+/// expression before it, unless `several` may be there.
+fn list_end(text: &str, several: bool) -> Option<usize> {
     let bytes = text.as_bytes();
     let (mut at, mut depth) = (0, 0usize);
     loop {
@@ -370,9 +548,10 @@ fn argument(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize
         } else {
             match bytes[at] {
                 b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' if depth == 0 => break,
+                b')' | b']' | b'}' if depth == 0 => return Some(at),
                 b')' | b']' | b'}' => depth -= 1,
-                b',' | b';' if depth == 0 => return None,
+                b',' if depth == 0 && !several => return None,
+                b';' if depth == 0 => return None,
                 _ => {}
             }
             at += 1;
@@ -381,8 +560,6 @@ fn argument(text: &str, names: &Names, used: &mut Used) -> Option<(String, usize
             return None;
         }
     }
-    let argument = calls(&text[..at], names, used);
-    (!super::classes::names(&argument, "o")).then_some((argument, at))
 }
 
 /// `source` with a value only made to be stored written where it is stored: `a.set_qty(b.qty());`
@@ -395,7 +572,7 @@ fn without_steps(source: &str, used: &mut Used) -> String {
     let (mut at, mut copied, mut last) = (0, 0, b';');
     while at < bytes.len() {
         if let Some(end) = skipped(source, at) {
-            if !source[at..].starts_with("//") {
+            if !source[at..].starts_with('/') {
                 last = b'"';
             }
             at = end;
@@ -431,40 +608,105 @@ fn without_steps(source: &str, used: &mut Used) -> String {
     result
 }
 
+/// Whether `value` does no more with the collection `receiver` than read it, which a call that
+/// changes the collection allows its arguments.
+fn only_reads(value: &str, receiver: &str) -> bool {
+    let receiver = receiver.split('.').next().unwrap_or(receiver);
+    value.match_indices(receiver).all(|(at, _)| {
+        let rest = &value[at + receiver.len()..];
+        value[..at].bytes().last().is_some_and(part_of_name)
+            || rest.bytes().next().is_some_and(part_of_name)
+            || ["get", "has", "size", "at", "item", "len", "is_empty"]
+                .iter()
+                .any(|method| {
+                    rest.strip_prefix('.')
+                        .and_then(|rest| rest.strip_prefix(method))
+                        .is_some_and(|rest| rest.starts_with('('))
+                })
+    })
+}
+
 /// The statement for the block `text` starts with, and where that ends.
 fn step(text: &str) -> Option<(String, usize)> {
     let word = |text: &str| text.bytes().position(|byte| !part_of_name(byte));
-    let body = text[1..].trim_start().strip_prefix("let ")?;
-    let end = word(body)?;
-    let name = &body[..end];
-    if name != "__tsr_value" && name != "arg0" {
-        return None;
+    let mut rest = text[1..].trim_start();
+    let mut values: Vec<(&str, &str)> = Vec::new();
+    let mut object = None;
+    if let Some(value) = rest.strip_prefix("let __tsr_object = ") {
+        let at = statement_end(value)?;
+        object = Some(&value[..at]).filter(|value| super::classes::is_chain(value));
+        object?;
+        rest = value.get(at + 1..)?.trim_start();
     }
-    let value = body[end..].strip_prefix(" = ")?;
-    let at = statement_end(value)?;
-    let store = value.get(at + 1..)?.trim_start();
-    let receiver = word(store)?;
-    let method = store[receiver..].strip_prefix('.')?;
+    while let Some(body) = rest.strip_prefix("let ") {
+        let end = word(body)?;
+        let name = &body[..end];
+        if !(name == "__tsr_value" && values.is_empty()
+            || name == format!("__tsr_arg{}", values.len()))
+        {
+            return None;
+        }
+        let value = body[end..].strip_prefix(" = ")?;
+        let at = statement_end(value)?;
+        values.push((name, &value[..at]));
+        rest = value.get(at + 1..)?.trim_start();
+    }
+    let mut receiver = word(rest)?;
+    // (`o.mut_entries()`, of an object whose lock the code holds.)
+    if let Some(field) = rest[receiver..].strip_prefix(".mut_") {
+        let end = word(field)?;
+        field[end..].strip_prefix("().")?;
+        receiver += ".mut_".len() + end + "()".len();
+    }
+    let method = rest[receiver..].strip_prefix('.')?;
     let end = word(method)?;
-    if receiver == 0 || method[..end] != *"push" && !method.starts_with("set_") {
+    let name = &method[..end];
+    if values.is_empty()
+        || receiver == 0
+        || name != "push"
+            && !name.starts_with("set_")
+            && !KEYED
+                .iter()
+                .any(|(known, changes)| *changes && *known == name)
+    {
         return None;
     }
-    // (A `Vec` is borrowed before the value to push is made.)
-    if method.starts_with("push") && super::classes::names(&value[..at], &store[..receiver]) {
+    let receiver = match (&rest[..receiver], object) {
+        ("__tsr_object", Some(object)) => object,
+        (_, Some(_)) => return None,
+        (receiver, None) => receiver,
+    };
+    // (A `Vec` or a `Map` is borrowed before the values for it are made.)
+    let held =
+        object.is_none() && (name == "push" || name == "set_ref" || !name.starts_with("set_"));
+    if held && values.iter().any(|(_, value)| !only_reads(value, receiver)) {
         return None;
     }
-    let rest = method[end..].strip_prefix('(')?.strip_prefix(name)?;
-    let rest = rest.strip_prefix(')')?;
+    let rest = method[end..].strip_prefix('(')?;
+    // (A key that is only borrowed may come before them.)
+    let (key, rest) = if name == "set_ref" && !rest.starts_with(values[0].0) {
+        let at = rest.find(", ")?;
+        let key = &rest[..at];
+        let variable = key.strip_suffix(".as_slice()").unwrap_or(key);
+        let fixed = variable
+            .strip_prefix("js!(\"")
+            .and_then(|text| text.strip_suffix("\")"))
+            .is_some_and(|text| !text.contains('"'));
+        if !fixed && !variable.trim_start_matches('&').bytes().all(part_of_name) {
+            return None;
+        }
+        (&rest[..at + 2], &rest[at + 2..])
+    } else {
+        ("", rest)
+    };
+    let given: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
+    let rest = rest.strip_prefix(&given.join(", "))?.strip_prefix(')')?;
     let rest = rest.strip_prefix(';').unwrap_or(rest).trim_start();
     let rest = rest.strip_prefix('}')?;
     let rest = rest.strip_prefix(';').unwrap_or(rest);
+    let given: Vec<&str> = values.iter().map(|(_, value)| *value).collect();
     Some((
-        format!(
-            "{}.{}({});",
-            &store[..receiver],
-            &method[..end],
-            &value[..at]
-        ),
+        format!("{receiver}.{name}({key}{});", given.join(", ")),
         text.len() - rest.len(),
     ))
 }
@@ -508,4 +750,48 @@ fn statement_end(text: &str) -> Option<usize> {
         at += 1;
     }
     (at < bytes.len()).then_some(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Used, without_steps};
+
+    fn becomes(source: &str, expected: &str) {
+        assert_eq!(without_steps(source, &mut Used::default()), expected);
+    }
+
+    #[test]
+    fn writes_values_where_they_are_stored() {
+        becomes(
+            "f();\n    { let __tsr_arg0 = P { x: a, y: b }; list.push(__tsr_arg0) };\n",
+            "f();\n    list.push(P { x: a, y: b });\n",
+        );
+        becomes(
+            "if a {\n { let __tsr_arg0 = k.id(); let __tsr_arg1 = 2_f64; m.set(__tsr_arg0, __tsr_arg1) };\n}",
+            "if a {\n m.set(k.id(), 2_f64);\n}",
+        );
+        becomes(
+            "a(); { let __tsr_object = g.get(k).expect(\"is\"); let __tsr_arg0 = b.clone(); __tsr_object.push(__tsr_arg0) };",
+            "a(); g.get(k).expect(\"is\").push(b.clone());",
+        );
+        becomes(
+            "a(); { let __tsr_arg0 = f(b); m.set_ref(k.as_slice(), __tsr_arg0) };",
+            "a(); m.set_ref(k.as_slice(), f(b));",
+        );
+        becomes(
+            "a(); /* 1 */ { let __tsr_arg0 = m.get(k) + 1.0; m.set_ref(k, __tsr_arg0) };",
+            "a(); /* 1 */ m.set_ref(k, m.get(k) + 1.0);",
+        );
+        becomes(
+            "a(); { let __tsr_arg0 = k.id(); let __tsr_arg1 = w / 2.0; o.mut_entries().set(__tsr_arg0, __tsr_arg1) };",
+            "a(); o.mut_entries().set(k.id(), w / 2.0);",
+        );
+        for same in [
+            "a(); { let __tsr_arg0 = list.pop(); list.push(__tsr_arg0) };",
+            "a(); { let __tsr_arg0 = f(b); m.set_ref(g(c), __tsr_arg0) };",
+            "let a = { let __tsr_arg0 = b; list.push(__tsr_arg0) };",
+        ] {
+            becomes(same, same);
+        }
+    }
 }

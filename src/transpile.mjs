@@ -26971,7 +26971,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (dataRoot(init) && ts.isIdentifier(decl.name) && (!mutable && elementOf(expr.type) || dataReassigned(decl))) {
           // Module data never changes, and this local cannot change it either (a `let` is
           // only given other module data): a copy is indistinguishable from the shared value.
-          if (!elementOf(expr.type) && !dictOf(expr.type)) fail(decl, 'only arrays and dictionaries read from module data can be bound to a local');
+          if (!elementOf(expr.type) && !dictOf(expr.type) && !keyOf(expr.type)) {
+            fail(decl, 'only arrays, dictionaries, Maps and Sets read from module data can be bound to a local');
+          }
           const symbol = checker.getSymbolAtLocation(decl.name);
           if (pushedArrays.has(symbol)) failShared(decl, shareableKind(expr.type), 'an array read from module data cannot change (JavaScript would change the shared data)');
           loopBorrowed.add(symbol);
@@ -35877,6 +35879,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       usedData.add(state);
       const k = coerce(expression(node.arguments[0], locals), keyOf(state.type), node.arguments[0]);
       return { type: 'bool', ir: { kind: 'mutate', target: { kind: 'static', name: state.irName }, op: 'delete', args: [k] } };
+    }
+    // (A shared handle under a name of its own.)
+    const named = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver))?.type;
+    const shared = named && sharedCollectionOf(named)?.items.type;
+    if (shared && keyOf(shared) && node.arguments.length === 1) {
+      const object = expression(receiver, locals);
+      const k = coerce(expression(node.arguments[0], locals), keyOf(shared), node.arguments[0]);
+      return { type: 'bool', ir: { kind: 'mutate', target: { kind: 'field', object: object.ir, field: 'items' }, op: 'delete', args: [k] } };
     }
     if (!ts.isPropertyAccessExpression(receiver) || q(receiver)) return undefined;
     const member = memberAt(receiver, true);

@@ -277,7 +277,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     clippy::redundant_pattern_matching
 )]
 pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
-    let mut entries: Vec<WordCount> = Vec::<WordCount>::new();
+    let mut entries: Vec<WordCount> = Vec::new();
     for (word, &count) in this.counts().iter() {
         entries.push(WordCount {
             word: word.clone(),
@@ -364,18 +364,11 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
     for line in __tsr_text_ops::split_prefixed(text.as_slice(), 13, 10).map(<[u16]>::to_vec) {
         text_stats_add_line(&stats, line);
     }
-    let width: f64 = {
-        let values_1: Vec<f64> = text_stats_top_words(&stats, limit)
+    let width: f64 = __tsr_int_ops::max(
+        text_stats_top_words(&stats, limit)
             .iter()
-            .map(|entry| entry.word.len() as f64)
-            .collect::<Vec<_>>();
-        let source_1 = values_1.as_slice();
-        source_1
-            .iter()
-            .fold(f64::NEG_INFINITY, |extremum: f64, &item| {
-                __tsr_int_ops::max([extremum, item])
-            })
-    };
+            .map(|entry| entry.word.len() as f64),
+    );
     let rows: Vec<Vec<u16>> = text_stats_top_words(&stats, limit)
         .iter()
         .enumerate()

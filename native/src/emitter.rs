@@ -26,6 +26,7 @@ mod load;
 mod locks;
 mod moves;
 mod namespaces;
+mod narrowed;
 mod outside;
 mod parentheses;
 mod paths;
@@ -33,6 +34,7 @@ mod promises;
 mod regexp;
 mod spills;
 mod strings;
+mod tidy;
 mod views;
 mod weak;
 
@@ -1445,7 +1447,7 @@ impl<'m> Emitter<'m> {
             output.insert_str(header, &line);
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
-        let output = accessors::with_methods(&output, &handles);
+        let output = tidy::tidy(&accessors::with_methods(&output, &handles));
         // (By the names as emitted.)
         let stems: HashMap<&str, String> = emitter
             .files
@@ -1459,7 +1461,9 @@ impl<'m> Emitter<'m> {
             .collect();
         let placed = module.comments.place(
             &paths::hoist_allows(&paths::readable(&paths::shorten(
-                &lints::allow_source_shapes(&else_ifs::with_else_ifs(&output)),
+                &lints::allow_source_shapes(&narrowed::with_patterns(&else_ifs::with_else_ifs(
+                    &output,
+                ))),
             ))),
             &module.docs,
             |name| {
@@ -4519,6 +4523,45 @@ impl<'m> Emitter<'m> {
         let value = self.render_expression(key, scope, true)?.rust;
         let temp = self.fresh_local_name("__tsr_key", scope);
         Ok((vec![(temp.clone(), format!("&{value}"))], temp))
+    }
+
+    /// `Math.max(...numbers)`, which is a fold of the front end: `max(numbers.iter().copied())`.
+    fn extremum_of(
+        &self,
+        input: &Expr,
+        callback: &Callback,
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        let (Some("__tsr_extremum"), [Stmt::Return { value }]) =
+            (callback.accumulator.as_deref(), callback.body.as_slice())
+        else {
+            return Ok(None);
+        };
+        let Expr::Extremum { op, .. } = value else {
+            return Ok(None);
+        };
+        if matches!(input, Expr::Dyn { .. })
+            || self.expression_type(input, scope)?.element() != Some(Scalar::F64)
+        {
+            return Ok(None);
+        }
+        let values = if is_fresh(input) {
+            let values = self.expression(input, scope)?.rust;
+            values
+                .strip_suffix(".collect::<::std::vec::Vec<_>>()")
+                .map_or_else(|| values.clone(), str::to_owned)
+        } else {
+            format!("{}.iter().copied()", self.array_view(input, scope)?)
+        };
+        let name = match op {
+            Extremum::Min => "min",
+            Extremum::Max => "max",
+        };
+        self.require_helpers(&[name]);
+        Ok(Some(format!(
+            "self::{}::{name}({values})",
+            self.int_module()
+        )))
     }
 
     /// `items.map(callback)` and the other callback methods, as a block expression.
@@ -9714,7 +9757,8 @@ impl<'m> Emitter<'m> {
                 (
                     *ty,
                     format!(
-                        "self::__tsr_dict::Dict::<{value}>::from_entries({values}.into_iter().map(|pair| {entry}).collect())"
+                        "self::__tsr_dict::Dict::<{value}>::from_entries({})",
+                        pairs(&values, &entry)
                     ),
                 )
             }
@@ -9750,7 +9794,8 @@ impl<'m> Emitter<'m> {
                 (
                     *ty,
                     format!(
-                        "self::__tsr_map::Map::<{key}, {value}>::from_entries({values}.into_iter().map(|pair| {entry}).collect())"
+                        "self::__tsr_map::Map::<{key}, {value}>::from_entries({})",
+                        pairs(&values, &entry)
                     ),
                 )
             }
@@ -10291,7 +10336,12 @@ impl<'m> Emitter<'m> {
                 callback,
                 initial,
                 live,
-            } => self.array_callback(*op, input, callback, initial.as_deref(), *live, scope)?,
+            } => match self.extremum_of(input, callback, scope)? {
+                Some(found) => (Scalar::F64, found),
+                None => {
+                    self.array_callback(*op, input, callback, initial.as_deref(), *live, scope)?
+                }
+            },
             Expr::ArraySort {
                 input,
                 callback,
@@ -12720,6 +12770,26 @@ impl<'m> Emitter<'m> {
                     || constant
                 {
                     (defined, format!("({value}).unwrap_or({default})"))
+                } else if in_closure(&default) {
+                    // (Reads and arithmetic alone may be done early, too.)
+                    let default = without_parens(&default);
+                    let call = default.strip_suffix("()").filter(|path| {
+                        path.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
+                    });
+                    let value = match call {
+                        Some(path) => format!("({value}).unwrap_or_else({path})"),
+                        None if default.contains(['[', '{', '!'])
+                            || default.match_indices('(').any(|(at, _)| {
+                                default[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                            })
+                            || defined != Scalar::F64 =>
+                        {
+                            format!("({value}).unwrap_or_else(|| {default})")
+                        }
+                        None => format!("({value}).unwrap_or({default})"),
+                    };
+                    (defined, value)
                 } else {
                     let optional = self.fresh_local_name("__tsr_byte_optional", scope);
                     let binding = self.fresh_local_name("__tsr_byte_value", scope);
@@ -12978,6 +13048,43 @@ impl<'m> Emitter<'m> {
     }
 }
 
+/// The entries `entry` makes of each `pair` of `values`, as a vector.
+fn pairs(values: &str, entry: &str) -> String {
+    let Some(mapped) = values.strip_suffix(".collect::<::std::vec::Vec<_>>()") else {
+        return format!("{values}.into_iter().map(|pair| {entry}).collect()");
+    };
+    // `.map(|x| Pair { _0: a, _1: b })` makes `(a, b)` of each `x`.
+    let direct = || {
+        let (source, closure) = mapped.strip_suffix(" })")?.rsplit_once(".map(|")?;
+        let (pattern, record) = closure.split_once("| ")?;
+        let (name, fields) = record.split_once(" { ")?;
+        let (first, second) = entry
+            .strip_prefix("(pair.")?
+            .strip_suffix(')')?
+            .split_once(", pair.")?;
+        let fields = fields.strip_prefix(first)?.strip_prefix(": ")?;
+        let (key, value) = fields.split_once(&format!(", {second}: "))?;
+        let whole = |text: &str| !text.contains(['{', '}', ';', '|']);
+        (is_path(name) && whole(pattern) && whole(key) && whole(value))
+            .then(|| format!("{source}.map(|{pattern}| ({key}, {value})).collect()"))
+    };
+    direct().unwrap_or_else(|| format!("{mapped}.map(|pair| {entry}).collect()"))
+}
+
+/// Whether the value `rust` can be made in a closure: nothing in it leaves the function or gives a
+/// variable its value.
+fn in_closure(rust: &str) -> bool {
+    !rust.contains(['?', '=', ';'])
+        && !rust
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| {
+                matches!(
+                    word,
+                    "return" | "break" | "continue" | "await" | "panic" | "unreachable"
+                )
+            })
+}
+
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
     ty.is_composite()
@@ -13060,11 +13167,24 @@ pub mod __tsr_func {
     pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub __TSR_ENV, pub usize);
 
     impl<F: ?Sized> Func<F> {
+        pub fn new(function: ::std::sync::Arc<F>) -> Self {
+            Self(function, __TSR_ENV_DEFAULT, 0)
+        }
+
         pub fn identity(&self) -> usize {
             if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
         }
 
 __TSR_MODULE_CONSTRUCTOR__TSR_SLOT
+    /// (So that `function(x)` calls it.)
+    impl<F: ?Sized> ::core::ops::Deref for Func<F> {
+        type Target = F;
+
+        fn deref(&self) -> &F {
+            &self.0
+        }
+    }
+
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
             Self(::std::sync::Arc::clone(&self.0), __TSR_ENV_CLONE, self.2)

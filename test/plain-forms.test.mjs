@@ -257,3 +257,128 @@ console.log([2.5, -2.5, -0.2, 0.49999999999999994, NaN, -Infinity, 1e300, 450359
   assert.match(rust, /-> D \{\s*Handle::new\(DTsrObject::D \{\s*x: y,\s*y: x,\s*next: None,?\s*\}\)\s*\}/u);
   assert.match(rust, /__tsr_int_ops::round\(v\)/u);
 });
+
+test('values that may be missing are taken by patterns', t => {
+  const rust = script(t, `
+type D = { sites: number[]; av?: Record<string, number>; name?: string; n?: number }; const defs = new Map<string, D>([['a', { sites: [1, 2], name: 'A' }], ['b', { sites: [] }], ['c', { sites: [3], name: '', n: 0, av: { q: 1 } }]]);
+function first(k: string): number | null { const d = defs.get(k); if (!d || d.sites.length === 0) return null; return d.sites[0]! + d.sites.length; }
+function up(t?: string): string { if (!t) return '-'; return t.toUpperCase() + t.length; } function up2(t: string | undefined): string { if (t) { return t + t; } return 'none'; }
+function pos(n?: number): number { if (n === undefined || n < 0 || n > 10) { return -1; } return n * n; } function pos2(n?: number): number { if (!n) return -1; return 10 / n; }
+function named(k: string): string { const d = defs.get(k); const nm = d?.name; if (!nm || nm.length > 3) return 'x' + String(nm); for (const s of d!.sites) { if (s > 1) return nm + s; } return nm; }
+function pick(k: string): number[] { const d = defs.get(k); const r = d !== undefined ? d.sites : undefined; const q = d ? d.n ?? 5 : 7; const has = d !== undefined && d.sites.length > 1; const not = d === undefined || d.sites.includes(3); return [...(r ?? []), q, has ? 1 : 0, not ? 1 : 0]; }
+function keys(a?: Record<string, number>): string { if (a && 'q' in a) { return 'q' + a['q']; } if (a) { const k = Object.keys(a); return k.join(); } return 'no'; }
+function loop(ts: (string | undefined)[]): string { let out = ''; for (const t of ts) { if (!t || t === 'skip') continue; if (t === 'end') break; out += t; } let cur: string | undefined = 'abc'; while (cur) { out += cur.length; cur = cur.length > 1 ? cur.slice(1) : undefined; } return out; }
+function swap(x?: D, y?: D): number { if (x && y && x.sites.length > y.sites.length) return 1; if (x === undefined) { return y ? 2 : 3; } if (y) { y.sites.push(4); return x.sites.length + y.sites.length; } return 0; }
+function thrown(t?: string): string { if (!t) { throw new Error('no text'); } return t; } function opt(d?: D): D { if (!d) return { sites: [9] }; d.n = (d.n ?? 0) + 1; return d; }
+console.log(first('a'), first('b'), first('z'), up('ab'), up(''), up(), up2('q'), up2(''), pos(3), pos(-1), pos(11), pos(), pos2(5), pos2(0), pos2(NaN), named('a'), named('c'), named('z'));
+console.log(pick('a'), pick('c'), pick('z'), keys({ q: 2 }), keys({ r: 2 }), keys(), loop(['a', undefined, 'skip', '', 'b', 'end', 'c']), swap({ sites: [1, 2] }, { sites: [] }), swap(), swap(undefined, { sites: [] }), swap({ sites: [1] }, { sites: [1, 2] }), swap({ sites: [] }));
+try { thrown(''); } catch (e) { console.log((e as Error).message); } console.log(thrown('ok'), opt(), opt(defs.get('b')), opt(defs.get('b')), defs.get('b'));
+  `);
+  for (const form of [/let d = DEFS\s*\.get\(k\.as_slice\(\)\)\s*\.filter\(/u, /let Some\(t\) = t\.as_ref\(\)\.filter\(\|t\| !t\.is_empty\(\)\) else \{/u,
+    /let Some\(n\) = n\.filter\(\|&n\| !\(n < 0\.0 \|\| n > 10\.0\)\) else \{/u, /if let Some\(a\) = &a && a\.has\(js!\("q"\), true\) \{/u]) assert.match(rust, form);
+});
+
+test('more values that may be missing', t => script(t, `
+type N = { v: number; next?: N; tag?: string; w?: number }; const mk = (v: number, next?: N, tag?: string): N => ({ v, ...(next ? { next } : {}), ...(tag !== undefined ? { tag } : {}) });
+function find(ns: readonly N[], v: number): N | undefined { return ns.find(n => n.v === v); } function num(ns: readonly N[], v: number): number | undefined { const n = find(ns, v); return n ? n.v * 2 : undefined; }
+function a(ns: readonly N[], v: number): string { const n = find(ns, v); if (!n) return 'none'; n.v += 1; return n.v + (n.tag ?? '-'); }
+function b(ns: readonly N[], v: number): number { const x = num(ns, v); if (x === undefined) { return -1; } const y = x + 1; return y * x; }
+function c(ns: readonly N[]): string { let out = ''; for (const n of ns) { const t = n.tag; if (t === undefined) continue; if (t.length > 3) break; out += t + t.length; } return out; }
+function d(n: N | undefined, t: string | undefined, k?: number): string { if (n !== undefined) { const m = n.next; if (m) return 'm' + m.v; } if (t !== undefined && t.length > 1) return t.toUpperCase(); else if (k !== undefined) return 'k' + k.toFixed(1); return t ?? 'nothing'; }
+function e(n?: N): string[] { const out: string[] = []; if (n) { [1, 2].forEach(i => { out.push(i + ':' + n.v); }); } return out; }
+function f(n?: N): (() => number) | undefined { if (!n) return undefined; return () => n.v; } function g(t?: string): (() => string) | undefined { if (t !== undefined) { return () => t + '!'; } return undefined; }
+function h(k?: number, l?: number): number { if (k !== undefined && l !== undefined && k > l) return k - l; if (k === undefined) { return l === undefined ? 0 : l; } return k; }
+function i(k: number | undefined): number { let x = k; if (x === undefined) { x = 3; } if (x !== undefined) { x = x + 1; } return x; } function j(n: N | undefined): N | undefined { if (n === undefined) return undefined; return n.next; }
+function same(x: number | undefined): string { if (x !== undefined) { const r = [4, 5].map(x => x * 2); return r.join() + x; } return 'u'; }
+const ns = [mk(1, undefined, 'ab'), mk(2, mk(3), 'abc'), mk(4), mk(5, undefined, 'long'), mk(6, undefined, 'z')];
+console.log(a(ns, 1), a(ns, 9), b(ns, 2), b(ns, 8), c(ns), d(ns[1], 'qq'), d(undefined, 'qq'), d(ns[2], 'q', 2), d(undefined, undefined), e(ns[0]), e(), f(ns[3])?.(), f()?.(), g('a')?.(), g()?.());
+console.log(h(3, 1), h(1, 3), h(undefined, 4), h(), i(1), i(undefined), j(ns[1])?.v, j(undefined), same(7), same(undefined));
+const m = new Map<string, number[]>(); for (const [k, v] of [['a', 1], ['b', 2], ['a', 3]] as [string, number][]) { const l = m.get(k); if (l === undefined) { m.set(k, [v]); continue; } l.push(v); } console.log(m);
+async function later(n?: N): Promise<string> { if (n === undefined) return 'no'; await Promise.resolve(); const t = n.tag; if (t !== undefined) { await Promise.resolve(); return t + n.v; } return 'untagged'; } later(ns[4]).then(console.log); later().then(console.log); later(ns[2]).then(console.log);
+function* gen(n?: N): Generator<number> { if (n) { yield n.v; const w = n.w; if (w === undefined) return; yield w; } } console.log([...gen({ v: 1, w: 2 }), ...gen(), ...gen({ v: 9 })]);
+function t(n: N | undefined): string { try { if (!n) throw new Error('missing'); return 'v' + n.v; } catch (e) { return (e as Error).message; } } console.log(t(ns[0]), t(undefined));
+`));
+
+test('loops that take from a list, numbered lists in documentation', t => {
+  const rust = script(t, `
+function drain(n: number): number[] { const stack = [n]; const out: number[] = []; while (stack.length > 0) { const x = stack.pop()!; out.push(x); if (x > 3) { stack.push(x - 1, x - 3); continue; } } return out; }
+function walk(root: { id: string; kids: string[] }, all: Map<string, { id: string; kids: string[] }>): string { const todo = [root]; let s = ''; while (todo.length) { const at = todo.pop()!; s += at.id; for (const k of at.kids) { const kid = all.get(k); if (kid) todo.push(kid); } } return s; }
+/** Sorts.
+ *
+ * As follows:
+ *  1. First this, which goes on
+ *     on the next line.
+ *  2. Then that.
+ *
+ * @param xs - what to sort, which
+ *   goes on too
+ */
+function sorted(xs: number[]): number[] { return [...xs].sort((a, b) => { if (a !== b) return b - a; return 0; }); }
+function last(ns: number[]): number { const q = ns.slice(); while (q.length > 0) { const y = q.pop()!; if (y > 2) return y; } return -1; }
+console.log(drain(7), walk({ id: 'r', kids: ['a', 'b'] }, new Map([['a', { id: 'a', kids: ['b'] }], ['b', { id: 'b', kids: [] }]])), sorted([1, 3, 2]), last([5, 1]), last([]));
+  `);
+  assert.match(rust, /while let Some\(x\) = stack\.pop\(\) \{/u);
+  assert.match(rust, /\/\/\/ 1\. First this, which goes on\n\/\/\/ {4}on the next line\./u);
+});
+
+test('shared maps, sets and dictionaries change and are read in one call', t => {
+  const rust = script(t, `
+type G = { out: Map<string, string[]>; seen: Set<string>; n: Record<string, number> };
+function make(): G { return { out: new Map([['a', ['x']]]), seen: new Set(['q']), n: { z: 1 } }; }
+function link(g: G, from: string, to: string): number { const l = g.out.get(from) ?? []; if (!g.out.has(from)) g.out.set(from, l); g.out.get(from)!.push(to + l.length); g.seen.add(to); g.seen.add(from + to); return g.out.size + g.seen.size; }
+function count(words: string[], into: Map<string, number>): void { for (const w of words) { into.set(w, (into.get(w) ?? 0) + 1); } into.delete('no'); if (into.delete('gone')) into.set('was', 1); }
+function dict(d: Record<string, number>, k: string): number { d[k] = (d[k] ?? 0) + 2; d['q'] = k.length; return k in d ? d[k]! : -1; }
+const shared = new Map<string, number>(); const alias = shared; const registry = new Map<string, { get: number; set: string; add: Set<number> }>();
+function reg(k: string): { get: number; set: string; add: Set<number> } { let r = registry.get(k); if (!r) { r = { get: k.length, set: k, add: new Set() }; registry.set(k, r); } r.get += 1; r.set = r.set + '!'; r.add.add(r.get); r.add.add(NaN); return r; }
+const byObj = new Map<object, string>(); const num = new Map<number, number[]>(); function nums(m: Map<number, number[]>, at: number): number[] { const a = m.get(at); if (a) { a.push(at); return a; } const b = [at]; m.set(at, b); return b; }
+const g = make(); const h = g; console.log(link(g, 'a', 'b'), link(h, 'c', 'd'), g.out, g.seen, g.out.get('a')!.length, h.out.get('a')!.join());
+count(['x', 'y', 'x', 'gone'], shared); count(['x'], alias); console.log(shared, alias.size, dict(g.n, 'z'), dict(h.n, 'k'), g.n);
+console.log(reg('ab').get, reg('ab').set, reg('ab'), registry.size); const key = { a: 1 }; byObj.set(key, 'one'); byObj.set({ a: 1 }, 'two'); console.log(byObj.get(key), byObj.size, nums(num, 2), nums(num, 2), nums(num, 0), num.has(-0));
+class Store { get = (k: string): number => shared.get(k) ?? -1; set = (k: string, v: number): void => { shared.set(k, v); }; size = 3; has = true; } const st = new Store(); const st2 = st; st2.set('w', 9); console.log(st.get('w'), st.get('none'), st.size, st2.has);
+function order(m: Map<string, number>): string { const n = m; let log = ''; const v = (x: string): string => { log += x; return x; }; n.set(v('1'), v('22').length).set(v('3'), m.size); return log + [...n.entries()].join(';') + n.get(v('1')) + log; } console.log(order(new Map([['0', 0]])), order(shared));
+  `);
+  assert.match(rust, /into\.update_ref\(w\.as_slice\(\), \|entry\| entry\.unwrap_or\(0\.0\) \+ 1\.0\);/u);
+  assert.match(rust, /= into\.delete\(js!\("gone"\)\);/u);
+});
+
+test('function values are called as functions, and Math.max takes a list', t => {
+  const rust = script(t, `
+type El = { id: string; w: number; h: number; on?: (n: number) => number };
+const els: El[] = [{ id: 'a', w: 3, h: 4 }, { id: 'b', w: 9, h: -0, on: n => n * 2 }, { id: 'c', w: NaN, h: 1 }];
+const sizes = new Map(els.map(e => [e.id, e.w * 2])); const names = new Map<string, string>(els.map(e => [e.id, e.id + '!'])); const both = Object.fromEntries(els.map(e => [e.id, e.h]));
+function log(n: number, seen: number[]): number { seen.push(n); return n; }
+function most(xs: number[], seen: number[]): number { const top = Math.max(...xs.map(x => log(x, seen))); return top + Math.min(...xs) + Math.max(0, ...xs) + Math.max(...xs.filter(x => x > 1)); }
+function make(k: number): (n: number) => number { const inner = (n: number): number => { if (n > 50) throw new Error('big ' + n); return n * k; }; return n => inner(inner(n)) + inner(1); }
+function pick(a: number | undefined, e: El, d?: string): string { const w = a ?? e.w; const t = d ?? e.id.toUpperCase(); const q = a ?? e.w * 2 - 1; const r = sizes.get(e.id) ?? most([e.h, 2], []); const f = e.on ?? make(2); return [w, t, q, r, f(3)].join(); }
+function run(fs: ((n: number) => number)[], x: number): number { let t = 0; let g = fs[0]!; for (const f of fs) { t += f(x); g = f; t += g(g(1)); } const h = { f: g, k: 1 }; return t + h.f(x) + h.k + els[1]!.on!(4); }
+function turn(a: number, b: number): number { return (-a) * b + -a / 2 - (-b) + Math.PI * (-a % 4) + (-a) ** 2 + Math.abs(-a); }
+const seen: number[] = []; console.log(most([2, 5, 3], seen), seen, Math.max(...els.map(e => e.w)), Math.max(...[] as number[]), Object.is(Math.max(...els.map(e => e.h).filter(h => h === 0)), -0));
+console.log(sizes, names, both, pick(undefined, els[1]!), pick(0, els[0]!, ''), pick(NaN, els[2]!, 'd'), run([make(1), make(3)], 2), turn(5, 7), turn(-0, 1));
+try { make(3)(20); } catch (e) { console.log((e as Error).message); } class K { cb: (s: string) => string; constructor(cb: (s: string) => string) { this.cb = cb; } go(s: string): string { const old = this.cb; this.cb = t => old(t) + '.'; return this.cb(s) + old(s); } } const k = new K(s => s + '?'); console.log(k.go('a'), k.go('b'), k.cb('c'));
+const PI = 3; function sel(list: string[], by: Map<string, number>): number { return list.reduce((n, s) => n + (by.get(s.trim()) ?? PI), 0); } console.log(sel([' a', 'zz', 'b '], sizes));
+  `);
+  for (const form of [/inner\(inner\(n\)\?\)\? \+ inner\(1\.0\)\?/u, /a\.unwrap_or\(e\.w\)/u, /\(h\.f\)\(x\)\?/u, /__tsr_int_ops::min\(xs\.items\(\)\)/u]) assert.match(rust, form);
+});
+
+test('chained assignments are one each, and a dictionary takes the entries of others', t => {
+  const rust = script(t, `
+let x: number, y: number; x = y = 3; const a = [1, 2, 3]; const b = [0, 0, 0]; const t = a[0] = b[2] = 8; let i = 1; a[i] = i = 2; console.log(x + y, a, b, t, i); a[i] = b[i] = i * 10; console.log(a, b);
+class P { w = 0; h = 0; s = { l: '', r: '' }; log: string[] = []; set z(v: number) { this.log.push('z' + v); this.w = v; } get z(): number { return this.w; }
+  size(n: number): this { this.w = this.h = n * 2; if (n > 1) this.s.l = this.s.r = \`\${n}px\`; return this; } }
+let calls = 0; const next = (): number => ++calls;
+function chain(): string { let x: number, y: number; x = y = next(); const a = [1, 2, 3]; const b = [0, 0, 0]; const t = a[0] = b[2] = next(); const p = new P().size(1); const q = new P().size(3);
+  q.h = q.z = next(); const u = q.w = 7; return [x + y, ...a, ...b, t, p.w, p.h, p.s.l, q.w, q.h, q.s.l, q.s.r, ...q.log, u].join(); }
+console.log(chain());
+const rec: Record<string, number> = { a: 1 }; Object.assign(rec, { b: 2, a: 3 }); const src: Record<string, number> = { z: 9, '2': 1 }; Object.assign(rec, src); Object.assign(rec, rec); console.log(rec);
+function merged(a: Record<string, string>, b?: Record<string, string>): Record<string, string> { const o: Record<string, string> = {}; Object.assign(o, a, b); if (b) Object.assign(o, b, a); return o; }
+const one = merged({ q: '1' }), two = merged({ q: '1' }, { q: '2', k: 'x' }); console.log(one, two);
+  `);
+  assert.doesNotMatch(rust, /__tsr_assigned/u);
+});
+
+test('top-level code of a script takes values apart into variables and fields', t => {
+  script(t, `
+let a = 0, b = 0; [a, b] = [b + 1, a + 2]; const q = { x: 1, y: 2 }; ({ x: q.x, y: q.y } = { x: 5, y: 6 }); [q.x, q.y] = [q.y, q.x]; console.log(a, b, q);
+let c = 1; function swap(): void { [a, c] = [c, a]; } swap(); console.log(a, c); const l = [1, 2, 3]; for (const k of [0, 1]) { [l[k], l[2]] = [l[2]!, l[k]!]; } console.log(l);
+  `);
+});

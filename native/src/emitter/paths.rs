@@ -253,7 +253,11 @@ const TYPES: &[(&str, &str)] = &[
     ("self::__tsr_async::Promise", "Promise"),
     ("self::__tsr_symbol::Symbol", "Symbol"),
     ("self::__tsr_dict::Dict", "Dict"),
+    ("self::__tsr_func::Func", "Func"),
 ];
+
+/// The constant of `Math.PI`.
+const PI: (&str, &str) = ("::core::f64::consts::PI", "PI");
 
 /// The end of the initializer of the `let` whose pattern starts at `at`, if nothing says its type.
 fn untyped_let(source: &str, at: usize) -> Option<usize> {
@@ -517,6 +521,15 @@ pub(super) fn readable(source: &str) -> String {
                 return replace("self::".len() + len, name);
             }
             return end;
+        }
+        // (`PI`, which most names of the program are not.)
+        if rest.starts_with(PI.0)
+            && !rest[PI.0.len()..]
+                .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+            && !names.contains(PI.1)
+        {
+            used.entry(PI).or_insert(None);
+            return replace(PI.0.len(), PI.1);
         }
         let token = &source[at..end];
         if token == "let" {

@@ -45,7 +45,19 @@ impl Place {
 }
 
 /// Whether the Rust is a path with calls and fields after it, so that a method call may follow.
-fn is_chain(rust: &str) -> bool {
+pub(super) fn is_chain(rust: &str) -> bool {
+    // (Text in it says nothing about its form.)
+    let mut rust = std::borrow::Cow::Borrowed(rust);
+    while let Some(start) = rust.find('"') {
+        let Some(len) = rust[start + 1..].find('"') else {
+            return false;
+        };
+        if rust[start..start + 1 + len].contains('\\') {
+            return false;
+        }
+        rust.to_mut().replace_range(start..start + len + 2, "");
+    }
+    let rust = rust.as_ref();
     if !rust.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':')
         || rust.contains(['"', '\''])
         || [
@@ -566,6 +578,9 @@ impl<'m> Emitter<'m> {
                 .or_insert_with(|| super::accessors::Class {
                     fields: Vec::new(),
                     array: self.shared_collection(&info.root) == Some("array"),
+                    keyed: self
+                        .shared_collection(&info.root)
+                        .is_some_and(|kind| kind != "array"),
                 })
                 .fields
                 .extend(

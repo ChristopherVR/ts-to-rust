@@ -166,6 +166,13 @@ fn needless(source: &str, frame: &Frame, at: usize) -> bool {
         if first == b'!' {
             return logical(frame.left) && logical(right);
         }
+        // (`(-a) * b`.)
+        if first == b'-'
+            && frame.left == Side::Free
+            && matches!(right, Side::Operator(PRODUCT | SUM))
+        {
+            return true;
+        }
         // One operand: a name, a path or a call. (`(object.callback)(value)` calls a field.)
         return (first.is_ascii_alphabetic() || matches!(first, b'_' | b':' | b'('))
             && !source[at..].starts_with(['(', '{']);
@@ -210,8 +217,64 @@ fn needless(source: &str, frame: &Frame, at: usize) -> bool {
             || matches!(low, SUM | PRODUCT) && same(next) && left < low)
 }
 
+/// `source` with `f(a)` for `f({ a })`.
+fn without_braces(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let (mut at, mut copied) = (0, 0);
+    while at < source.len() {
+        if let Some(end) = skipped(source, at).or_else(|| runtime_module_end(source, at)) {
+            at = end;
+            continue;
+        }
+        let here = at;
+        at += 1;
+        if here < copied
+            || !source.is_char_boundary(at)
+            || !source.as_bytes()[here..].starts_with(b"({")
+            || !source[..here].bytes().last().is_some_and(part_of_name)
+        {
+            continue;
+        }
+        // (Only what is one expression on one line, without text in it.)
+        let block = &source[here + 1..];
+        let mut depth = 0usize;
+        let Some(end) = block
+            .bytes()
+            .take_while(|byte| !matches!(byte, b';' | b'"' | b'\''))
+            .position(|byte| {
+                match byte {
+                    b'{' | b'(' | b'[' => depth += 1,
+                    b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0
+            })
+        else {
+            continue;
+        };
+        let inner = block[1..end].trim();
+        if !block[end..].starts_with("})")
+            || inner.is_empty()
+            || inner.contains(['\n', '#'])
+            || inner.contains("/*")
+            || inner.contains("//")
+            // (Without its braces, `Ok({ f()? })` would be `f()`, if both fail with one type.)
+            || inner.ends_with('?') && source[..here].ends_with("Ok")
+        {
+            continue;
+        }
+        output.push_str(&source[copied..=here]);
+        output.push_str(inner);
+        copied = here + 1 + end + 1;
+        at = here + 1;
+    }
+    output.push_str(&source[copied..]);
+    output
+}
+
 /// `source` without the parentheses its own code does not need. The runtime's modules stay as they are.
 pub(super) fn without_parentheses(source: &str) -> String {
+    let source = &without_braces(source);
     let bytes = source.as_bytes();
     let mut dropped = Vec::new();
     let mut frames = Vec::<Frame>::new();
@@ -402,6 +465,18 @@ mod tests {
         stays("(a as f64) < b");
         stays("x + (-y * z)");
         stays("(a & b) == c");
+    }
+
+    #[test]
+    fn leaves_out_braces_around_an_argument() {
+        becomes("Ok({ a - b })", "Ok(a - b)");
+        becomes("Ok({\n    a - b\n})", "Ok(a - b)");
+        becomes("f({ if a { b } else { c } })", "f(if a { b } else { c })");
+        stays("f({ let a = b; a })");
+        stays("f({ g(); })");
+        stays("vec!({ a })");
+        stays("f({ a }, b)");
+        stays("let script = r#\"f({ a })\"#; // g({ a })");
     }
 
     #[test]

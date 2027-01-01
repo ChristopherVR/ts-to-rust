@@ -10,6 +10,7 @@
     clippy::large_enum_variant,
     clippy::len_without_is_empty,
     clippy::match_single_binding,
+    clippy::needless_return,
     clippy::neg_cmp_op_on_partial_ord,
     clippy::no_effect,
     clippy::only_used_in_recursion,
@@ -513,29 +514,26 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: Date) -> Result<(), Erro
     clippy::overly_complex_bool_expr
 )]
 pub fn inventory_take(this: &Inventory, sku: Vec<u16>, count: f64, at: Date) -> Result<(), Error> {
-    let item: Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
-    if item.is_none() {
+    let Some(item) = this.with(|o| o.ref_items().get(sku.as_slice())) else {
         return Err(__tsr_error_of(inventory_error_new(join_text!(
             js!("unknown SKU "),
             sku
         ))));
-    }
+    };
     if !(count.fract() == 0.0) || count <= 0.0 {
         return Err(Error::new(
             "RangeError",
             join_text!(js!("invalid count "), __tsr_int_ops::number_text(count)),
         ));
     }
-    if count > item.as_ref().expect("value is not undefined").quantity() {
+    if count > item.quantity() {
         return Err(__tsr_error_of(out_of_stock_error_new(
             sku.clone(),
             count,
-            item.as_ref().expect("value is not undefined").quantity(),
+            item.quantity(),
         )));
     }
-    item.as_ref()
-        .expect("value is not undefined")
-        .with_mut(|o| *o.mut_quantity() -= count);
+    item.with_mut(|o| *o.mut_quantity() -= count);
     {
         let arg0 = Movement {
             sku: sku.clone(),
@@ -561,7 +559,7 @@ pub fn inventory_value_on(this: &Inventory, day: Date) -> f64 {
     clippy::needless_range_loop
 )]
 pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> {
-    let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+    let mut lines: Vec<Vec<u16>> = Vec::new();
     for item in this.items().values() {
         let extra: Vec<u16> = if item.with(|o| matches!(o, ItemTsrObject::Book { .. })) {
             join_text!(js!(", \"author\": \""), item.author(), js!("\""))
@@ -673,11 +671,7 @@ pub fn utc(year: f64, month: f64, day: f64, hour: Option<f64>) -> Date {
 }
 
 /// Runs a day of trading; failed requests are logged and skipped, as a service would.
-#[allow(
-    clippy::needless_return,
-    clippy::collapsible_if,
-    clippy::diverging_sub_expression
-)]
+#[allow(clippy::collapsible_if, clippy::diverging_sub_expression)]
 #[allow(unused_labels)]
 pub fn simulate() -> Result<Vec<u16>, Error> {
     let inventory: Inventory = inventory_new();
@@ -726,7 +720,7 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
         ),
         opened.clone(),
     )?;
-    let mut log: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+    let mut log: Vec<Vec<u16>> = Vec::new();
     let requests: Vec<Tuple2> = vec![
         Tuple2 {
             _0: js!("BK-001").to_vec(),

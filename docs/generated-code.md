@@ -30,7 +30,8 @@ The code keeps the shape of its source (a dead store, `x !== x`, an `if` that on
 - **Names** are those of the program where they can be. A function `total` of `prices.ts` is `total`, or `prices_total` where something else is called `total` too, and `__tsr_m2_total` if that is taken as well. A name with `__tsr_` is the compiler's. Names every Rust module knows are short (`Vec`, `Option`, `Ok`), and so are the runtime's common types (`Error`, `Date`, `Map`), unless the program has a type of that name.
 - **Numbers** are `3.0`. `3_f64` stands where Rust could not tell the type otherwise.
 - **Fields** of an object are methods of its handle: `item.quantity()` reads one, and `item.set_quantity(2.0)` writes it. Reading gives a copy; for objects and shared arrays that is the same object. A field called what every handle has a method for is `get_text()`. Only the methods the program uses are written. `item.with(|o| o.ref_quantity())` and `with_mut` reach every field, and hold the object's lock while the closure runs: nothing in it may use the same object.
-- **Arrays several variables share** are a `SharedArray1`, with `at(0.0)` (an `Option`), `item(0.0)`, `len()`, `is_empty()` and `push(..)`. The array itself is its field `items`; a shared dictionary, `Map` or `Set` has `entries`.
+- **Arrays several variables share** are a `SharedArray1`, with `at(0.0)` (an `Option`), `item(0.0)`, `len()`, `is_empty()` and `push(..)`. The array itself is its field `items`. A shared dictionary, `Map` or `Set` has `get(..)`, `has(..)`, `set(..)`, `add(..)`, `delete(..)` and `size()` as far as the program calls them, and its field is `entries`. `set_ref` and `add_ref` take a borrowed key and copy it only if it is new.
+- **Values that may be missing** are an `Option`, taken by a pattern where the TypeScript tests them: `let Some(item) = item else { return .. };`, `if let Some(item) = &item`, or `?`. `.expect("value is not undefined")` stands where the TypeScript says `!`, or where only its type checker knows that the value is there.
 - **`map`, `filter`, `some`, `reduce` and the like** are iterator chains. A callback that changes a variable outside it, or that gives arrays with gaps, is a loop.
 - **Loops that count** are `for i in 0..items.len() as i64` where nothing in them changes the array's length or the counter, and `while` loops otherwise.
 - **Constructors** make the object in one expression where the TypeScript gives each field one value. A `field_name` variable holds a field that is changed, or read, before the object is there.
@@ -64,7 +65,7 @@ Exported functions get a snake_case Rust name, and a `pub use` re-export under t
 | Exported async function | a synchronous `fn f(..) -> Result<T, Error>` that runs the event loop to completion |
 | Synchronous function that starts [asynchronous work](language/async.md#running-a-program) | its usual signature; the call returns once that work is done |
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` |
-| Returned closure | an owned function value: a `Func` newtype over `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, called as `(f.0)()` |
+| Returned closure | an owned function value: a `Func` newtype over `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, called as `f()` |
 | Module namespace (`typeof lib`) | the generated `Namespace` enum (see [Module namespaces](#module-namespaces)); `Option<Namespace>` when it may be `undefined`, and `Vec<Namespace>` for an array result |
 | Exported `let` (or a module object that code changes) | a getter function of the export's name, `fn count() -> f64`, returning a copy of the value it holds now |
 
@@ -90,8 +91,8 @@ mod generated;
 
 fn main() {
     let next = generated::counter();
-    (next.0)().unwrap();
-    println!("{}", (next.0)().unwrap());                 // 2
+    next().unwrap();
+    println!("{}", next().unwrap());                 // 2
     println!("{}", generated::delayed(21.0).unwrap());   // 42, after 10 ms
 }
 ```

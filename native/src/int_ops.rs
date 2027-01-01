@@ -357,7 +357,7 @@ mod __tsr_int_ops {
     // @helper max
     /// `Math.max`: NaN if any value is NaN, and 0 is more than -0. (`f64::max` ignores NaN.)
     #[inline]
-    pub(super) fn max<const N: usize>(values: [f64; N]) -> f64 {
+    pub(super) fn max(values: impl IntoIterator<Item = f64>) -> f64 {
         values.into_iter().fold(f64::NEG_INFINITY, |result, value| {
             if result.is_nan() || value.is_nan() {
                 f64::NAN
@@ -375,7 +375,7 @@ mod __tsr_int_ops {
     // @helper min
     /// `Math.min`: NaN if any value is NaN, and -0 is less than 0. (`f64::min` ignores NaN.)
     #[inline]
-    pub(super) fn min<const N: usize>(values: [f64; N]) -> f64 {
+    pub(super) fn min(values: impl IntoIterator<Item = f64>) -> f64 {
         values.into_iter().fold(f64::INFINITY, |result, value| {
             if result.is_nan() || value.is_nan() {
                 f64::NAN

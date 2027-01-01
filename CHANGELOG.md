@@ -33,6 +33,11 @@ release workflow uses it as the GitHub release notes.
     where each field gets one value. `Math.round` is one call.
   - An array several variables share is made with `SharedArray1::of(vec![x, y])`, and `point[0]` of one reads the element in
     one line.
+  - Values that may be missing are taken by patterns: `if (!item) return null` is `let Some(item) = item else { .. }`, or `?`
+    where the function gives an `Option`, and `if (item && item.size > 0)` is `if let Some(item) = &item && ..`. `a ?? b` is
+    `a.unwrap_or(b)`, and a loop that takes from a list `while let Some(x) = stack.pop()`.
+  - Shared dictionaries, `Map`s and `Set`s have `get`, `has`, `set`, `add`, `delete` and `size` of their own, a function value is
+    called `f(x)` instead of `(f.0)(x)` (which still works), and `Math.max(...sizes.map(f))` is `max(sizes.iter().map(f))`.
   - The keys of dictionaries and the code that writes JSON say their text, `js!("adj")`, instead of a list of numbers.
   - An object that leaves out two or more optional properties ends in `..Default::default()`, where its `struct` can derive
     `Default`, instead of naming each with `None`.
@@ -63,6 +68,8 @@ release workflow uses it as the GitHub release notes.
   such programs used dynamic values before, or failed to convert.
 - `v >>>= 8` and `text += '!'` convert where a test left a number or string in a local that may hold something else.
 - `delete held[k]` of a dictionary can be used as a value, and the key may be a number.
+- Top-level code of a script can take values apart into variables and fields (`[a, b] = [b, a]`, `({ x: p.x } = q)`), `x = y = 3`
+  and `const t = a[0] = b[2] = f()` convert, and so does `Object.assign(d, a, b)` of dictionaries.
 - Programs that give xmldom's nodes to `new Map<string, Element>([...])` get the checks other uses of them have.
 - Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,
   or change a module the program has loaded (`registerLoader(load)`). It runs when Node.js runs it, as the `import()` loads

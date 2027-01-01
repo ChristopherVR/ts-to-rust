@@ -9,6 +9,10 @@ pub struct Func<F: ?Sized>(
 );
 
 impl<F: ?Sized> Func<F> {
+    pub fn new(function: ::std::sync::Arc<F>) -> Self {
+        Self(function, ::core::default::Default::default(), 0)
+    }
+
     pub fn identity(&self) -> usize {
         if self.2 == 0 {
             ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize
@@ -37,6 +41,15 @@ impl<F: ?Sized> Func<F> {
             .and_then(::std::sync::Weak::upgrade)
             .expect("a function value runs while it is alive");
         Self(function, ::core::default::Default::default(), 0)
+    }
+}
+
+/// (So that `function(x)` calls it.)
+impl<F: ?Sized> ::core::ops::Deref for Func<F> {
+    type Target = F;
+
+    fn deref(&self) -> &F {
+        &self.0
     }
 }
 
