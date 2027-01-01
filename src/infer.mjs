@@ -91,9 +91,69 @@ export const signatureKey = decl => {
 // The names a selected result may use (see `callerArguments`): they mean the same in every module.
 const RESULT_NAMES = new Set(['Promise', 'string', 'number', 'boolean', 'null', 'undefined', 'Uint8Array', 'ArrayBuffer', 'ArrayBufferLike', 'Buffer', 'Blob']);
 
-export function callerArguments(program, sources) {
+// What nothing was called with yet.
+function noCalls() {
+  return Object.assign(new Map(), {
+    // The names the program uses other than to call them: a method among them may be called with
+    // any arguments.
+    valueNames: new Set(),
+    // Those among them that may name a member of a class of a package: not the program's own
+    // members, optional ones included.
+    memberNames: new Set(),
+    // The calls whose declared result an argument selects (`load<K extends keyof Results>(kind: K):
+    // Promise<Results[K]>`), with the type it has there. Inference joins what the calls return.
+    selected: [],
+    // Functions passed for a callback whose parameters a type parameter types (`on(event: 'data',
+    // callback: (chunk: T) => void)` of a `Stream<Uint8Array>`): the parameters, with the type each has.
+    selectedParameters: [],
+  });
+}
+const callsOfOne = () => ({ params: new Map(), sites: [], props: new Map(), fns: new Set(), texts: new Map(), propTexts: new Map(), given: new Map() });
+const addTexts = (map, key, texts) => {
+  if (texts === undefined) return;
+  if (texts === null || map.get(key) === null) map.set(key, null);
+  else map.set(key, new Set([...map.get(key) ?? [], ...texts]));
+};
+
+// Adds what one module calls (`calls`, left as it is) to what those before it do.
+function addCalls(all, calls) {
+  for (const list of ['valueNames', 'memberNames']) for (const name of calls[list]) all[list].add(name);
+  all.selected.push(...calls.selected);
+  all.selectedParameters.push(...calls.selectedParameters);
+  for (const [key, one] of calls) {
+    if (!all.has(key)) all.set(key, callsOfOne());
+    const into = all.get(key);
+    into.sites.push(...one.sites);
+    for (const [index, fact] of one.params) into.params.set(index, !into.params.has(index) || into.params.get(index) === fact ? fact : undefined);
+    for (const [index, names] of one.props) into.props.set(index, new Set([...into.props.get(index) ?? [], ...names]));
+    for (const index of one.fns) into.fns.add(index);
+    for (const [index, texts] of one.texts) addTexts(into.texts, index, texts);
+    for (const [index, properties] of one.propTexts) {
+      if (!into.propTexts.has(index)) into.propTexts.set(index, new Map());
+      for (const [name, texts] of properties) addTexts(into.propTexts.get(index), name, texts);
+    }
+    for (const [index, given] of one.given) {
+      const before = into.given.get(index);
+      into.given.set(index, given === null || before === null ? null : Object.fromEntries(Object.entries(given)
+        .map(([list, kinds]) => [list, new Set([...before?.[list] ?? [], ...kinds])])));
+    }
+  }
+}
+
+// Whether `calls` lists nothing in the order a checker met the members of a union in, which depends on
+// what else it checked.
+function inNoOrder(calls) {
+  const one = texts => !texts || texts.size < 2;
+  return ![...calls.selected, ...calls.selectedParameters].some(({ text }) => text.includes('|'))
+    && [...calls.values()].every(({ texts, propTexts, given }) => [...texts.values()].every(one)
+      && [...propTexts.values()].every(properties => [...properties.values()].every(one))
+      && [...given.values()].every(kinds => !kinds || Object.values(kinds).every(list => [...list].filter(kind => kind.startsWith('lib:')).length < 2)));
+}
+
+// `remembered`, if given, keeps what each module calls (by its file) for the next program it is part of.
+export function callerArguments(program, sources, remembered) {
   const checker = program.getTypeChecker();
-  const calls = new Map();
+  let calls;
   const kind = type => {
     if (type.flags & F.NumberLike) return 'number';
     if (type.flags & F.StringLike) return 'string';
@@ -145,20 +205,6 @@ export function callerArguments(program, sources) {
     if (!parts.length) return undefined;
     return parts.every(part => part.isStringLiteral()) ? new Set(parts.map(part => part.value)) : null;
   }
-  const addTexts = (map, key, texts) => {
-    if (texts === undefined) return;
-    if (texts === null || map.get(key) === null) map.set(key, null);
-    else map.set(key, new Set([...map.get(key) ?? [], ...texts]));
-  };
-  // The names the program uses other than to call them: a method among them may be called with
-  // any arguments.
-  calls.valueNames = new Set();
-  // Those among them that may name a member of a class of a package: not the program's own
-  // members, optional ones included.
-  calls.memberNames = new Set();
-  // The calls whose declared result an argument selects (`load<K extends keyof Results>(kind: K):
-  // Promise<Results[K]>`), with the type it has there. Inference joins what the calls return.
-  calls.selected = [];
   function selectedResult(node, decl) {
     if (!decl.typeParameters?.length || !decl.type || !ts.isCallExpression(node)) return;
     let indexed = false;
@@ -170,9 +216,6 @@ export function callerArguments(program, sources) {
     const text = checker.typeToString(ts.isOptionalChain(node) ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node), node, ts.TypeFormatFlags.NoTruncation);
     if (/^Promise<.*>$/u.test(text) && text.match(/[\w$]+/gu).every(word => RESULT_NAMES.has(word))) calls.selected.push({ node, decl, text });
   }
-  // Functions passed for a callback whose parameters a type parameter types (`on(event: 'data',
-  // callback: (chunk: T) => void)` of a `Stream<Uint8Array>`): the parameters, with the type each has.
-  calls.selectedParameters = [];
   function selectedParameters(node, decl) {
     const signature = checker.getResolvedSignature(node);
     if (!ts.isCallExpression(node) || !signature || node.arguments.some(ts.isSpreadElement)) return;
@@ -291,7 +334,7 @@ export function callerArguments(program, sources) {
       if (ts.isPropertyAccessExpression(callee) && !packageDeclares(decl) && !builtinDeclares(decl)) calls.valueNames.add(callee.name.text);
       if (decl?.getSourceFile().isDeclarationFile && !program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
         const key = signatureKey(decl);
-        if (!calls.has(key)) calls.set(key, { params: new Map(), sites: [], props: new Map(), fns: new Set(), texts: new Map(), propTexts: new Map(), given: new Map() });
+        if (!calls.has(key)) calls.set(key, callsOfOne());
         const { params, sites, props, fns, texts, propTexts, given } = calls.get(key);
         selectedResult(node, decl);
         selectedParameters(node, decl);
@@ -335,12 +378,19 @@ export function callerArguments(program, sources) {
     }
     ts.forEachChild(node, visit);
   }
+  const all = noCalls();
   for (const file of sources) {
     const source = program.getSourceFile(file);
     if (!source) return undefined;
-    visit(source);
+    calls = remembered?.get(source);
+    if (!calls) {
+      calls = noCalls();
+      visit(source);
+      if (inNoOrder(calls)) remembered?.set(source, calls);
+    }
+    addCalls(all, calls);
   }
-  return calls;
+  return all;
 }
 
 class SlotError extends Error {}

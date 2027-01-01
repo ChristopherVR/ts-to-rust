@@ -7,7 +7,7 @@
 // Lib files never change while the process runs. The declaration files of installed packages
 // (`@types/node` is as large as lib.dom) are read each time, and parsed again only where their text
 // is another. Project files are read and parsed afresh, since tests write different sources at the
-// same paths. Binding a shared declaration file once is safe: it binds the same under every option,
+// same paths, except while the files on disk are taken as unchanged (`withFilesUnchanged`). Binding a shared declaration file once is safe: it binds the same under every option,
 // and each checker keeps its own node and symbol links.
 import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
@@ -24,13 +24,16 @@ let unchanged;
 // (Until the promise it returns settles.)
 export async function withFilesUnchanged(convert) {
   const outer = unchanged;
-  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), checked: new Map(), packages: new Map() };
+  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), checked: new Map(), packages: new Map(),
+    sources: new Map(), held: 0, modules: new Map() };
   try {
     return await convert();
   } finally {
     unchanged = outer;
   }
 }
+// The characters of project files kept parsed at a time (a parsed file takes some twenty times its text).
+const HELD = 24_000_000;
 // The packages typed for the programs so far (src/package-memo.mjs).
 export const rememberedPackages = () => unchanged?.packages;
 const answersOf = method => {
@@ -86,6 +89,18 @@ export function preEmitDiagnostics(program) {
   return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(program, file)));
 }
 
+// What is kept of each module (by its file) for programs of files as they are on disk with the options and
+// the ambient declarations of `program`, which then give its code the same types. Undefined where nothing
+// is kept.
+export function rememberedModules(program) {
+  if (!unchanged) return undefined;
+  const key = surroundings(program);
+  if (!unchanged.modules.has(key)) unchanged.modules.set(key, new WeakMap());
+  return unchanged.modules.get(key);
+}
+const surroundings = program => JSON.stringify([program.getCompilerOptions(),
+  program.getSourceFiles().filter(isAmbient).map(file => file.fileName).sort()]);
+
 // Whether a file can declare something for files that do not import it.
 const isAmbient = file => !ts.isExternalModule(file) || Boolean(file.moduleAugmentations?.length);
 
@@ -96,7 +111,7 @@ export function programErrors(program, entry, counts) {
   const all = () => preEmitDiagnostics(program).filter(counts);
   if (!unchanged) return all();
   const files = program.getSourceFiles();
-  const key = JSON.stringify([program.getCompilerOptions(), files.filter(isAmbient).map(file => file.fileName).sort()]);
+  const key = surroundings(program);
   if (!unchanged.checked.has(key)) unchanged.checked.set(key, new Set());
   const checked = unchanged.checked.get(key);
   // (Errors of the configuration come with those of any file.)
@@ -122,9 +137,12 @@ export function createCompilerHost(options, setParentNodes) {
     return manifests.get(path);
   };
   const getSourceFile = host.getSourceFile;
+  // (Options change what binding notes in a file.)
+  const bound = unchanged && JSON.stringify(options);
   host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
     const installed = isInstalledDeclaration(fileName) && !isLibFile(fileName);
-    if (shouldCreateNewSourceFile || !installed && !isLibFile(fileName)) {
+    const own = !installed && !isLibFile(fileName);
+    if (shouldCreateNewSourceFile || own && !unchanged) {
       return getSourceFile.call(host, fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
     }
     // What changes the parse: the language version, the module format and JSDoc parsing (an
@@ -134,6 +152,20 @@ export function createCompilerHost(options, setParentNodes) {
       : [languageVersionOrOptions];
     // The name as given: a program records it on the file (`fileName`, `path`).
     const key = JSON.stringify([fileName, ...parse, Boolean(setParentNodes)]);
+    if (own) {
+      const { sources } = unchanged;
+      const name = key + bound;
+      if (!sources.has(name)) {
+        const file = getSourceFile.call(host, fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+        if (!file) return file;
+        if ((unchanged.held += file.text.length) > HELD) {
+          sources.clear();
+          unchanged.held = file.text.length;
+        }
+        sources.set(name, file);
+      }
+      return sources.get(name);
+    }
     if (installed) {
       const last = installedFiles.get(key);
       if (last && unchanged?.declarations.has(key)) return last.file;

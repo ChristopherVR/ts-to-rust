@@ -17,12 +17,13 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
+import { perConversion } from './conversion-state.mjs';
 import { isCompiledPackageFile } from './js-lane.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { selectExport, splitPackage } from './package-resolution.mjs';
 
 // Source file of a package unit -> the unit's description, appended to lowering errors.
-export const unitNotes = new WeakMap();
+export const unitNotes = perConversion(WeakMap);
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 const declarationFile = /\.d\.(?:ts|mts|cts)$/u;

@@ -12,6 +12,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
+import { perConversion } from './conversion-state.mjs';
 import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
 import { callerArguments, coverage, inferTypes } from './infer.mjs';
@@ -27,7 +28,7 @@ import { rewriteUndeclaredMembers, unreadableView } from './undeclared-members.m
 const origins = new WeakMap();
 
 // Modules whose program text the compiler rewrote (decorators and mixins, src/class-rewrite.mjs).
-const rewritten = new WeakMap();
+const rewritten = perConversion(WeakMap);
 export function setRewrittenOrigin(sourceFile, file) {
   rewritten.set(sourceFile, file);
 }
@@ -212,7 +213,8 @@ export function rewritePackageUses(callers, sources, packages) {
 // `programEdits` (source file -> edits of its text) rewrite program modules before the packages'
 // consumer edits apply, and `programImports` (package name -> export names) are imported as
 // well as what the modules' own import declarations name (see src/dom-types.mjs).
-export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, programEdits, programImports,
+// `remembered`: see `callerArguments`.
+export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, remembered, programEdits, programImports,
   packages = loadPackages(input, projectRoot, names, builtinPackages) } = {}) {
   // Each package is analyzed with the packages it requires; one package's modules cannot be
   // analyzed twice (selected on its own and required by another, or required by two).
@@ -230,7 +232,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   const environment = [];
   const inputs = sources.map(file => callers?.getSourceFile(file) ?? file);
   const memberNames = new Set(inputs.flatMap(input => [...usedNames(input)]));
-  const argumentsAt = callers && callerArguments(callers, sources);
+  const argumentsAt = callers && callerArguments(callers, sources, remembered);
   const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
     const imported = sources.map(file => importedNames(file, pkg.name));

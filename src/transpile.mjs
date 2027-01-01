@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
+import { perConversion, startConversion } from './conversion-state.mjs';
 import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
 import { consumerFiles, loadPackages, originalCalleeText, lowerPackages, omitsConversion, originOf, packageHost, rewritePackageUses, SELECTED } from './js-lane.mjs';
@@ -11,7 +12,7 @@ import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
 import { packagesReached } from './package-reach.mjs';
 import { findPackage } from './js-packages.mjs';
-import { createCompilerHost, preEmitDiagnostics, programErrors } from './lib-cache.mjs';
+import { createCompilerHost, preEmitDiagnostics, programErrors, rememberedModules } from './lib-cache.mjs';
 import { checkedWhole, filesToCheck, noteChecked, noteRewrite } from './rewrite-checks.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
@@ -179,7 +180,7 @@ const INTL_RECORDS = ['NumberFormatPart', 'NumberRangeFormatPart', 'DateTimeForm
 const INLINED_METHODS = { NumberFormat: ['format', 'formatToParts', 'formatRange', 'formatRangeToParts', 'resolvedOptions'], PluralRules: ['select', 'resolvedOptions'],
   DateTimeFormat: ['format', 'formatToParts', 'formatRange', 'formatRangeToParts', 'resolvedOptions'], RelativeTimeFormat: ['format', 'formatToParts', 'resolvedOptions'], ListFormat: ['format', 'formatToParts', 'resolvedOptions'],
   DisplayNames: ['of', 'resolvedOptions'], Collator: ['compare', 'resolvedOptions'], Segmenter: ['segment', 'resolvedOptions'] };
-const inlinedBindings = new WeakMap();
+const inlinedBindings = perConversion(WeakMap);
 // The Intl constructors whose objects the compiler resolves at conversion (no run-time value).
 const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames',
   'Collator', 'Segmenter'];
@@ -367,13 +368,13 @@ const isCollectionKey = key => collectionKeys.has(key) || key === 'weakkey' || i
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // Reads whose value is only tested (see `condition`).
-const testedReads = new WeakSet();
+const testedReads = perConversion(WeakSet);
 // Built-in functions that call the function they are given as a later job.
 const LATER_CALLS = new Set(['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask']);
 // Calls of `map` whose result holds no holes (see readShared).
-const denseMaps = new WeakSet();
+const denseMaps = perConversion(WeakSet);
 // Calls of the find family whose callback takes no `undefined` (see readShared).
-const presentFinds = new WeakSet();
+const presentFinds = perConversion(WeakSet);
 // The weak collections and references, by their compiler type's name.
 const WEAK_TYPES = new Map([['WeakMap', 'weakmap'], ['WeakSet', 'weakset'], ['WeakRef', 'weakref'],
   ['FinalizationRegistry', 'finreg']]);
@@ -547,6 +548,7 @@ function isCommonJsEntry(source, options) {
 // of packages it has no code of) is converted without them: src/type-only-modules.mjs and
 // src/package-types.mjs.
 export function analyzeFile(input, project, options = {}) {
+  startConversion();
   const types = { apart: false, possible: false };
   // `exhaustive`: the program of every rewrite is checked whole (see `checkWhole`).
   const attempt = (given, types) => {
@@ -631,6 +633,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       dom = used.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
       lowered = used.length ? lowerPackages(input, projectRoot, used, sources, { callers, packages,
+        remembered: beyond ? undefined : rememberedModules(callers),
         programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
         programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) }) : undefined;

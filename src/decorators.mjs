@@ -18,6 +18,7 @@
 // becomes a literal, a captured variable the functions change becomes module state), and the
 // rewritten program is checked and compiled as usual. Anything else fails closed.
 import ts from 'typescript';
+import { perConversion } from './conversion-state.mjs';
 import { moduleLinks, runModules, transpileForEvaluation } from './const-eval.mjs';
 import { applyEdits, blank, emitNode } from './source-edits.mjs';
 import { afterImports } from './rewrite-imports.mjs';
@@ -646,7 +647,7 @@ function tokenBlock(declaration) {
 }
 
 // Whether a variable is assigned or changed in place inside a function nested in its scope.
-const writtenCache = new WeakMap();
+const writtenCache = perConversion(WeakMap);
 function writtenInClosures(symbol, declaration) {
   if (writtenCache.has(symbol)) return writtenCache.get(symbol);
   const scope = scopeOf(declaration);

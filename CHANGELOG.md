@@ -57,6 +57,9 @@ release workflow uses it as the GitHub release notes.
   name it, or that only reaches it through types its own code never uses. Such a program converts where
   the package cannot be compiled, too.
 - `ts-to-rust batch` types a package once for all the programs that use it alike.
+- `ts-to-rust batch` parses a module once for all the programs that load it, and finds what it calls of
+  a package once.
+- Programs that use `Intl.DisplayNames` with a locale known only at run time convert in half the time.
 - Programs that share many collections convert in fewer steps: one lowering finds what all functions need
   shared, where each found one thing. (The numbers in names such as `SharedArray3` may change.)
 - A program with an array method on a collection of another function could end in `Cannot access

@@ -7,6 +7,7 @@
 // compile time from the source as written (src/const-eval.mjs), so decorators run there.
 import { resolve } from 'node:path';
 import ts from 'typescript';
+import { perConversion } from './conversion-state.mjs';
 import { annotateLookalikes, lowerClassExpressions } from './class-expressions.mjs';
 import { evaluatedTextsOf, setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
@@ -30,7 +31,7 @@ const K = ts.SyntaxKind;
 
 // The names of the modules the `import()` calls of a file load: a string each, or those of the
 // type src/modules.mjs links the alternatives of a computed one with.
-const dynamicSpecifiers = new WeakMap();
+const dynamicSpecifiers = perConversion(WeakMap);
 function dynamicImportsOf(file) {
   if (!dynamicSpecifiers.has(file)) {
     const found = [];

@@ -10,6 +10,7 @@
 // lies would go wrong in JavaScript); static values flowing into a dynamic place are boxed.
 // Static lanes are untouched: only values TypeScript itself leaves untyped are dynamic.
 import ts from 'typescript';
+import { perConversion } from './conversion-state.mjs';
 
 const K = ts.SyntaxKind;
 export const DYN = 'dyn';
@@ -42,7 +43,7 @@ const NUMERIC_COMPOUND_OPS = new Map([
 // Parameters TypeScript types as a string that may hold `undefined` all the same (a capture that
 // took no part, in a `replace` callback): where JavaScript accepts any value, they are read as
 // `any`, the value they hold; elsewhere as the string, which stops the program without one.
-const missing = new WeakSet();
+const missing = perConversion(WeakSet);
 export const readsMissing = (symbol, node) => missing.has(symbol) && readsAny(node);
 function readsAny(node) {
   let parent = node.parent;
