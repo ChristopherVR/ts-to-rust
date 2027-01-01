@@ -32174,7 +32174,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       } else if (property.name && !ts.isComputedPropertyName(property.name)) {
         const value = ts.isPropertyAssignment(property) ? property.initializer : property.name;
         const symbol = ts.isShorthandPropertyAssignment(property) && checker.getShorthandAssignmentValueSymbol(property);
-        made.set(property.name.text, { type: symbol ? checker.getTypeOfSymbolAtLocation(symbol, property.name) : checker.getTypeAtLocation(value), optional: false });
+        // (`{ ...rest, lock }`: of a variable what tests before the literal leave of its type, which the
+        // property has unless it widens a literal.)
+        const own = symbol && checker.getTypeOfSymbolAtLocation(symbol, property.name);
+        const type = checker.getTypeAtLocation(value);
+        made.set(property.name.text, { type: own && !checker.isTypeAssignableTo(type, own) ? own : type, optional: false });
       }
     }
     // Only the properties that tell the members apart decide: the checker has accepted the literal.

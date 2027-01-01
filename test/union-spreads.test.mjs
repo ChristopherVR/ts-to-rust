@@ -47,3 +47,37 @@ export function g(): string {
   return a.join() + b.join() + held.map(h => h.join('-')).join() + kept.join();
 }
 `, ['f', 'g']));
+
+// `{ ...rest, lock }`, where a test before it took a value off the type of `lock`.
+test('a spread with a narrowed variable matches Node.js', t => compareStrings(t, `
+type Lock = 'sdtLocked' | 'contentLocked';
+interface Control { id: string; alias?: string; tag?: string; lock?: Lock; checked?: boolean }
+const LOCKS: Readonly<Record<string, Lock | 'none'>> = { a: 'none', b: 'contentLocked' };
+function relock(list: Control[]): Control[] {
+  const lockOf = (control: Control): Control => {
+    if (control.tag === undefined) return control;
+    const lock = LOCKS[control.tag];
+    const { lock: _lock, ...rest } = control;
+    return lock === 'none' || lock === undefined ? rest : { ...rest, lock };
+  };
+  return list.map(lockOf);
+}
+export function f(): string {
+  const list: Control[] = [{ id: '1' }, { id: '2', tag: 'a', lock: 'sdtLocked', checked: true },
+    { tag: 'b', id: '3', alias: 'x' }, { id: '4', tag: 'c', lock: 'sdtLocked' }];
+  const made = relock(list);
+  return JSON.stringify(made) + JSON.stringify(list) + (made[0] === list[0]) + (made[1] === list[1]);
+}
+type Shape = { kind: 'box'; id: number; width: number } | { kind: 'dot'; id: number };
+export function g(): string {
+  const out: Shape[] = [];
+  const shapes: Shape[] = [{ kind: 'box', id: 1, width: 4 }, { kind: 'dot', id: 2 }];
+  for (const shape of shapes) {
+    const kind = 'dot';
+    const id = shape.id > 1 ? 10 : 20;
+    out.push({ ...shape, id });
+    if (shape.kind === 'dot') out.push({ ...shape, kind });
+  }
+  return JSON.stringify(out);
+}
+`, ['f', 'g']));
