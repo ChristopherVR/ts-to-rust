@@ -667,8 +667,9 @@ export function main(): string {
 `, ['main']);
 });
 
+// (`Date.now()` makes the module code run in `init()`.)
 test('a WeakMap of WeakMaps whose values the program changes', async t => {
-  await compareStrings(t, `
+  for (const started of ['', 'const started = Date.now();\n']) await compareStrings(t, started + `
 interface Style { name: string }
 interface Run { docDefaults: Style }
 interface State { mask: number; from: Style; style: Style | undefined }

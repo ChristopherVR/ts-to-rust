@@ -6176,6 +6176,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       load.defer(declaration, binding);
       return binding;
     }
+    // (What a weak collection lacks may be the identity of its values, which the next lowering gives them.)
+    if (!type && WEAK_TYPES.has(checked.symbol?.name) && checked.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) weakProblem(declaration, checked);
     if (!type || ['bytes', 'dataview'].includes(type) || type === 'void' || hasFn(type)) {
       fail(declaration, 'unsupported module constant type: ' + unsupportedType(checked));
     }
