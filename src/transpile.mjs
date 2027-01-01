@@ -66,6 +66,7 @@ import { HELD_RESULT, rewriteDirectResults } from './direct-results.mjs';
 import { createHeldTypes } from './held-types.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteRedundantAssertions } from './redundant-assertions.mjs';
+import { rewriteAssertedLocals } from './asserted-locals.mjs';
 import { createHoleReaders } from './hole-readers.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
 import { rewriteGenericHolders } from './generic-holders.mjs';
@@ -850,6 +851,8 @@ function analyzeProgram(input, project, options, types) {
   rewrite(rewriteGenericMembers(program, source, host, errorsOf));
   // Defaults, patterns and promise lists over iterables (src/everyday-forms.mjs).
   rewrite(rewriteEverydayForms(program, source, host, errorsOf));
+  // `const x = (a ?? b)!` in a `try` block: asserted where its properties are read (src/asserted-locals.mjs).
+  rewrite(rewriteAssertedLocals(program, source, host, errorsOf));
   // Object destructuring of class instances is written as property reads (src/destructuring-forms.mjs).
   rewrite(rewriteDestructuring(program, source, host, errorsOf));
   // Object literal methods using `this` become closures over their object (src/object-methods.mjs).

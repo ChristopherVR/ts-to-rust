@@ -1581,6 +1581,8 @@ Host APIs:
   the array: the program's arrays of that type are shared.
 - `flatMap` callbacks can give one value, or sometimes one and sometimes an array:
   `items.flatMap(item => item.note ?? [])`, `ns.flatMap(n => n > 1 ? n : [n, n])`.
+- `const source = (right ?? left)!` converts in a `try` block with a `catch` clause where the program only
+  uses properties of `source`: the first use of a missing one throws the `TypeError` JavaScript throws.
 
 ## 0.1.0
 
