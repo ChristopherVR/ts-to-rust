@@ -17,6 +17,7 @@ import { hasDateSubclasses, lowerDateSubclasses } from './date-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
+import { noteRewrite } from './rewrite-checks.mjs';
 import { serveAddedModules, sourceFilesOf } from './node-streams-shared.mjs';
 import { hasNodeModules, lowerNodeModules } from './node-modules-rewrite.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
@@ -977,6 +978,7 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
   serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
+  noteRewrite(program, rewritten, [...texts.values()].map(item => item.origin));
   // Declarations an earlier pass added for the compile-time load stay.
   const carried = new Map(extrasCarried.get(program) ?? []);
   for (const item of texts.values()) {

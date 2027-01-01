@@ -10,6 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
@@ -341,10 +342,14 @@ function startsStatement(node) {
 }
 
 // The program modules as edited (source file -> edits), served in place of their text.
-export function consumerFiles(edits) {
+// A file written as in `before` stays the same object, which its parsed source is kept by.
+export function consumerFiles(edits, before) {
   const consumers = new Map();
   for (const [source, changes] of edits) {
-    consumers.set(resolve(source.fileName), { ...applyEdits(source.text, changes), origin: source.fileName, source });
+    const path = resolve(source.fileName);
+    const made = { ...applyEdits(source.text, changes), origin: source.fileName, source };
+    const last = before?.get(path);
+    consumers.set(path, last?.text === made.text && last.source === source && isDeepStrictEqual(last.map, made.map) ? last : made);
   }
   return consumers;
 }
@@ -411,11 +416,20 @@ export function packageHost(options, lowered) {
   const byName = new Map(packages.map(pkg => [pkg.name, pkg]));
   lowered.sources ??= new Map();
   const { sources } = lowered;
+  // The files read from disk, for every program with these options.
+  lowered.parsed ??= new Map();
+  const parsed = lowered.parsed.get(options) ?? new Map();
+  lowered.parsed.set(options, parsed);
   const getSourceFile = host.getSourceFile.bind(host);
   host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const consumer = lowered.consumers?.get(resolve(fileName));
     const file = consumer ?? virtual.get(resolve(fileName));
-    if (!file) return getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    if (!file) {
+      if (shouldCreate) return getSourceFile(fileName, languageVersion, onError, shouldCreate);
+      const key = JSON.stringify([fileName, languageVersion]);
+      if (!parsed.has(key)) parsed.set(key, getSourceFile(fileName, languageVersion, onError, shouldCreate));
+      return parsed.get(key);
+    }
     if (!sources.has(file)) {
       const source = ts.createSourceFile(fileName, file.text, languageVersion, true, ts.ScriptKind.TS);
       if (consumer) setRewrittenOrigin(source, file);

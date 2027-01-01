@@ -9,6 +9,7 @@
 // (TypeScript checks it) and compiles that program; diagnostics point at the source as written.
 import { resolve } from 'node:path';
 import ts from 'typescript';
+import { noteRewrite } from './rewrite-checks.mjs';
 import { serveAddedModules, sourceFilesOf } from './node-streams-shared.mjs';
 import { evaluatedTextsOf, setEvaluatedTexts } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
@@ -227,6 +228,7 @@ export function rebuild(program, host, edits, evaluated) {
   serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
+  noteRewrite(program, rewritten, [...texts.values()].map(item => item.origin));
   // Modules still run at compile time from their text as written.
   setEvaluatedTexts(rewritten, new Map([...evaluated].map(([fileName, text]) => [rewritten.getSourceFile(fileName)?.fileName ?? fileName, text])));
   return rewritten;

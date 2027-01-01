@@ -15,8 +15,8 @@ release workflow uses it as the GitHub release notes.
 - Modules loaded together can be taken apart where they arrive:
   `const [{ check }, layout] = await Promise.all([import('./check'), import('./layout')])`, also in the
   parameter of a `then` handler.
-- A rewrite a large program turns out not to allow is given up sooner: the files it changed are checked
-  before the rest of the program.
+- Large programs convert faster: a step that rewrites the program has only the files it changed checked
+  again, and those importing them, where every step checked all. What is compiled is checked whole first.
 - A program that is compiled only once it is written another way converts faster: each attempt starts with
   what the last one found has to be shared, and looking up what a JavaScript package's functions are
   called with no longer searches everything known of the package.

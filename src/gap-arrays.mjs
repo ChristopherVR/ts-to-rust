@@ -58,21 +58,34 @@ const LISTS = new Map([['keys', 'Keys'], ['values', 'Values'], ['entries', 'Entr
 const FINDS = new Set(['find', 'findIndex', 'findLast', 'findLastIndex']);
 
 // The program written with arrays that may have gaps, or undefined where it cannot be. With `only`, a
-// set of element types (see `elementName`), a write gives no other array gaps.
-export function rewriteGapArrays(program, entry, host, errorsOf, only) {
-  // What the last attempt learned about each element type: see `kindOf`.
-  const flags = new Map();
-  for (let attempt = 0; attempt < 16; attempt++) {
-    try {
-      const result = rewrite(program, entry, host, errorsOf, flags, only);
-      if (result !== RESTART) return result;
-    } catch (error) {
-      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('gaps: ' + (error instanceof GapProblem ? error.message : error.stack));
-      if (error instanceof GapProblem) return undefined;
-      throw error;
+// set of element types (see `elementName`), a write gives no other array gaps. `learned` keeps what
+// was learned for the next way the program is written (`{ flags, problems }`): it starts with that, and
+// from nothing where it then meets a problem that is new.
+export function rewriteGapArrays(program, entry, host, errorsOf, only, learned = { flags: new Map(), problems: new Set() }) {
+  let problem;
+  // `flags`: what the last attempt learned about each element type (see `kindOf`).
+  const write = flags => {
+    problem = undefined;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      try {
+        const result = rewrite(program, entry, host, errorsOf, flags, only);
+        if (result === RESTART) continue;
+        learned.flags = flags;
+        return result;
+      } catch (error) {
+        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('gaps: ' + (error instanceof GapProblem ? error.message : error.stack));
+        if (!(error instanceof GapProblem)) throw error;
+        problem = error.message;
+        break;
+      }
     }
-  }
-  return undefined;
+    return undefined;
+  };
+  const before = learned.flags;
+  let result = write(new Map(before));
+  if (problem !== undefined && before.size && !learned.problems.has(problem)) result = write(new Map());
+  if (problem !== undefined) learned.problems.add(problem);
+  return result;
 }
 const RESTART = Symbol('restart');
 // The kind of the arrays whose elements have a type parameter's type.

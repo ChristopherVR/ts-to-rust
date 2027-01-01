@@ -9,6 +9,7 @@ import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, X
 import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { checkedWhole, filesToCheck, noteChecked, noteRewrite } from './rewrite-checks.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createConstructorReads } from './constructor-reads.mjs';
@@ -535,19 +536,31 @@ function isCommonJsEntry(source, options) {
 // src/package-types.mjs.
 export function analyzeFile(input, project, options = {}) {
   const types = { apart: false, possible: false };
+  // `exhaustive`: the program of every rewrite is checked whole (see `checkWhole`).
+  const attempt = (given, types) => {
+    try {
+      return analyzeProgram(input, project, given, types);
+    } catch (error) {
+      if (!types.recheck) throw error;
+      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('checking every rewrite: ' + error.message);
+      return analyzeProgram(input, project, { ...given, onChecked: undefined },
+        Object.assign(types, { exhaustive: true, recheck: false, prepared: undefined }));
+    }
+  };
   try {
-    return analyzeProgram(input, project, options, types);
+    return attempt(options, types);
   } catch (error) {
     // (An import() of a package in a module that runs stays one.)
     if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with its types: ' + error.message);
-    return analyzeProgram(input, project, { ...options, onChecked: undefined }, { apart: true });
+    return attempt(options, Object.assign(types, { apart: true }));
   }
 }
 
-// `onChecked(program, errors)`, if given, is called once TypeScript has checked the program as
-// written, before any rewriting or lowering (the playground times the stages with it).
-function analyzeProgram(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], isolatedExports = false, target = 'node', onChecked }, types) {
+// The program as written, checked, with the packages compiled from source as typed modules.
+// `onChecked(program, errors)`, if given, is called once TypeScript has checked it, before any
+// rewriting or lowering (the playground times the stages with it).
+function prepareProgram(input, project, { compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = 'node', onChecked }, types) {
   if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
@@ -615,15 +628,30 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
   // (A declaration file could not name a compiled package's class as the program's own types do.)
   const counts = d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d) && !(dom && d.code === 2742);
+  const errorsIn = checked => file => file ? [...checked.getSyntacticDiagnostics(file), ...checked.getSemanticDiagnostics(file)].filter(counts) : [];
   // `edited`: the files a rewrite changed, where its errors nearly always are. Those of the first that
   // has any are given alone: enough to turn the rewrite down, without checking a large program whole.
   const errorsOf = (checked, edited = []) => {
     for (const { fileName } of edited) {
-      const file = checked.getSourceFile(fileName);
-      const errors = file ? [...checked.getSyntacticDiagnostics(file), ...checked.getSemanticDiagnostics(file)].filter(counts) : [];
+      const errors = errorsIn(checked)(checked.getSourceFile(fileName));
       if (errors.length) return errors;
     }
-    return preEmitDiagnostics(checked).filter(counts);
+    // (See src/rewrite-checks.mjs.)
+    const files = types.exhaustive ? undefined : filesToCheck(checked);
+    const errors = files ? files.flatMap(errorsIn(checked)) : preEmitDiagnostics(checked).filter(counts);
+    if (!errors.length) noteChecked(checked, !files);
+    return errors;
+  };
+  // Checks a program whole that was checked only where rewrites changed it. What such a check finds
+  // means a rewrite was kept that should not have been: the conversion starts again, checking all.
+  const checkWhole = checked => {
+    if (checkedWhole(checked)) return;
+    const [error] = preEmitDiagnostics(checked).filter(counts);
+    if (error) {
+      types.recheck = true;
+      throw new Error(formatDiagnostic(error) + ' (in the program as the compiler rewrote it)');
+    }
+    noteChecked(checked, true);
   };
   let diagnostics = errorsOf(program);
   // `new Promise(resolve => rl.on('close', resolve))` (src/listener-promises.mjs).
@@ -658,11 +686,21 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       edits.set(file, [...(edits.get(file) ?? []), ...(dom ? importEdit(classes, dom.named.get(file)) : []), ...assertions]);
     }
     for (const [file, ends] of collections) edits.set(file, [...(edits.get(file) ?? []), ...collectionEdits(ends)]);
-    lowered.consumers = consumerFiles(edits);
+    const before = lowered.consumers;
+    lowered.consumers = consumerFiles(edits, before);
     host = programHost();
-    program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
+    const last = program;
+    program = ts.createProgram({ rootNames: hostRoots(input, options), options, host, oldProgram: types.exhaustive ? undefined : last });
     source = program.getSourceFile(input);
-    diagnostics = errorsOf(program);
+    // (What the last round found stands in the files this one leaves as they were.)
+    noteChecked(last, checkedWhole(last));
+    noteRewrite(last, program, [...lowered.consumers.keys(), ...before.keys()].filter(path => lowered.consumers.get(path) !== before.get(path)));
+    const files = types.exhaustive ? undefined : filesToCheck(program);
+    if (files) {
+      const again = new Set(files.map(file => file.fileName));
+      diagnostics = [...ts.sortAndDeduplicateDiagnostics([...diagnostics.filter(({ file }) => !again.has(file?.fileName)), ...files.flatMap(errorsIn(program))])];
+      noteChecked(program, false);
+    } else diagnostics = errorsOf(program);
   }
   onChecked?.(program, diagnostics.length);
   if (diagnostics.length) {
@@ -672,6 +710,17 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
   }
   // (Nothing reads the program as its packages' declarations type it from here on.)
   written = undefined;
+  return { program, host, units, environment: lowered?.environment ?? [], errorsOf, checkWhole };
+}
+
+function analyzeProgram(input, project, options, types) {
+  const { allowPackages = [], compilePackages = [], interopPackages = [], isolatedExports = false, target = 'node' } = options;
+  let prepared = types.prepared ?? prepareProgram(input, project, options, types);
+  const { units, environment, errorsOf, checkWhole } = prepared;
+  let { program, host } = prepared;
+  let source = program.getSourceFile(input);
+  // (Kept for a second way to convert it only where there is one: it has all its types.)
+  types.prepared = undefined;
   // Goes on with the program a rewrite made, if it made one. No step names its program: every name
   // would keep one, with all the types its checker made, until this function returns, and a large
   // program has dozens of steps.
@@ -691,6 +740,8 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     const given = [...allowPackages, ...compilePackages, ...interopPackages];
     types.skipped = surfaces.skipped;
     types.possible = Boolean(surfaces.skipped) || namesPackageTypes(program, source, given);
+    if (types.possible && !types.apart) types.prepared = prepared;
+    prepared = undefined;
     rewrite(types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail) : undefined);
   }
   if (isolatedExports) {
@@ -784,9 +835,16 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
   let narrowed = false;
   // What the last refused lowering found has to be shared (see `lowerToFixpoint`).
   const learned = new Map();
-  const lower = (source, program, testedWrites, hold, opaqueNever) => analyzeSource(source, program, project, { testedWrites, hold, opaqueNever, learned,
-    claimed: () => { claims = true; }, stopping: () => { stops = true; }, narrowing: () => { narrowed = true; }, unproven: () => { unproven = true; }, allowPackages, compilePackages, interopPackages,
-    units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser', classNames });
+  // What the last rewrite with gaps in all arrays, and in some, learned (src/gap-arrays.mjs).
+  const allGaps = { flags: new Map(), problems: new Set() }, someGaps = { flags: new Map(), problems: new Set() };
+  const lower = (source, program, testedWrites, hold, opaqueNever) => {
+    const result = analyzeSource(source, program, project, { testedWrites, hold, opaqueNever, learned,
+      claimed: () => { claims = true; }, stopping: () => { stops = true; }, narrowing: () => { narrowed = true; }, unproven: () => { unproven = true; }, allowPackages, compilePackages, interopPackages,
+      units: units && unitContext(program, units), environment, browser: target === 'browser', classNames });
+    // (A program written another way to be lowered is checked whole once it is.)
+    checkWhole(program);
+    return result;
+  };
   // Values of functions of a `never` parameter are opaque where the program calls such functions as
   // others (src/widening.mjs `conceal`), unless it also uses them in another way.
   const analyze = (source, program, testedWrites = false, hold = false) => {
@@ -822,7 +880,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
         if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('dense: ' + error.message + (error.holeElement ? ` [${error.holeElement}]` : ''));
         if (!error.holeElement || gaps.has(error.holeElement)) throw error;
         gaps.add(error.holeElement);
-        written = rewriteGapArrays(program, source, host, errorsOf, gaps);
+        written = rewriteGapArrays(program, source, host, errorsOf, gaps, someGaps);
         if (!written) throw error;
       }
     }
@@ -850,7 +908,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       // Arrays that only the first rewrite takes and arrays that only this one takes may meet in one
       // program: then this one runs on what the first wrote.
       for (const written of guarded ? [program, guarded] : [program]) {
-        const gapped = rewriteGapArrays(written, written.getSourceFile(input), host, errorsOf);
+        const gapped = rewriteGapArrays(written, written.getSourceFile(input), host, errorsOf, undefined, allGaps);
         if (!gapped) continue;
         try {
           return analyze(gapped.getSourceFile(input), gapped);
@@ -881,6 +939,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       throw error;
     }
   };
+  checkWhole(program);
   let first;
   try {
     first = convert(source, program);
