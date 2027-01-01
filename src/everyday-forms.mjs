@@ -87,7 +87,7 @@ export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FOR
       const evaluated = new Map(evaluatedTextsOf(base) ?? []);
       for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       const next = rebuild(base, host, edits, evaluated);
-      const errors = errorsOf(next);
+      const errors = errorsOf(next, edits.keys());
       if (errors.length && process.env.TS_TO_RUST_TRACE_GAPS) {
         console.error(`${form.name}: ${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
       }

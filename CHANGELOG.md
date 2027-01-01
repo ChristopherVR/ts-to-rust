@@ -12,6 +12,11 @@ release workflow uses it as the GitHub release notes.
   properties exist on only some objects; they listed all of them.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
   A large one was written in every other way first, which could end the converter out of memory.
+- Modules loaded together can be taken apart where they arrive:
+  `const [{ check }, layout] = await Promise.all([import('./check'), import('./layout')])`, also in the
+  parameter of a `then` handler.
+- A rewrite a large program turns out not to allow is given up sooner: the files it changed are checked
+  before the rest of the program.
 - Converting a large program takes much less memory: each step that rewrites it kept the program before
   it, with all its types, until the end. One that ran out of memory at 12 GB now stays under 5 GB.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a

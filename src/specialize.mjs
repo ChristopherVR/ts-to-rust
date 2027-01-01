@@ -52,7 +52,10 @@ export function specializeGenerics(program, entry, host, errorsOf, keys = false,
       const evaluated = new Map(evaluatedTextsOf(base) ?? []);
       for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       let next = rebuild(base, host, edits, evaluated);
-      let errors = errorsOf(next);
+      // (Only a trial counts them all.)
+      const counted = trial || chosen[0].tentative;
+      let errors = errorsOf(next, counted ? [] : edits.keys());
+      if (!counted && errors.length && unreachedReads(next, errors)) errors = errorsOf(next);
       const unreached = errors.length && unreachedReads(next, errors);
       if (unreached) {
         const without = rebuild(next, host, unreached, evaluated);

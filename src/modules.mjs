@@ -1138,6 +1138,30 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       })(access.parent.parent.parent);
       return commonJs;
     }
+    // `{ a, b: c }` of the module's namespace: each name is the export, or what it holds then.
+    function bindExports(pattern) {
+      for (const element of pattern.elements) {
+        if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) {
+          fail(element, 'destructuring an import() result supports plain names only ({ a, b: c })');
+        }
+        const name = namespaceBindingKey(checker, element, fail);
+        if (commonJs) {
+          if (name !== 'default') defaultOnly(element);
+          dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });
+          continue;
+        }
+        const property = exported(name);
+        if (!property) fail(element, 'the module has no export ' + name);
+        let target = property;
+        while (target.flags & ts.SymbolFlags.Alias) target = checker.getImmediateAliasedSymbol(target);
+        const declaration = target?.valueDeclaration;
+        if (declaration && ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) {
+          dynamicAliases.set(checker.getSymbolAtLocation(element.name), { snapshot: target });
+          continue;
+        }
+        dynamicAliases.set(checker.getSymbolAtLocation(element.name), property);
+      }
+    }
     function groupBinding(decl) {
       if (decl.dotDotDotToken || decl.initializer && ts.isParameter(decl)) {
         fail(decl, 'an import group callback needs one parameter without a default');
@@ -1173,8 +1197,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!ts.isArrayBindingPattern(decl.name)) fail(decl, 'an import group needs a name or array binding for its result');
       const binding = decl.name.elements[group.index];
       if (binding && !ts.isOmittedExpression(binding)) {
-        if (!ts.isIdentifier(binding.name) || binding.initializer || binding.dotDotDotToken) fail(binding, 'an import group namespace needs a plain name');
-        namespaceImports.set(checker.getSymbolAtLocation(binding.name), moduleSymbol);
+        const names = !selection && ts.isObjectBindingPattern(binding.name);
+        if (!names && !ts.isIdentifier(binding.name) || binding.initializer || binding.dotDotDotToken) fail(binding, 'an import group namespace needs a plain name');
+        if (names) bindExports(binding.name);
+        else namespaceImports.set(checker.getSymbolAtLocation(binding.name), moduleSymbol);
       }
       return false;
     }
@@ -1230,27 +1256,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     // Runtime choices are bound in order when the selected module ID is
     // available. A default can even supply an export absent from one choice.
     if (selection) return false;
-    for (const element of parent.name.elements) {
-      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) {
-        fail(element, 'destructuring an import() result supports plain names only ({ a, b: c })');
-      }
-      const name = namespaceBindingKey(checker, element, fail);
-      if (commonJs) {
-        if (name !== 'default') defaultOnly(element);
-        dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });
-        continue;
-      }
-      const property = exported(name);
-      if (!property) fail(element, 'the module has no export ' + name);
-      let target = property;
-      while (target.flags & ts.SymbolFlags.Alias) target = checker.getImmediateAliasedSymbol(target);
-      const declaration = target?.valueDeclaration;
-      if (declaration && ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) {
-        dynamicAliases.set(checker.getSymbolAtLocation(element.name), { snapshot: target });
-        continue;
-      }
-      dynamicAliases.set(checker.getSymbolAtLocation(element.name), property);
-    }
+    bindExports(parent.name);
     return commonJs;
   }
 

@@ -613,9 +613,18 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
   const generated = [...(lowered?.virtual?.keys() ?? [])];
   const outsideRoot = diagnostic => diagnostic.code === 6059
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
-  const errorsOf = checked => preEmitDiagnostics(checked)
-    // (A declaration file could not name a compiled package's class as the program's own types do.)
-    .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d) && !(dom && d.code === 2742));
+  // (A declaration file could not name a compiled package's class as the program's own types do.)
+  const counts = d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d) && !(dom && d.code === 2742);
+  // `edited`: the files a rewrite changed, where its errors nearly always are. Those of the first that
+  // has any are given alone: enough to turn the rewrite down, without checking a large program whole.
+  const errorsOf = (checked, edited = []) => {
+    for (const { fileName } of edited) {
+      const file = checked.getSourceFile(fileName);
+      const errors = file ? [...checked.getSyntacticDiagnostics(file), ...checked.getSemanticDiagnostics(file)].filter(counts) : [];
+      if (errors.length) return errors;
+    }
+    return preEmitDiagnostics(checked).filter(counts);
+  };
   let diagnostics = errorsOf(program);
   // `new Promise(resolve => rl.on('close', resolve))` (src/listener-promises.mjs).
   const settled = diagnostics.length && !dom && voidListenerPromises(program, host, errorsOf);
@@ -25032,7 +25041,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       source = { kind: 'variable', name };
     }
     pattern.elements.forEach((item, position) => {
-      if (ts.isOmittedExpression(item) || skip.has(position)) return;
+      if (ts.isOmittedExpression(item)) return;
+      if (skip.has(position)) {
+        if (ts.isObjectBindingPattern(item.name)) statements.push(...item.name.elements.flatMap(element => exportSnapshot(element, locals)));
+        return;
+      }
       if (item.dotDotDotToken) {
         statements.push(...bindTarget(item.name, tupleRest(item, fields.slice(position), source), mutable, locals));
         return;
@@ -25520,6 +25533,17 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return true;
   }
 
+  // The local that keeps what a `let` export holds where `{ a }` of its module is bound.
+  function exportSnapshot(element, locals) {
+    const alias = dynamicAliases.get(checker.getSymbolAtLocation(element.name));
+    if (!alias?.snapshot) return [];
+    const binding = symbols.get(alias.snapshot);
+    if (!binding?.state || isCollection(binding.type)) fail(element, 'a mutable collection export must be read through the namespace');
+    const value = stateRead(element.name, binding);
+    const local = bindLocal(element.name, { type: value.type, mutable: false }, locals);
+    return [{ kind: 'let', name: local.name, type: value.type, mutable: false, value: value.ir }];
+  }
+
   function declarationsIr(list, locals) {
     const scope = list.flags & ts.NodeFlags.BlockScoped;
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
@@ -25575,13 +25599,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
               if (target.declarations?.some(ts.isSourceFile)) namespaceAliases.set(symbol, target);
               else dynamicAliases.set(symbol, symbols.get(target)?.state ? { snapshot: target } : target);
             }
-            const alias = dynamicAliases.get(symbol);
-            if (!alias?.snapshot) continue;
-            const binding = symbols.get(alias.snapshot);
-            if (!binding?.state || isCollection(binding.type)) fail(element, 'a mutable collection export must be read through the namespace');
-            const value = stateRead(element.name, binding);
-            const local = bindLocal(element.name, { type: value.type, mutable: false }, locals);
-            statements.push({ kind: 'let', name: local.name, type: value.type, mutable: false, value: value.ir });
+            statements.push(...exportSnapshot(element, locals));
           }
         }
         return statements;

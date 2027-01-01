@@ -597,6 +597,36 @@ export async function errors(): Promise<string> {
   'errors: 1 2 early 3 4 5 6 7 after1 8 9 10 11 12 13 14',
 ]));
 
+test('import groups take exports of a module by name', t => traces(t, LOG + `
+import * as live from './counter.js';
+function next(): number { live.bump(); return live.count * 10; }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 16);
+  const [{ label, twice: double }, other, n] = await Promise.all([import('./names.js'), import('./other.js'), 3]);
+  log.put(label + double(n) + other.name);
+  await clock;
+  return log.text;
+}
+export async function held(): Promise<string> {
+  const absent: number | undefined = live.count > 100 ? 1 : undefined;
+  const [{ count, bump }, first = next(), { count: later }] = await Promise.all([import('./counter.js'), Promise.resolve(absent), import('./counter.js')]);
+  bump();
+  return [count, first, later, live.count].join('/');
+}
+export async function chained(): Promise<string> {
+  return Promise.all([import('./names.js'), import('./other.js')]).then(([{ twice, Box }, { name: called }]) => called + twice(4) + new Box('b').text);
+}
+`, {
+  'names.ts': "export const label = 'L'; export function twice(n: number): number { return n * 2; } export class Box { constructor(readonly text: string) {} }",
+  'other.ts': "export const name = 'B';",
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; }',
+}, ['run', 'held', 'chained'], [
+  'run: 1 2 3 4 5 6 7 8 9 10 11 12 L6B 13 14 15 16',
+  'held: 0/10/1/2',
+  'chained: B8b',
+]));
+
 test('literal spreads in import groups preserve order, holes and namespace positions', t => traces(t, LOG + `
 type Path = './a.js' | './b.js';
 function mark(log: Log, n: number): number { log.put('start' + n); return n; }
