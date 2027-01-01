@@ -569,13 +569,14 @@ function analyzeAs(input, project, options, early) {
   try {
     return attempt(options, types);
   } catch (error) {
-    // (What refuses it may be what the declarations left out.)
-    if (types.surfaced) {
+    // (Packages typed for fewer calls may be what refuses it: they, or the program with them, could not be
+    // made, or their code is refused. Otherwise the program is the one the other order gives.)
+    if (types.surfaced && !error?.unlinked && !error?.settled && (!types.ready || /[\\/]node_modules[\\/]/u.test(error?.message))) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with declarations before its packages: ' + error.message);
       return analyzeAs(input, project, { ...options, onChecked: undefined }, false);
     }
     // (An import() of a package in a module that runs stays one.)
-    if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
+    if (!types.possible || error?.settled || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with its types: ' + error.message);
     return attempt(options, Object.assign(types, { apart: true }));
   }
@@ -783,6 +784,7 @@ const REDUCED = Symbol('reduced');
 function analyzeProgram(input, project, options, types) {
   const { allowPackages = [], compilePackages = [], interopPackages = [], isolatedExports = false, target = 'node' } = options;
   let prepared = types.prepared ?? prepareProgram(input, project, options, types);
+  types.ready = true;
   const { units, environment, errorsOf, checkWhole } = prepared;
   let { program, host } = prepared;
   let source = program.getSourceFile(input);
@@ -985,7 +987,7 @@ function analyzeProgram(input, project, options, types) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused: ' + error.message);
       // (The caller converts what is left, as this call keeps the program it was given.)
       if (reduce()) throw REDUCED;
-      if (error?.unlinked) throw error;
+      if (error?.unlinked || error?.settled) throw error;
       // Element writes at an index not shown to be an array index are written with a test first
       // (src/index-writes.mjs), only for a program that is refused for one.
       const guarded = liftsIndexRefusal(error) && rewriteIndexWrites(program, source, host, errorsOf);
@@ -1045,8 +1047,8 @@ function analyzeProgram(input, project, options, types) {
     if (!narrowed) return first;
   } catch (error) {
     if (first) throw error;
-    // No other way to write the program gives it the code of a package.
-    if (error?.unlinked) throw error;
+    // No other way to write the program gives it the code of a package, or runs its code at another time.
+    if (error?.unlinked || error?.settled) throw error;
     // Functions used before they are declared (src/early-functions.mjs), tests of whether a function
     // returned a promise (src/direct-results.mjs), and locals that closures
     // mention before they have a value (src/late-forms.mjs).

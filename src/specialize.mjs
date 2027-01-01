@@ -65,13 +65,22 @@ export function specializeGenerics(program, entry, host, errorsOf, keys = false,
       if (errors.length && process.env.TS_TO_RUST_TRACE_GAPS) {
         console.error(`specialized (${chosen.map(plan => plan.id.split('\0').slice(1).join(' ')).join(', ')}): ${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
       }
-      return { next, errors: errors.length };
+      return { next, errors: errors.length, files: new Set(errors.map(({ file }) => file?.fileName)) };
     };
     // Those whose edits stand apart, together.
     const chosen = [];
     for (const plan of plans) if (!chosen.some(other => overlap(plan, other))) chosen.push(plan);
     const allowed = trial?.errors ?? 0;
     let result = written(chosen);
+    if (result.errors > allowed && !trial && !chosen[0].tentative) {
+      // Those of the files that have errors wait for a round of their own.
+      for (let rest = chosen; result.errors && rest.length;) {
+        const left = rest.filter(plan => !plan.edits.some(({ file }) => result.files.has(file.fileName)));
+        if (left.length === rest.length) break;
+        rest = left;
+        if (rest.length) result = written(rest);
+      }
+    }
     if (result.errors > allowed && chosen.length > 1) result = written(chosen.slice(0, 1));
     if (result.errors <= allowed) {
       current = result.next;

@@ -6549,7 +6549,14 @@ function closedImports({ targets, staticModules, checker, canonical, isLibrary: 
   }
   const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size && [...loadedBy.get(one)].every((target) => loadedBy.get(other).has(target));
   const unchanged2 = createUnchangedConstants({ checker, modules: /* @__PURE__ */ new Set([...staticModules, ...order]), canonical, isLibrary: isLibrary2 });
-  const refuse = (node, why) => fail3(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules run in init(): Node.js runs it when the import() loads the module`);
+  const refuse = (node, why) => {
+    try {
+      fail3(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules run in init(): Node.js runs it when the import() loads the module`);
+    } catch (error) {
+      error.settled = true;
+      throw error;
+    }
+  };
   for (const { target, modules: list } of targets) {
     const running = list.filter((module) => !staticModules.has(module) && loadCode(module).length);
     if (!running.length) continue;
@@ -62186,12 +62193,20 @@ function specializeGenerics(program, entry, host, errorsOf, keys = false, classN
       if (errors.length && process.env.TS_TO_RUST_TRACE_GAPS) {
         console.error(`specialized (${chosen2.map((plan2) => plan2.id.split("\0").slice(1).join(" ")).join(", ")}): ${typescript_default.flattenDiagnosticMessageText(errors[0].messageText, " ")}`);
       }
-      return { next, errors: errors.length };
+      return { next, errors: errors.length, files: new Set(errors.map(({ file }) => file?.fileName)) };
     };
     const chosen = [];
     for (const plan2 of plans) if (!chosen.some((other) => overlap(plan2, other))) chosen.push(plan2);
     const allowed = trial?.errors ?? 0;
     let result = written3(chosen);
+    if (result.errors > allowed && !trial && !chosen[0].tentative) {
+      for (let rest = chosen; result.errors && rest.length; ) {
+        const left = rest.filter((plan2) => !plan2.edits.some(({ file }) => result.files.has(file.fileName)));
+        if (left.length === rest.length) break;
+        rest = left;
+        if (rest.length) result = written3(rest);
+      }
+    }
     if (result.errors > allowed && chosen.length > 1) result = written3(chosen.slice(0, 1));
     if (result.errors <= allowed) {
       current = result.next;
@@ -78785,11 +78800,11 @@ function analyzeAs(input, project, options, early) {
   try {
     return attempt2(options, types);
   } catch (error) {
-    if (types.surfaced) {
+    if (types.surfaced && !error?.unlinked && !error?.settled && (!types.ready || /[\\/]node_modules[\\/]/u.test(error?.message))) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused with declarations before its packages: " + error.message);
       return analyzeAs(input, project, { ...options, onChecked: void 0 }, false);
     }
-    if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
+    if (!types.possible || error?.settled || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused with its types: " + error.message);
     return attempt2(options, Object.assign(types, { apart: true }));
   }
@@ -78965,6 +78980,7 @@ var REDUCED = /* @__PURE__ */ Symbol("reduced");
 function analyzeProgram(input, project, options, types) {
   const { allowPackages = [], compilePackages = [], interopPackages = [], isolatedExports = false, target = "node" } = options;
   let prepared = types.prepared ?? prepareProgram(input, project, options, types);
+  types.ready = true;
   const { units: units2, environment, errorsOf, checkWhole } = prepared;
   let { program, host } = prepared;
   let source = program.getSourceFile(input);
@@ -79134,7 +79150,7 @@ function analyzeProgram(input, project, options, types) {
     } catch (error) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused: " + error.message);
       if (reduce()) throw REDUCED;
-      if (error?.unlinked) throw error;
+      if (error?.unlinked || error?.settled) throw error;
       const guarded = liftsIndexRefusal(error) && rewriteIndexWrites(program2, source2, host, errorsOf);
       if (guarded) {
         try {
@@ -79183,7 +79199,7 @@ function analyzeProgram(input, project, options, types) {
     if (!narrowed) return first;
   } catch (error) {
     if (first) throw error;
-    if (error?.unlinked) throw error;
+    if (error?.unlinked || error?.settled) throw error;
     const early = rewriteEarlyFunctions(program, source, host, errorsOf);
     const placed2 = early ?? program;
     const awaited = rewriteDirectResults(placed2, placed2.getSourceFile(input), host, errorsOf) ?? placed2;

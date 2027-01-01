@@ -491,8 +491,16 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
   const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size
     && [...loadedBy.get(one)].every(target => loadedBy.get(other).has(target));
   const unchanged = createUnchangedConstants({ checker, modules: new Set([...staticModules, ...order]), canonical, isLibrary });
-  const refuse = (node, why) => fail(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules `
-    + 'run in init(): Node.js runs it when the import() loads the module');
+  const refuse = (node, why) => {
+    try {
+      fail(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules `
+        + 'run in init(): Node.js runs it when the import() loads the module');
+    } catch (error) {
+      // (When code runs is the same however it is written.)
+      error.settled = true;
+      throw error;
+    }
+  };
   for (const { target, modules: list } of targets) {
     const running = list.filter(module => !staticModules.has(module) && loadCode(module).length);
     if (!running.length) continue;
