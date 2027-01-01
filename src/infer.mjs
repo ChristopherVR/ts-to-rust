@@ -150,7 +150,7 @@ function inNoOrder(calls) {
       && [...given.values()].every(kinds => !kinds || Object.values(kinds).every(list => [...list].filter(kind => kind.startsWith('lib:')).length < 2)));
 }
 
-// `remembered`, if given, keeps what each module calls (by its file) for the next program it is part of.
+// `remembered`, if given, keeps what each module calls for the next program it is part of.
 export function callerArguments(program, sources, remembered) {
   const checker = program.getTypeChecker();
   let calls;
@@ -382,11 +382,13 @@ export function callerArguments(program, sources, remembered) {
   for (const file of sources) {
     const source = program.getSourceFile(file);
     if (!source) return undefined;
-    calls = remembered?.get(source);
+    // (Calls are given by their nodes, which are those of one parse of the file.)
+    const kept = remembered?.get(source);
+    calls = kept?.source === source ? kept.calls : undefined;
     if (!calls) {
       calls = noCalls();
       visit(source);
-      if (inNoOrder(calls)) remembered?.set(source, calls);
+      if (inNoOrder(calls)) remembered?.set(source, { source, calls });
     }
     addCalls(all, calls);
   }

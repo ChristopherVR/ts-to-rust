@@ -12,6 +12,7 @@
 import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
 import { isBundledDeclaration } from './host.mjs';
+import { versionsOf } from './module-versions.mjs';
 
 const libDirectory = resolve(dirname(ts.getDefaultLibFilePath({})));
 const libFiles = new Map();
@@ -24,7 +25,7 @@ let unchanged;
 // (Until the promise it returns settles.)
 export async function withFilesUnchanged(convert) {
   const outer = unchanged;
-  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), checked: new Map(), packages: new Map(),
+  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), packages: new Map(),
     sources: new Map(), held: 0, modules: new Map() };
   try {
     return await convert();
@@ -34,6 +35,8 @@ export async function withFilesUnchanged(convert) {
 }
 // The characters of project files kept parsed at a time (a parsed file takes some twenty times its text).
 const HELD = 24_000_000;
+// The module versions something is kept of, of each kind.
+const MODULES_KEPT = 200_000;
 // The packages typed for the programs so far (src/package-memo.mjs).
 export const rememberedPackages = () => unchanged?.packages;
 const answersOf = method => {
@@ -68,58 +71,80 @@ const isLibFile = fileName => {
 // one another. Keep TypeScript's whole-program check for custom libraries,
 // user declaration files, scripts and augmentations (errors can land in lib.d.ts).
 export function preEmitDiagnostics(program) {
+  if (unchanged) return rememberedDiagnostics(program);
+  const files = filesApart(program);
+  if (!files) return ts.getPreEmitDiagnostics(program);
+  // This also includes configuration, option, global and declaration errors.
+  return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(program, file)));
+}
+
+// The same errors (`ts.getPreEmitDiagnostics`), with those of each file as `fileErrors` has them.
+function rememberedDiagnostics(program) {
+  const files = filesApart(program) ?? program.getSourceFiles();
+  const { declaration, composite } = program.getCompilerOptions();
+  const errors = files.flatMap(file => [...fileErrors(program, file), ...(declaration || composite ? declarationErrors(program, file) : [])]);
+  return ts.sortAndDeduplicateDiagnostics([...program.getConfigFileParsingDiagnostics(), ...program.getOptionsDiagnostics(),
+    ...program.getGlobalDiagnostics(), ...errors]);
+}
+
+// The files to check where the standard library need not be; undefined: all of them.
+function filesApart(program) {
   const options = program.getCompilerOptions();
   if (options.target !== ts.ScriptTarget.ES2022 || options.lib || options.noLib
-      || options.skipLibCheck || options.skipDefaultLibCheck !== undefined) {
-    return ts.getPreEmitDiagnostics(program);
-  }
+      || options.skipLibCheck || options.skipDefaultLibCheck !== undefined) return undefined;
   const files = [];
   for (const file of program.getSourceFiles()) {
     if (program.isSourceFileDefaultLibrary(file) && isLibFile(file.fileName)) continue;
     // Our own host declarations are part of the compiler. Check them too.
     // Actual @types/node (and any other installed package) uses the full path.
     if (!isBundledDeclaration(file) && (file.isDeclarationFile || !ts.isExternalModule(file)
-        || file.hasNoDefaultLib || file.libReferenceDirectives.length || file.moduleAugmentations?.length)) {
-      return ts.getPreEmitDiagnostics(program);
-    }
+        || file.hasNoDefaultLib || file.libReferenceDirectives.length || file.moduleAugmentations?.length)) return undefined;
     files.push(file);
   }
-  if (!files.length) return ts.getPreEmitDiagnostics(program);
-  // This also includes configuration, option, global and declaration errors.
-  return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(program, file)));
+  return files.length ? files : undefined;
 }
 
-// What is kept of each module (by its file) for programs of files as they are on disk with the options and
-// the ambient declarations of `program`, which then give its code the same types. Undefined where nothing
-// is kept.
+// The version of each module of `program` (src/module-versions.mjs), while the files on disk are taken as
+// unchanged, and what is kept of modules by it. Undefined where nothing is kept.
 export function rememberedModules(program) {
   if (!unchanged) return undefined;
-  const key = surroundings(program);
-  if (!unchanged.modules.has(key)) unchanged.modules.set(key, new WeakMap());
-  return unchanged.modules.get(key);
+  const { of } = versionsOf(program, isAmbient);
+  // (`kind`: what is kept.)
+  return kind => {
+    if (!unchanged.modules.has(kind)) unchanged.modules.set(kind, new Map());
+    const kept = unchanged.modules.get(kind);
+    return { has: file => kept.has(of(file)), get: file => kept.get(of(file)), set: (file, value) => void (kept.size > MODULES_KEPT && kept.clear(), kept.set(of(file), value)) };
+  };
 }
-const surroundings = program => JSON.stringify([program.getCompilerOptions(),
-  program.getSourceFiles().filter(isAmbient).map(file => file.fileName).sort()]);
+
+// The errors TypeScript finds in the code of one file. Those of a module that another program had with
+// the same version are given again, of this program's file.
+export function fileErrors(program, file) {
+  return moduleErrors(program, 'errors', file, () => [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)]);
+}
+const declarationErrors = (program, file) => moduleErrors(program, 'declarations', file, () => [...program.getDeclarationDiagnostics(file)]);
+
+function moduleErrors(program, kind, file, find) {
+  const kept = rememberedModules(program)?.(kind);
+  if (!kept) return find();
+  if (kept.has(file)) {
+    const found = kept.get(file).map(error => placed(error, name => program.getSourceFile(name)));
+    if (!found.includes(undefined)) return found;
+  }
+  const found = find();
+  kept.set(file, found.map(error => placed(error, source => source.fileName)));
+  return found;
+}
+// An error with its file, and those of what it relates to, given by `fileOf`; undefined where there is none.
+function placed(error, fileOf) {
+  const file = error.file && fileOf(error.file);
+  const related = error.relatedInformation?.map(item => placed(item, fileOf));
+  if (error.file && !file || related?.includes(undefined)) return undefined;
+  return { ...error, file, ...(related ? { relatedInformation: related } : {}) };
+}
 
 // Whether a file can declare something for files that do not import it.
 const isAmbient = file => !ts.isExternalModule(file) || Boolean(file.moduleAugmentations?.length);
-
-// The errors `counts` keeps of a program of files as they are on disk. While those do not change, a
-// module found to have none has none in another program with the same options and the same ambient
-// declarations, and is not checked again.
-export function programErrors(program, entry, counts) {
-  const all = () => preEmitDiagnostics(program).filter(counts);
-  if (!unchanged) return all();
-  const files = program.getSourceFiles();
-  const key = surroundings(program);
-  if (!unchanged.checked.has(key)) unchanged.checked.set(key, new Set());
-  const checked = unchanged.checked.get(key);
-  // (Errors of the configuration come with those of any file.)
-  const left = files.filter(file => file === entry || !checked.has(file.fileName));
-  if (left.some(file => ts.getPreEmitDiagnostics(program, file).some(counts))) return all();
-  for (const file of left) checked.add(file.fileName);
-  return [];
-}
 
 // `ts.createCompilerHost`, with lib files served from the process-wide cache.
 export function createCompilerHost(options, setParentNodes) {

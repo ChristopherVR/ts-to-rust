@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import ts from 'typescript';
 import { callerArguments } from '../src/infer.mjs';
-import { createCompilerHost, rememberedModules, withFilesUnchanged } from '../src/lib-cache.mjs';
+import { createCompilerHost, preEmitDiagnostics, rememberedModules, withFilesUnchanged } from '../src/lib-cache.mjs';
 import { analyzeFile } from '../src/transpile.mjs';
 
 const config = options => JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', strict: true, types: [], ...options } });
@@ -107,12 +107,45 @@ test('what a module calls of a package is found once, and is what a fresh look f
     for (const name of ['boxes.ts', 'numbers.ts', 'boxes.ts']) {
       const program = ts.createProgram({ rootNames: [join(root, name)], options, host: createCompilerHost(options) });
       const files = program.getSourceFiles().filter(file => !file.isDeclarationFile);
-      const remembered = rememberedModules(program);
+      const remembered = rememberedModules(program)('calls');
       const names = files.map(file => file.fileName);
       const first = facts(callerArguments(program, names, remembered));
       assert.deepEqual(first, facts(callerArguments(program, names)), name);
       assert.ok(files.every(file => remembered.has(file)), name);
       assert.deepEqual(facts(callerArguments(program, names, remembered)), first, name);
+    }
+  });
+});
+
+test('the errors of a module are found once, and are what TypeScript lists', async t => {
+  const { root } = project(t);
+  const write = (name, text) => writeFileSync(join(root, name), text);
+  write('lib/bad.ts', "import { rows } from './rows';\nimport { missing } from './rows';\nexport const first: string = rows[0].id;\nexport const other = missing;\n");
+  // (Modules importing each other.)
+  write('lib/even.ts', "import { odd } from './odd';\nexport const even = (n: number): boolean => n ? odd(n - 1) : true;\n");
+  write('lib/odd.ts', "import { even } from './even';\nexport const odd = (n: number): boolean => n ? even(n - 1) : 0;\n");
+  write('first.ts', "import { first } from './lib/bad';\nimport { even } from './lib/even';\nexport const a: number = first;\nexport const b = even(2);\n");
+  write('second.ts', "import { odd } from './lib/odd';\nimport { other } from './lib/bad';\nexport const c: string = odd(1);\nexport const d = other;\n");
+  // (Declares a name for every module, which changes the types of theirs.)
+  write('third.ts', "import { first } from './lib/bad';\ndeclare global { interface Array<T> { extra?: T } }\nexport const e: number = [1].extra;\nexport const f = first;\n");
+  const { options } = ts.parseJsonConfigFileContent(JSON.parse(config({ declaration: true })), { ...ts.sys, readDirectory: () => [] }, root);
+  const make = (name, edit) => {
+    const host = createCompilerHost(options);
+    const read = host.getSourceFile;
+    if (edit) host.getSourceFile = (file, ...rest) => file.endsWith(edit.file) ? ts.createSourceFile(file, edit.text, rest[0], true) : read(file, ...rest);
+    return ts.createProgram({ rootNames: [join(root, name)], options, host });
+  };
+  const listed = errors => errors.map(({ code, file, start, length, messageText }) => [code, file?.fileName, start, length, ts.flattenDiagnosticMessageText(messageText, ' ')]);
+  await withFilesUnchanged(async () => {
+    for (const [name, edit] of [['first.ts'], ['second.ts'], ['third.ts'], ['first.ts'],
+      // (One module written another way: those importing it have other errors.)
+      ['first.ts', { file: 'lib/rows.ts', text: FILES['lib/rows.ts'].replace('id: number', 'id: string') + 'export const missing = 1;\n' }],
+      ['second.ts', { file: 'lib/even.ts', text: "export const even = (n: number): number => n;\n" }], ['second.ts'], ['reads.ts']]) {
+      const program = make(name, edit);
+      const found = preEmitDiagnostics(program);
+      assert.deepEqual(listed(found), listed(ts.getPreEmitDiagnostics(make(name, edit))), name + (edit?.file ?? ''));
+      assert.ok(found.every(({ file }) => !file || program.getSourceFile(file.fileName) === file), name);
+      assert.equal(found.length > 0, name !== 'reads.ts');
     }
   });
 });

@@ -59,6 +59,9 @@ release workflow uses it as the GitHub release notes.
 - `ts-to-rust batch` types a package once for all the programs that use it alike.
 - `ts-to-rust batch` parses a module once for all the programs that load it, and finds what it calls of
   a package once.
+- `ts-to-rust batch` checks a module once for all the programs in which it and what it imports read the
+  same, also after packages are typed. Files that load much of a large project convert several times faster.
+- Programs using packages from `--compile-package` no longer read and parse every module again for each package.
 - A package selected with `--compile-package` is typed in about half the time where its code needs several
   rounds (`@xmldom/xmldom` does): what a round proves is used all at once.
 - A module that only exports types is converted as soon as it is checked. It also converts where a module

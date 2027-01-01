@@ -5,6 +5,7 @@
 // would see an object instead of its collection.
 import ts from 'typescript';
 import { SELECTED } from './js-lane.mjs';
+import { rememberedModules } from './lib-cache.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -53,21 +54,34 @@ export function readPackageCollections(program, { files, sourceOf, consumerOf, l
     return Boolean(source?.isDeclarationFile);
   };
   let changed = false;
+  // What a module reads was found in another program that gives its code the same types, and where the same
+  // reads were made before.
+  const kept = rememberedModules(program)?.('collections');
+  const handles = kept && JSON.stringify([...lowered.wrappers].map(([module, names]) => [module, [...names]]));
 
   function visitFile(file) {
     const original = sourceOf(file);
     const consumer = consumerOf(file);
     if (!original) return;
     const own = made.get(original) ?? new Set();
-    const problems = [];
+    const given = kept && JSON.stringify([handles, [...own], consumer?.map]);
+    const known = kept?.get(file);
+    const same = known?.given === given;
+    const problems = kept && same ? known.problems : [];
     leaks.set(original, problems);
-    const read = node => {
-      const end = originalEnd(consumer, node.end);
+    const added = [];
+    const readTo = end => {
       if (own.has(end)) return;
       own.add(end);
+      added.push(end);
       made.set(original, own);
       changed = true;
     };
+    if (kept && same) {
+      known.added.forEach(readTo);
+      return;
+    }
+    const read = node => readTo(originalEnd(consumer, node.end));
     const leak = (node, why) => {
       const end = originalEnd(consumer, node.end);
       if (!own.has(end)) problems.push(`${position(Math.max(0, end - (node.end - node.getStart(file))), original)}: an array or dictionary a compiled package shares ${why}; `
@@ -120,6 +134,7 @@ export function readPackageCollections(program, { files, sourceOf, consumerOf, l
         leak(whole, `cannot be used as ${checker.typeToString(expected)}`);
       }
     })(file);
+    kept?.set(file, { given, added, problems });
   }
 
   function readsValue(node) {

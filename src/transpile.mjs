@@ -12,7 +12,7 @@ import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
 import { packagesReached } from './package-reach.mjs';
 import { findPackage } from './js-packages.mjs';
-import { createCompilerHost, preEmitDiagnostics, programErrors, rememberedModules } from './lib-cache.mjs';
+import { createCompilerHost, fileErrors, preEmitDiagnostics, rememberedModules } from './lib-cache.mjs';
 import { checkedWhole, filesToCheck, noteChecked, noteRewrite } from './rewrite-checks.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
@@ -633,7 +633,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       dom = used.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
       lowered = used.length ? lowerPackages(input, projectRoot, used, sources, { callers, packages,
-        remembered: beyond ? undefined : rememberedModules(callers),
+        remembered: rememberedModules(callers), asWritten: !beyond,
         programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
         programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) }) : undefined;
@@ -660,7 +660,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
   // (A declaration file could not name a compiled package's class as the program's own types do.)
   const counts = d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d) && !(dom && d.code === 2742);
-  const errorsIn = checked => file => file ? [...checked.getSyntacticDiagnostics(file), ...checked.getSemanticDiagnostics(file)].filter(counts) : [];
+  const errorsIn = checked => file => file ? fileErrors(checked, file).filter(counts) : [];
   // `edited`: the files a rewrite changed, where its errors nearly always are. Those of the first that
   // has any are given alone: enough to turn the rewrite down, without checking a large program whole.
   const errorsOf = (checked, edited = []) => {
@@ -685,12 +685,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     }
     noteChecked(checked, true);
   };
-  let diagnostics;
-  if (lowered || units || types.exhaustive) diagnostics = errorsOf(program);
-  else {
-    diagnostics = programErrors(program, source, counts);
-    if (!diagnostics.length) noteChecked(program, true);
-  }
+  let diagnostics = errorsOf(program);
   // `new Promise(resolve => rl.on('close', resolve))` (src/listener-promises.mjs).
   const settled = diagnostics.length && !dom && voidListenerPromises(program, host, errorsOf);
   if (settled) [program, diagnostics] = [settled, []];

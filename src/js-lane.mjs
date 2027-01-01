@@ -79,7 +79,7 @@ const bufferRoots = pkg => pkg.usesBuffer ? [nodeDeclarations] : [];
 // The names a TypeScript module imports from a package: named imports, or every export for a
 // namespace import.
 function importedNames(input, name) {
-  const source = ts.createSourceFile(input, readFileSync(input, 'utf8'), ts.ScriptTarget.ES2022, true);
+  const source = typeof input === 'string' ? ts.createSourceFile(input, readFileSync(input, 'utf8'), ts.ScriptTarget.ES2022, true) : input;
   const names = new Set();
   let all = false;
   for (const statement of source.statements) {
@@ -213,8 +213,9 @@ export function rewritePackageUses(callers, sources, packages) {
 // `programEdits` (source file -> edits of its text) rewrite program modules before the packages'
 // consumer edits apply, and `programImports` (package name -> export names) are imported as
 // well as what the modules' own import declarations name (see src/dom-types.mjs).
-// `remembered`: see `callerArguments`.
-export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, remembered, programEdits, programImports,
+// `remembered`: what is kept of the modules of `callers` (src/lib-cache.mjs). `asWritten`: whether they are
+// the files on disk.
+export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, remembered, asWritten, programEdits, programImports,
   packages = loadPackages(input, projectRoot, names, builtinPackages) } = {}) {
   // Each package is analyzed with the packages it requires; one package's modules cannot be
   // analyzed twice (selected on its own and required by another, or required by two).
@@ -232,10 +233,10 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   const environment = [];
   const inputs = sources.map(file => callers?.getSourceFile(file) ?? file);
   const memberNames = new Set(inputs.flatMap(input => [...usedNames(input)]));
-  const argumentsAt = callers && callerArguments(callers, sources, remembered);
+  const argumentsAt = callers && callerArguments(callers, sources, remembered?.('calls'));
   const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
-    const imported = sources.map(file => importedNames(file, pkg.name));
+    const imported = inputs.map((input, index) => importedNames(asWritten ? input : sources[index], pkg.name));
     const names = imported.includes(undefined) ? undefined
       : new Set([...imported.flatMap(set => [...set]), ...programImports?.get(pkg.name) ?? []]);
     const facts = { argumentsAt, memberNames,
