@@ -17381,10 +17381,29 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const unpacked = [];
     fnNode.parameters.forEach((param, index) => {
       const pattern = ts.isArrayBindingPattern(param.name) || ts.isObjectBindingPattern(param.name) ? param.name : undefined;
-      if (!(ts.isIdentifier(param.name) || pattern) || param.initializer || param.dotDotDotToken || param.questionToken) {
+      if (!(ts.isIdentifier(param.name) || pattern) || param.dotDotDotToken || param.questionToken) {
         fail(param, 'callback parameters must be plain names or destructuring patterns');
       }
       const role = roles[index];
+      if (param.initializer) {
+        // `(text = '') => ...`: a hidden parameter holds the value given, and the name takes the
+        // default where that is undefined, before the next parameter is read.
+        const type = roleType(role);
+        if (skipElement && role === 'element' || role === 'accumulator' || type === DYN || ['undefined', 'unit', 'nullunit'].includes(type)) {
+          fail(param, 'this callback parameter cannot have a default value');
+        }
+        if (promises.isAsync(fnNode)) fail(param, 'default values of the parameters of async callbacks are unsupported');
+        const given = definedOf(type) ?? type;
+        if (!pattern && isCollection(given) && !sharedCollectionOf(given)) {
+          failShared(param, shareableKind(given), 'a default value for a collection parameter of a callback is unsupported (JavaScript shares the collection with its owner)');
+        }
+        const name = '__tsr_param' + forOfEntries++;
+        scope.set(Symbol(name), { name, type, mutable: false, parameter: true });
+        const value = elementDefault(param, owned({ type, ir: { kind: 'variable', name } }, param), scope);
+        unpacked.push(...bindTarget(param.name, value, undefined, scope));
+        callback[role] = name;
+        return;
+      }
       if (pattern) {
         if (skipElement && role === 'element' || role === 'accumulator') fail(param, 'this callback parameter cannot be destructured');
         if (promises.isAsync(fnNode)) fail(param, 'destructured parameters of async callbacks are unsupported');
@@ -25242,6 +25261,12 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (ts.isParameter(target.parent) && target.parent.initializer && definedOf(declared) === value.type) declared = value.type;
     // A destructured parameter is a local that the body may assign.
     const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
+    // The default of a `T | null | undefined` parameter leaves null and a `T`, held as `T | null`
+    // is. (That form has no place for an undefined a later assignment gives it.)
+    if (ts.isParameter(target.parent) && target.parent.initializer && nullishOf(declared) && optionalOf(nullishOf(declared)) === value.type) {
+      if (changes) fail(target, 'assigning a parameter that may be null and has a default value is unsupported; assign a local variable instead');
+      declared = value.type;
+    }
     // TypeScript can infer an optional tail after a spread. The import group
     // has a fixed layout, so a present field needs no synthetic Some/unwrap.
     if (!changes && ts.isBindingElement(target.parent) && importGroups.has(target.parent.parent.parent)

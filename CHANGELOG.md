@@ -1564,6 +1564,9 @@ Host APIs:
   those arrays shared, also where the program changes them later.
 - A call that returns a value or a promise of it can be kept, passed on, tested with `typeof` and returned
   from async functions, with the jobs JavaScript takes.
+- Parameters of callbacks given to array methods can have default values, `texts.map((text = '') => text.length)`.
+  A default value of a function parameter that may be `null` or `undefined` leaves `null`; the program
+  stopped.
 
 ## 0.1.0
 
