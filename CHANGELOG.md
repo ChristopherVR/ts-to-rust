@@ -1579,6 +1579,8 @@ Host APIs:
 - Arrays with gaps can come from `test && items()` and `(test && items()) || others()`.
 - `const { members } = group` (also in parameters) of an object whose fields change can store or return
   the array: the program's arrays of that type are shared.
+- `flatMap` callbacks can give one value, or sometimes one and sometimes an array:
+  `items.flatMap(item => item.note ?? [])`, `ns.flatMap(n => n > 1 ? n : [n, n])`.
 
 ## 0.1.0
 

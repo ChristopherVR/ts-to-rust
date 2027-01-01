@@ -17577,7 +17577,40 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     callback.body.unshift(...unpacked);
     return callback;
   }
+  // What a `flatMap` callback gives where that may be one value rather than an array of them
+  // (`x => x.note ?? []`, `n => n > 1 ? n : [n, n]`), as the array of what it adds. Undefined for an
+  // array, and for a value whose type does not say which it is.
+  function flatItems(node, locals, result) {
+    const element = elementOf(result);
+    const bare = stripParens(node);
+    const parts = type => type.isUnion() ? type.types : [type];
+    const isArray = type => checker.isArrayType(type) || checker.isTupleType(type);
+    const own = parts(checker.getTypeAtLocation(bare));
+    if (!element || own.every(isArray) || own.some(part => part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))) return undefined;
+    const list = items => ({ kind: 'arrayliteral', type: result, items });
+    const none = part => ts.isArrayLiteralExpression(stripParens(part)) && !stripParens(part).elements.length;
+    const arm = part => none(part) ? list([]) : flatItems(part, locals, result) ?? callbackReturn(part, locals, result);
+    if (ts.isConditionalExpression(bare)) {
+      return { kind: 'conditional', test: condition(bare.condition, locals).ir, yes: arm(bare.whenTrue), no: arm(bare.whenFalse) };
+    }
+    if (ts.isBinaryExpression(bare) && bare.operatorToken.kind === K.QuestionQuestionToken && own.some(isArray)) {
+      if (parts(checker.getTypeAtLocation(bare.left)).some(isArray)) return undefined;
+      const left = owned(expression(bare.left, locals), bare.left);
+      const inner = nullishOf(left.type) ?? definedOf(left.type);
+      if (!inner || unionOf(inner)?.some(member => elementOf(unshared(member)))) return undefined;
+      const name = '__tsr_flat' + chainCount++;
+      const held = { kind: 'variable', name };
+      const present = { kind: 'unwrap', value: nullishOf(left.type) ? { kind: 'nullish', op: 'flatten', value: held } : held };
+      const empty = nullishOf(left.type) ? { kind: 'nullish', op: 'flatten', value: held } : held;
+      return { kind: 'bind', name, value: left.ir, then: { kind: 'conditional', test: { kind: 'isundefined', value: empty, negate: false },
+        yes: arm(bare.right), no: list([coerce({ type: inner, ir: present }, element, bare.left)]) } };
+    }
+    if (own.some(isArray)) return undefined;
+    return list([coerce(owned(expression(bare, locals), bare), element, bare)]);
+  }
   function callbackReturn(node, locals, result) {
+    const items = spreadReturn && flatItems(node, locals, result);
+    if (items) return items;
     if (truthyReturn) {
       const test = condition(node, locals);
       if (test.type !== 'bool') fail(node, 'callback result must be usable as a condition');
@@ -30099,6 +30132,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const adopted = selected ? undefined : promises.returnedThenable(node.expression, locals, result);
       if (adopted) return [{ kind: 'return', value: adopted }];
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
+      const items = spreadReturn && flatItems(node.expression, locals, result);
+      if (items) return [{ kind: 'return', value: items }];
       if (textReturn) return [{ kind: 'return', value: textValue(node.expression, locals) }];
       // `return (x ??= v)`: the assignment, then the value.
       const settled = settleLogical(node.expression, locals);
