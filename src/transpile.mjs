@@ -6157,6 +6157,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function loadedBinding(nameNode, declaration, module, index, publicBinding) {
     const checked = checker.getTypeAtLocation(nameNode);
     let type = ownedType(checked);
+    // (`[f, g] as const`: the array holds its functions, as one with a written type does.)
+    if (fnOf(elementOf(type ?? ''))) type = arrayOf(toFunc(elementOf(type)) ?? elementOf(type));
     // A function a factory made is called as module state holding a function is.
     if (type && hasFn(type) && ts.isVariableDeclaration(declaration) && nameNode === declaration.name) {
       const binding = stateBinding(declaration, module, index, publicBinding);
@@ -36450,7 +36452,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       enter(initializer);
       const locals = new Map();
       const settled = settleLogical(initializer, locals);
-      const value = coerce(owned(expression(initializer, locals), initializer), binding.type, initializer);
+      const literal = stripAssertions(initializer);
+      const value = funcOf(elementOf(binding.type ?? '')) && ts.isArrayLiteralExpression(literal)
+        ? arrayElements(literal.elements, binding.type, locals)
+        : coerce(owned(expression(initializer, locals), initializer), binding.type, initializer);
       return block([...settled, set(binding, value)]);
     };
     // State declared without a value, whose type has no `undefined`: a top-level assignment

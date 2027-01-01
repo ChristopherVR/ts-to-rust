@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { build } from 'esbuild';
-import { rejects } from './support/compare.mjs';
+import { compareStrings, rejects } from './support/compare.mjs';
 import { frontEnd } from './support/front-end.mjs';
 import { dependencies, runRust, runRustMain, SHOW_JS, success, workspace } from './support/host.mjs';
 import { compareWasm } from './support/wasm.mjs';
@@ -514,3 +514,16 @@ test('many large tables made while loading fit the stack of a small thread', asy
   ].join('\n');
   assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), '0 78 39.39 2\n');
 });
+
+// (`Date.now()` makes the module code run in `init()`.)
+test('tables of functions in module code that runs in init() match Node.js', t => compareStrings(t, `
+const started = Date.now();
+function f(x: number, y: number, z: number): number { return (x & y) | (~x & z); }
+function g(x: number, y: number, z: number): number { return x ^ y ^ z; }
+const FNS = [f, g] as const;
+const INDEX: readonly ((i: number) => number)[] = [(i) => i, (i) => (5 * i + 1) % 16];
+const ROUNDS = [0, 1].map(build);
+function build(round: number): readonly (readonly [number, number])[] { const at = INDEX[round]!; return Array.from({ length: 3 }, (_, i) => [at(i), round] as const); }
+function apply(ops: readonly (readonly [number, number])[], mix: (x: number, y: number, z: number) => number): number { let r = 1; for (const [a, b] of ops) r = mix(r, a, b); return r; }
+export function main(): string { if (started < 0) return ''; let o = ''; for (let i = 0; i < 2; i++) o += apply(ROUNDS[i]!, FNS[i]!) + ','; return o + (FNS[0] === f) + (FNS[1] === FNS[0]) + FNS.length; }
+`, ['main']));

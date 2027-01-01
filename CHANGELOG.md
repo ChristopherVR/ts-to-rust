@@ -14,6 +14,7 @@ release workflow uses it as the GitHub release notes.
   `import()`, or that is refused for something else first: a refused program is converted again without
   that code, also without the parameter types of functions nothing calls. A large program that imports
   a few functions of many is also refused or converted sooner.
+- `const table = [f, g] as const` in module code that runs in `init()` converts.
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has
   top-level code.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
