@@ -3,13 +3,13 @@ name = "ts-to-rust"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.0"
-description = "Compiles a typed subset of TypeScript to dependency-free, safe Rust source"
+description = "Converts TypeScript to safe, native Rust that behaves like the original and runs without Node.js"
 license = "GPL-3.0-only"
 repository = "https://github.com/ChristopherVR/ts-to-rust"
 homepage = "https://christophervr.github.io/ts-to-rust/"
 documentation = "https://docs.rs/ts-to-rust"
 readme = "README.md"
-keywords = ["typescript", "transpiler", "compiler", "codegen"]
+keywords = ["typescript", "javascript", "transpiler", "compiler", "codegen"]
 categories = ["compilers", "development-tools", "command-line-utilities"]
 default-run = "ts-to-rust"
 # The crate ships the emitter, the runtimes it embeds into generated code, the bundled

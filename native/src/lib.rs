@@ -1,12 +1,85 @@
-//! The native back end of [ts-to-rust](https://christophervr.github.io/ts-to-rust/), a compiler
-//! from a typed subset of TypeScript to safe Rust.
+//! <a href="https://christophervr.github.io/ts-to-rust/">
+//!   <picture>
+//!     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ChristopherVR/ts-to-rust/main/.github/coast-dark.png">
+//!     <img src="https://raw.githubusercontent.com/ChristopherVR/ts-to-rust/main/.github/coast-light.png" width="100%" alt="ts-to-rust: TypeScript to native Rust">
+//!   </picture>
+//! </a>
 //!
-//! Conversion has two halves. The front end (JavaScript, run by Node.js with the TypeScript
-//! checker) reads a TypeScript program and lowers it to a versioned JSON intermediate
-//! representation (IR). This crate turns that IR into one self-contained Rust source file. The
-//! `ts-to-rust` binary of this crate runs both halves; this library exposes the second, for
-//! build scripts and tools that already have IR (for example from `ts-to-rust` itself, saved
-//! with a custom `--emitter`).
+//! **Turn a TypeScript program into a Rust module you can call from your own crate.** The official
+//! TypeScript checker reads your code, and what comes out is safe Rust that runs without Node.js.
+//!
+//! [Guide](https://christophervr.github.io/ts-to-rust/) ·
+//! [Playground](https://christophervr.github.io/ts-to-rust/playground) ·
+//! [Examples](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples) ·
+//! [Language support](https://christophervr.github.io/ts-to-rust/language/) ·
+//! [Limitations](https://christophervr.github.io/ts-to-rust/limitations)
+//!
+//! <a href="https://christophervr.github.io/ts-to-rust/getting-started">
+//!   <picture>
+//!     <source media="(max-width: 760px)" srcset="https://raw.githubusercontent.com/ChristopherVR/ts-to-rust/main/.github/example-mobile.png">
+//!     <img src="https://raw.githubusercontent.com/ChristopherVR/ts-to-rust/main/.github/example.png" width="100%" alt="The TypeScript fahrenheit function compiles to a public Rust function, with number mapped to f64.">
+//!   </picture>
+//! </a>
+//!
+//! # Convert your first file
+//!
+//! You need Rust 1.99 or newer, and for the conversion itself Node.js 22 or newer and TypeScript 5.9.
+//!
+//! ```sh
+//! cargo install ts-to-rust
+//! npm install --save-dev typescript@5.9.3
+//! ts-to-rust --input example.ts --output src/temperature.rs
+//! ```
+//!
+//! This TypeScript:
+//!
+//! ```ts
+//! export function fahrenheit(celsius: number): number {
+//!   return (celsius * 9) / 5 + 32;
+//! }
+//! ```
+//!
+//! becomes this Rust:
+//!
+//! ```
+//! pub fn fahrenheit(celsius: f64) -> f64 {
+//!     ((celsius * 9_f64) / 5_f64) + 32_f64
+//! }
+//! # assert_eq!(fahrenheit(20.0), 68.0);
+//! ```
+//!
+//! # What to expect
+//!
+//! - **The same behaviour.** Signed zero, UTF-16 strings, property order and the order of async jobs
+//!   are kept as Node.js has them.
+//! - **No silent guesses.** Code that cannot be converted exactly is refused, with the file, line,
+//!   column and reason.
+//! - **No engine to ship.** The output needs only `std`, plus the crates its leading
+//!   `// Cargo dependency:` lines name. (A package can be kept in JavaScript, in an embedded QuickJS,
+//!   if you [ask for it](https://christophervr.github.io/ts-to-rust/modules/interop).)
+//!
+//! | TypeScript | Rust |
+//! | --- | --- |
+//! | `number` | `f64` |
+//! | `string` | UTF-16 code units, `Vec<u16>` |
+//! | `readonly number[]` parameter | `&[f64]` |
+//! | `T \| undefined` | `Option<T>` |
+//! | A function that can throw | `Result<T, Error>` |
+//! | A class instance | A shared handle, `Arc<RwLock<…>>` |
+//!
+//! The project is young and supports a
+//! [subset of TypeScript](https://christophervr.github.io/ts-to-rust/limitations#status-by-area).
+//! Start with one function or module.
+//!
+//! # Using this library
+//!
+//! Most people want the `ts-to-rust` command above. This library is its second half, for build
+//! scripts and tools.
+//!
+//! Conversion has two steps. The front end, which runs on Node.js because the TypeScript checker
+//! does, lowers a program to a typed description in JSON: the intermediate representation (IR).
+//! [`emit`] turns that IR into one Rust source file. It checks the IR and never runs it, and the same
+//! IR always gives the same Rust.
 //!
 //! ```no_run
 //! let ir = std::fs::read_to_string("module.ir.json")?;
@@ -15,9 +88,17 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The emitter validates the IR and never evaluates it. The generated source needs no crates
-//! beyond `std`, except the ones its leading `// Cargo dependency:` lines name (host APIs and
-//! JavaScript interop).
+//! The [library guide](https://christophervr.github.io/ts-to-rust/rust-api) explains how to get IR.
+//! Its format belongs to one release: use IR only with the version of this crate that made it.
+//!
+//! # License
+//!
+//! The compiler is GPL-3.0-only. The Rust it generates is yours to license as you choose, under the
+//! [output exception](https://christophervr.github.io/ts-to-rust/license).
+#![doc(
+    html_logo_url = "https://christophervr.github.io/ts-to-rust/crab.svg",
+    html_favicon_url = "https://christophervr.github.io/ts-to-rust/crab.svg"
+)]
 
 mod effects;
 mod emitter;
