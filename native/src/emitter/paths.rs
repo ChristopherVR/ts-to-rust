@@ -628,6 +628,8 @@ pub(super) fn hoist_allows(source: &str) -> String {
     // (Lints say nothing of names that start with `_`, as the compiler's do until `plain_names`.)
     if source.contains("__tsr_") || source.contains("__TSR_") {
         for lint in [
+            "clippy::ptr_arg",
+            "clippy::unnecessary_to_owned",
             "clippy::useless_vec",
             "dead_code",
             "unused_assignments",
