@@ -12,6 +12,9 @@ release workflow uses it as the GitHub release notes.
   - Text is written as text, `js!("unknown SKU ")`, instead of a list of numbers. The compiler works the UTF-16 out, so
     nothing is added to what the program does when it runs.
   - Templates and `+` of strings are `join_text!(a, b, c)`, and throwing an instance of an error class is one call.
+  - The runtime a program uses is written to files of its own beside it: `orders.rs` holds the program, and
+    `orders/runtime/*.rs` what it needs of JavaScript. `orders.rs` names them, so nothing else changes for the crate that uses
+    it. `--single-file` writes one file as before. A file there that no conversion wrote is never replaced.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), unless the program has its own `Vec`.
 - Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,
   or change a module the program has loaded (`registerLoader(load)`). It runs when Node.js runs it, as the `import()` loads

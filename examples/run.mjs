@@ -12,10 +12,11 @@
 //
 // Every host crate builds into the shared examples/target directory.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { build } from 'esbuild';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -56,14 +57,20 @@ export function convert(name, { verify = false } = {}) {
   install(dir);
   const committed = join(dir, example.output);
   const scratch = verify ? mkdtempSync(join(tmpdir(), 'tsr-example-')) : undefined;
-  const output = scratch ? join(scratch, 'generated.rs') : committed;
+  const output = scratch ? join(scratch, basename(example.output)) : committed;
   mkdirSync(dirname(output), { recursive: true });
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
   try {
     run(process.execPath, [cli, '--project', join(dir, 'tsconfig.json'), '--input', join(dir, example.entry),
       '--output', output, ...(example.flags ?? []), ...(emitter ? ['--emitter', emitter] : [])], { cwd: dir });
     const text = path => readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
-    if (verify && text(output) !== text(committed)) {
+    // The program, and the files of the runtime it uses.
+    const files = path => {
+      const runtime = path.replace(/\.rs$/u, '/runtime');
+      const names = existsSync(runtime) ? readdirSync(runtime).sort() : [];
+      return [['', text(path)], ...names.map(name => [name, text(join(runtime, name))])];
+    };
+    if (verify && !isDeepStrictEqual(files(output), files(committed))) {
       throw new Error(`${name}/${example.output} is out of date: run node examples/run.mjs ${name}`);
     }
   } finally {

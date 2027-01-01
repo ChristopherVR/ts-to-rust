@@ -122,129 +122,13 @@ pub fn ascii_art(view: &View) -> Vec<u16> {
     lines.as_slice().join(js!("\n"))
 }
 pub use self::ascii_art as asciiArt;
-mod __tsr_text_ops {
-    use ::std::vec::Vec;
-
-    /// `text[index]`: the code unit at an integral index inside the string, as a string
-    /// (`undefined` otherwise, as the index names no property).
-    pub(super) fn index_at(text: &[u16], index: f64) -> Option<Vec<u16>> {
-        if index >= 0.0 && index.fract() == 0.0 && index < text.len() as f64 {
-            Some(::std::vec![text[index as usize]])
-        } else {
-            None
-        }
-    }
-
-    /// ECMAScript WhiteSpace and LineTerminator, as `trim` and `parseInt` skip them.
-    fn is_space(unit: u16) -> bool {
-        matches!(
-            unit,
-            0x09..=0x0D
-                | 0x20
-                | 0xA0
-                | 0x1680
-                | 0x2000..=0x200A
-                | 0x2028
-                | 0x2029
-                | 0x202F
-                | 0x205F
-                | 0x3000
-                | 0xFEFF
-        )
-    }
-
-    pub(super) fn trim(text: &[u16], start: bool, end: bool) -> Vec<u16> {
-        trimmed(text, start, end).to_vec()
-    }
-
-    /// The part of `text` that `trim` / `trimStart` / `trimEnd` keeps, borrowed.
-    pub(super) fn trimmed(text: &[u16], start: bool, end: bool) -> &[u16] {
-        let mut from = 0;
-        let mut to = text.len();
-        if start {
-            while from < to && is_space(text[from]) {
-                from += 1;
-            }
-        }
-        if end {
-            while to > from && is_space(text[to - 1]) {
-                to -= 1;
-            }
-        }
-        &text[from..to]
-    }
-
-}
-mod __tsr_int_ops {
-}
-mod __tsr_typed_ops {
-    /// ECMAScript ToUint8: the integer part modulo 2^8 (NaN and infinities are 0).
-    pub(super) fn to_u8(value: f64) -> u8 {
-        if value.is_finite() {
-            value.trunc().rem_euclid(256.0) as u8
-        } else {
-            0
-        }
-    }
-
-    /// ToIndex truncates toward zero. Keep the original number for the exception.
-    pub(super) fn zeroed<T: ::core::clone::Clone + ::core::default::Default>(
-        value: f64,
-    ) -> ::core::result::Result<::std::vec::Vec<T>, ::core::option::Option<f64>> {
-        let length = if value.is_nan() { 0.0 } else { value.trunc() };
-        if !(0.0..=9_007_199_254_740_991.0).contains(&length) {
-            return Err(Some(value));
-        }
-        let mut items = ::std::vec::Vec::new();
-        let size = <usize as ::core::convert::TryFrom<u64>>::try_from(length as u64).map_err(|_| None)?;
-        items.try_reserve_exact(size).map_err(|_| None)?;
-        items.resize(size, T::default());
-        Ok(items)
-    }
-
-    pub(super) fn zeroed_or_panic<T: ::core::clone::Clone + ::core::default::Default>(
-        value: f64, buffer: bool,
-    ) -> ::std::vec::Vec<T> {
-        zeroed(value).unwrap_or_else(|reason| match reason {
-            Some(_) if buffer => super::__tsr_uncaught::fail(format_args!(
-                "RangeError: Invalid array buffer length"
-            )),
-            Some(n) => super::__tsr_uncaught::fail(format_args!(
-                "RangeError: Invalid typed array length: {n}"
-            )),
-            None => super::__tsr_uncaught::fail(format_args!(
-                "RangeError: Array buffer allocation failed"
-            )),
-        })
-    }
-
-    /// A typed array element write: only an integral index inside the array names an element;
-    /// any other index writes nothing. Negative zero is index 0.
-    pub(super) fn set<T>(items: &mut [T], index: f64, value: T) {
-        if index >= 0.0 && index.fract() == 0.0 && index < items.len() as f64 {
-            items[index as usize] = value;
-        }
-    }
-
-}
+#[path = "mandelbrot/runtime/text_ops.rs"]
+mod __tsr_text_ops;
+#[path = "mandelbrot/runtime/int_ops.rs"]
+mod __tsr_int_ops;
+#[path = "mandelbrot/runtime/typed_ops.rs"]
+mod __tsr_typed_ops;
 
 /// Uncaught built-in errors, embedded in generated code whose runtimes raise them.
-pub mod __tsr_uncaught {
-    /// A built-in error (such as the `RangeError` of `repeat` with a negative count) where no
-    /// `catch` can observe it: the program has no `try` statement and no async code. It ends
-    /// the program as Node.js reports an uncaught error: the error's `name: message` line on
-    /// standard error (ending with CRLF on Windows, as Node.js's does) and exit code 1. A test
-    /// build (`cfg(test)`) or a `wasm32` instance panics with that line instead.
-    #[cold]
-    #[inline(never)]
-    pub fn fail(line: ::core::fmt::Arguments<'_>) -> ! {
-        #[cfg(any(test, target_arch = "wasm32"))]
-        ::std::panic!("{line}");
-        #[cfg(not(any(test, target_arch = "wasm32")))]
-        {
-            let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
-            ::std::eprint!("{line}{end}");
-            ::std::process::exit(1)
-        }
-    }
-}
+#[path = "mandelbrot/runtime/uncaught.rs"]
+pub mod __tsr_uncaught;

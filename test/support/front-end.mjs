@@ -13,7 +13,9 @@ export const cli = fileURLToPath(new URL('../../bin/ts-to-rust.mjs', import.meta
 export const spawned = process.env.TS_TO_RUST_TEST_CLI === '1';
 
 // `args` are the command line's arguments (without the program), relative paths against `cwd`.
-export function frontEnd(cwd, args, { timeout = 300_000 } = {}) {
+// Most tests read the whole program from the output: they get it as one file.
+export function frontEnd(cwd, given, { timeout = 300_000, files = false } = {}) {
+  const args = files || !given.includes('--output') ? given : [...given, '--single-file'];
   if (spawned) {
     const result = spawnSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8', timeout, windowsHide: true });
     assert.ifError(result.error);

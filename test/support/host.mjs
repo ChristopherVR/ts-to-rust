@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { splitRuntime } from '../../src/layout.mjs';
 import { frontEnd } from './front-end.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -126,6 +127,18 @@ export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
   return runRustMain(rust, deps, mainRust(names), cwd, envs);
 }
 
+// Writes the program to `generated.rs` in `directory`. TS_TO_RUST_TEST_SPLIT=1 writes it as the command
+// line does by default, with its runtime in files of its own.
+export function writeGenerated(directory, rust) {
+  const { code, files } = process.env.TS_TO_RUST_TEST_SPLIT === '1' ? splitRuntime(rust, 'generated') : { code: rust, files: [] };
+  writeFileSync(join(directory, 'generated.rs'), code);
+  for (const [path, text] of files) {
+    const file = join(directory, 'generated', path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  }
+}
+
 // Builds the program of `runRustMain` without running it: the path of its executable, which the
 // next build replaces.
 export function buildRustMain(rust, deps, main) {
@@ -133,7 +146,7 @@ export function buildRustMain(rust, deps, main) {
   const manifest = join(crate, 'Cargo.toml');
   const toml = `[package]\nname = "${appName}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
   if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
-  writeFileSync(join(crate, 'src', 'generated.rs'), rust);
+  writeGenerated(join(crate, 'src'), rust);
   writeFileSync(join(crate, 'src', 'main.rs'), main);
   const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
     '--target-dir', targetDir, ...rest]));

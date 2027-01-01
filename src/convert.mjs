@@ -2,11 +2,12 @@
 // out. The command line (src/cli.mjs, bin/ts-to-rust.mjs) and the test helpers call it.
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyzeFile } from './transpile.mjs';
 import { describeLiterals } from './literal-properties.mjs';
+import { checkFiles, removeEarlier, splitRuntime } from './layout.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const maximumBytes = 16 * 1024 * 1024;
@@ -44,7 +45,7 @@ export function writeAtomically(output, content) {
 // `ts-to-rust --input ... --output ...` does. Throws an Error whose message is what the command
 // line prints. Nothing is written when the conversion fails.
 export function convert({ input, output, project, emitter, allowPackages, compilePackages, packageSources,
-  interopPackages, builtinPackages, isolatedExports = false, virtualClock = false, target: platform = 'node' }) {
+  interopPackages, builtinPackages, isolatedExports = false, virtualClock = false, singleFile = false, target: platform = 'node' }) {
   let ir;
   let rust;
   try {
@@ -59,12 +60,21 @@ export function convert({ input, output, project, emitter, allowPackages, compil
     throw error;
   }
   const target = resolve(output);
+  // The runtime the program uses goes into files of its own (src/layout.mjs).
+  const { code, files } = singleFile ? { code: rust, files: new Map() } : splitRuntime(rust, basename(target, '.rs'));
+  checkFiles(target, files);
   // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it.
   const dependencies = target.replace(/\.rs$/u, '.deps.toml');
   const manifest = cargoDependencies(rust, basename(target));
   if (manifest) writeAtomically(dependencies, manifest);
   else if (existsSync(dependencies)) unlinkSync(dependencies);
-  writeAtomically(target, rust);
+  for (const [path, text] of files) {
+    const file = resolve(dirname(target), basename(target, '.rs'), path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeAtomically(file, text);
+  }
+  writeAtomically(target, code);
+  removeEarlier(target, files);
   return rust;
 }
 

@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { frontEnd } from './front-end.mjs';
+import { writeGenerated } from './host.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixtures = join(repository, 'test', 'fixtures', 'interop');
@@ -112,7 +113,7 @@ export function runRust(rust, names, more) {
   assert.ok(dependency, 'interop output names its Cargo dependency');
   const toml = `[package]\nname = "${app}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${dependency}\n\n[workspace]\n`;
   if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
-  writeFileSync(join(crate, 'src', 'generated.rs'), rust);
+  writeGenerated(join(crate, 'src'), rust);
   writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names, more));
   const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
     '--target-dir', targetDir, ...rest]));
