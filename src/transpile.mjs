@@ -5806,7 +5806,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     if (aliases.has(symbol)) failShared(node, shareableKind(value.type), 'an alias of an array cannot be stored or returned (JavaScript would share it); use the original');
     if (fieldCopies.has(symbol)) {
-      fail(node, 'a collection destructured from an object whose fields change cannot be stored (JavaScript would share it); read the field');
+      failShared(node, shareableKind(value.type), 'a collection destructured from an object whose fields change cannot be stored (JavaScript would share it); read the field');
     }
     // Shared module data never changes, so the emitter copies it instead (see `ownData`).
     if (symbols.get(canonical(symbol))?.data) return value;

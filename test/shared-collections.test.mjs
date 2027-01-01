@@ -1075,3 +1075,27 @@ export function main(): string {
   return show(data) + '|' + show({ list: [], pairs: [] }) + html.join() + alias.join();
 }
 `, ['main']));
+
+test('a collection destructured from an object whose fields change can be stored', t => compareStrings(t, `
+interface Item { id: number }
+interface Group { place: string; members: Item[] }
+function groups(items: readonly Item[], size: number): Group[] {
+  const all: Group[] = [];
+  for (const item of items) {
+    const group = all.at(-1);
+    if (group && group.members.length < size) { group.place += item.id; group.members.push(item); }
+    else all.push({ place: '#', members: [item] });
+  }
+  return all;
+}
+function shown(all: Group[]): { first: Item; members: readonly Item[] }[] {
+  return all.map(({ place, members }) => { if (members.length < 2) return { first: members[0]!, members }; return { members, first: { id: place.length } }; });
+}
+export function main(): string {
+  const all = groups([{ id: 1 }, { id: 2 }, { id: 3 }], 2);
+  const out = shown(all);
+  all[0]!.members.push({ id: 9 });
+  all[1]!.members[0]!.id = 7;
+  return JSON.stringify(out) + (out[0]!.members === all[0]!.members);
+}
+`, ['main']));

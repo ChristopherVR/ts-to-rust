@@ -1577,6 +1577,8 @@ Host APIs:
 - `(test && f()) || g()` called `f` twice where its result may be `undefined` or `null`. It runs once.
 - `(test && items()) || others()` converts where the calls give arrays, maps, sets or objects.
 - Arrays with gaps can come from `test && items()` and `(test && items()) || others()`.
+- `const { members } = group` (also in parameters) of an object whose fields change can store or return
+  the array: the program's arrays of that type are shared.
 
 ## 0.1.0
 
