@@ -27,6 +27,8 @@ release workflow uses it as the GitHub release notes.
   a `WeakMap<object, V>`.
 - A `WeakMap` may hold WeakMaps whose values are changeable collections
   (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`).
+- A tested optional field that holds an object type in a union with others (`options.template ? use(options.template) : model`)
+  is read as present.
 - The module of a class that only code that never runs takes (`import type { Allocator }`) is left out with that code.
 - A dictionary that may be missing can be spread: `{ ...choices }` of `Record<string, Side> | undefined`.
 - `{ ...rest, lock }` is accepted where a test before it took a value off the type of `lock`.

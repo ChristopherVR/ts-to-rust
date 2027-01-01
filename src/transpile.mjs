@@ -11403,7 +11403,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (arrayNarrowed(definedOf(field.type), node)) return { type: definedOf(field.type), ir: { kind: 'unwrap', value: read } };
       const owning = definedOf(field.type) && ownedType(checker.getTypeAtLocation(node));
       const narrowed = owning && fnOf(owning) && funcOf(definedOf(field.type)) ? toFunc(owning) : owning;
-      if (narrowed && narrowed === definedOf(field.type) && narrowed !== DYN) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
+      if (narrowed && (narrowed === definedOf(field.type) || rooted(narrowed) === definedOf(field.type)) && narrowed !== DYN) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
       if (nullishOf(field.type)) return narrowNullish({ type: field.type, ir: read }, node);
       // A union field read where TypeScript narrowed it (`r.m ? r.m.length : 0`).
       if (unionAt(field.type) && isPure(node)) return narrowUnion({ type: field.type, ir: read }, node);
@@ -33195,6 +33195,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (defined && (narrowed === defined || funcOf(defined) && narrowed && toFunc(narrowed) === defined)) {
       return { type: defined, ir: presentEntry(value.ir, node) };
     }
+    // (`options.template` of an object type in a union with others, which its objects are held under.)
+    if (defined && rooted(narrowed) === defined) return { type: narrowed, ir: presentEntry(value.ir, node) };
     return value;
   }
 

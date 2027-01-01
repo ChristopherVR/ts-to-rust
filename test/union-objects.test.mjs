@@ -445,3 +445,20 @@ type Item = { id: string } & ({ shape: { w: number; kids?: Item[] }; pic?: never
 export function over(a: Item, w: number): Item { return { ...a, shape: { w } } as Item; }
 export function show(i: Item): string { i.id += '!'; return i.shape ? String(i.pic) : i.pic.src; }`, /pic is undefined for TypeScript here/u],
 ]));
+
+// An optional field of an object type in a union with others, tested before it is read.
+test('a tested field holding an object of a union matches Node.js', t => compareStrings(t, `
+interface Model { body: string[]; note?: string }
+interface Options { template?: Model; keep?: boolean }
+class Box { n = 1 }
+function size(o: Model | Options | Box): number { return o instanceof Box ? o.n : 'body' in o ? o.body.length : o.keep ? 7 : 8; }
+function reconcile(a: Model, b: Model): Model { return a === b ? a : { ...b, note: a.body.join() }; }
+function fill(model: Model, options: Options = {}): string {
+  const source = options.template ? reconcile(model, options.template) : model;
+  return JSON.stringify(source) + (source === options.template) + size(source) + size(options);
+}
+export function main(): string {
+  const m: Model = { body: ['a'] };
+  return fill(m) + fill(m, { keep: true, template: m }) + fill(m, { template: { body: [] } }) + size(new Box());
+}
+`, ['main']));
