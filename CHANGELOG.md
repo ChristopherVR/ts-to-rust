@@ -1572,6 +1572,8 @@ Host APIs:
 - `x!` given to a place of the program whose type takes the `null` or `undefined` that `x` may hold
   (`{ base: base! }` where `base` of the object may be `null`, an argument, a returned value or an array
   element) passes it on, as JavaScript does; the program stopped.
+- `new Set(items)`, `new Map(pairs)`, `[...(items ?? [])]` and `Array.from(items ?? [])` of a shared array
+  convert in a statement that changes the array before or after them.
 
 ## 0.1.0
 

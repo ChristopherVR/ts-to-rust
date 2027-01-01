@@ -1058,3 +1058,20 @@ test('callback methods that cannot read a changing shared array live fail closed
       /find of a shared array its callback may change cannot read it live/u],
   ]);
 });
+
+test('a shared collection a new Set, Map or array takes at once may change later in the statement', t => compareStrings(t, `
+interface Data { html?: string[]; list: string[]; pairs: [string, number][] }
+function change(data: Data): number { data.list.push('x'); data.html?.push('h'); data.pairs.push(['z', 9]); return data.list.length; }
+function build(data: Data) {
+  return { before: new Set(data.html ?? []), named: new Set(data.list), n: change(data), pairs: new Map(data.pairs),
+    after: new Set((data.html) ?? []), m: change(data), copy: [...(data.html ?? []), 'end'], from: Array.from(data.html ?? ['none']), k: change(data) };
+}
+function show(data: Data): string {
+  const b = build(data);
+  return [[...b.before].join(), [...b.named].join(), b.n, [...b.pairs].join(), [...b.after].join(), b.m, b.copy.join(), b.from.join(), b.k, data.list.join(), data.html?.join()].join(';');
+}
+export function main(): string {
+  const html = ['a']; const data: Data = { html, list: ['l'], pairs: [['p', 1]] }; const alias = data.list; alias.push('m');
+  return show(data) + '|' + show({ list: [], pairs: [] }) + html.join() + alias.join();
+}
+`, ['main']));

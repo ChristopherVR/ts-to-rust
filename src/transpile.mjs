@@ -35036,11 +35036,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const iterator = ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
       && ['keys', 'values', 'entries'].includes(parent.name.text) && ts.isCallExpression(parent.parent)
       && parent.parent.expression === parent && !parent.parent.arguments.length ? parent.parent : read;
-    const taker = iterator.parent;
+    // (`new Set(x)` and `new Map(x)` too, and each of them of `x ?? []`.)
+    let given = iterator;
+    while (ts.isParenthesizedExpression(given.parent) || ts.isBinaryExpression(given.parent) && given.parent.left === given
+        && given.parent.operatorToken.kind === K.QuestionQuestionToken && isPure(given.parent.right)) given = given.parent;
+    const taker = given.parent;
+    if (ts.isNewExpression(taker) && taker.arguments?.length === 1 && taker.arguments[0] === given && ts.isIdentifier(taker.expression)
+        && ['Set', 'Map'].includes(taker.expression.text) && builtin(taker.expression)) return;
     if (ts.isSpreadElement(taker) && (ts.isArrayLiteralExpression(taker.parent)
         || ts.isCallExpression(taker.parent) && ts.isPropertyAccessExpression(taker.parent.expression)
           && ['push', 'unshift', 'splice'].includes(taker.parent.expression.name.text))) return;
-    if (ts.isCallExpression(taker) && taker.arguments.length === 1 && taker.arguments[0] === iterator
+    if (ts.isCallExpression(taker) && taker.arguments.length === 1 && taker.arguments[0] === given
         && ts.isPropertyAccessExpression(taker.expression) && ts.isIdentifier(taker.expression.expression)
         && taker.expression.expression.text === 'Array' && taker.expression.name.text === 'from'
         && builtin(taker.expression.expression)) return;
