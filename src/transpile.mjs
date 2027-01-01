@@ -349,8 +349,8 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|weakkey|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|weakkey|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|weakkey|dyn|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|weakkey|dyn|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
 // A union of numbers, strings and booleans, or one of them or such a union that may be
@@ -367,7 +367,7 @@ const objectKeyOf = key => {
   return objects?.length === 1 && (recordOf(objects[0]) || /^class<[\w$]+>$/u.test(objects[0])) ? objects[0] : undefined;
 };
 const isCollectionKey = key => collectionKeys.has(key) || key === 'weakkey' || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key))
-  || key === 'error';
+  || key === 'error' || key === DYN;
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // Reads whose value is only tested (see `condition`).
@@ -1833,7 +1833,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     get identityRequests() { return identityRequests; }, unboxable: type => dynamic.unboxable(type),
     coerce: (value, target, node) => coerce(value, target, node), ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     classList: () => classList, unionRoot: name => unionRoots.some(root => root.name === name), valueType: type => valueType(type),
-    stripAssertions: node => stripAssertions(node),
+    stripAssertions: node => stripAssertions(node), canWidenRecord: (from, to) => canWidenRecord(from, to),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)),
     methodRecordOf: (info, value, target, node) => methodRecordOf(info, value, target, node),
     failShared, shareableKind: type => shareableKind(type), referenced: node => referenced(node), next: prefix => prefix + chainCount++ });
@@ -3947,6 +3947,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         && !part.getConstructSignatures().length && !checker.getPropertiesOfType(part).length)) {
       const parts = new Set(type.types.map(part => valueType(part)));
       if (parts.size === 1 && [...parts][0] && hasFn([...parts][0])) return [...parts][0];
+      // Of functions TypeScript calls as one (`typeof parse | typeof parseStrict`): the function type
+      // that takes what each of them takes and gives what any of them gives.
+      const signatures = type.getCallSignatures();
+      if (parts.size > 1 && signatures.length === 1 && type.types.every(part => part.getCallSignatures().length === 1)) {
+        const joined = joinedSignature(signatures[0], type.types.map(part => part.getCallSignatures()[0]));
+        if (joined) return joined;
+      }
     }
     const viewed = views.valueType(type);
     if (viewed) return viewed;
@@ -12680,6 +12687,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             return { type: 'bool', ir: keep ? other : { kind: 'unary', op: '!', value: other } };
           }
         }
+        // `value === true` of a string, in a function compiled for the type it is given: never equal.
+        const scalar = type => ['f64', 'bool', 'text', 'undefined', 'unit', 'nullunit'].find(name => name === (definedOf(type) ?? type));
+        const plain = operand => ts.isIdentifier(operand) || ts.isLiteralExpression(operand) || [K.TrueKeyword, K.FalseKeyword].includes(operand.kind);
+        if (scalar(left.type) && scalar(right.type) && scalar(left.type) !== scalar(right.type) && !(definedOf(left.type) && definedOf(right.type))
+            && plain(stripAssertions(node.left)) && plain(stripAssertions(node.right))) {
+          return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: String(operator === K.ExclamationEqualsEqualsToken) } };
+        }
         return pair(left, right, left.type, strictEquality.get(operator), 'bool');
       }
       if (logical.has(operator) && left.type === right.type && (left.type === 'f64' || left.type === 'text')) {
@@ -14249,7 +14263,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const replacing = replacer && !isUndefined(replacer) && (!bigints || value.type === DYN);
     if (holdsNamespaceShape(value.type)) return namespaceValueJson(node, valueNode, value, locals);
     if (!replacing) value = instanceViews.asError(value, valueNode);
-    if (replacing) value = dynamic.box(value, valueNode);
+    if (replacing) {
+      if (isFunctionValue(stripParens(replacer))) replacedObjects(value.type, valueNode);
+      value = dynamic.box(value, valueNode);
+    }
     const outer = jsonBigints;
     jsonBigints = replacing ? undefined : bigints;
     let shape;
@@ -14374,6 +14391,23 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return { isUnion: () => true, isUnionOrIntersection: () => true, isIntersection: () => false, flags: ts.TypeFlags.Union, objectFlags: 0,
       types: [...new Set(types)].filter(part => !(part.flags & ts.TypeFlags.Undefined)) };
   }
+  // A replacer is given every property of the value as a dynamic value, which holds an object with
+  // identity as it is: the plain arrays and objects in one could only be given as copies.
+  function replacedObjects(type, node, held = false, seen = new Set()) {
+    const inner = nullishOf(type) ?? definedOf(type);
+    if (inner) return replacedObjects(inner, node, held, seen);
+    if (seen.has(type)) return;
+    seen.add(type);
+    if (unionOf(type)) return unionOf(type).forEach(member => replacedObjects(member, node, held, seen));
+    const record = recordOf(type);
+    const items = elementOf(type) ?? dictOf(type);
+    if (held && (items || record && !sharedRecords.has(record))) {
+      fail(node, `JSON.stringify with a replacer function cannot read a ${type} value of an object the program shares (the function would be given a copy)`);
+    }
+    if (items) return replacedObjects(items, node, held, seen);
+    if (record && !tupleOf(type)) for (const field of recordFields(type) ?? []) replacedObjects(field.type, node, sharedRecords.has(record), seen);
+  }
+
   // The shape of a record (or an array of records) that becomes a dynamic value.
   function boxedShape(irType, type, node, table) {
     const shape = jsonShape(type, irType, node);
@@ -16376,8 +16410,20 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (prefix.length) fail(node, `chain ${kind}.delete only as a statement`);
         return { type: 'bool', ir };
       }
-      case 'set': case 'add': case 'clear':
-        fail(node, `${kind}.${name} must be a statement (JavaScript would share the ${kind} it returns)`);
+      case 'set': case 'add': {
+        // `views.set(sheet, known.add(view))`: the collection itself, which has to be a shared one.
+        const reason = `${kind}.${name} must be a statement (JavaScript would share the ${kind} it returns)`;
+        if (node.arguments.length !== (value ? 2 : 1) || (name === 'set') !== Boolean(value) || node.arguments.some(ts.isSpreadElement)) fail(node, reason);
+        const object = expression(target.expression, locals);
+        if (!sharedCollectionOf(object.type)) failShared(node, shareableKind(type), reason);
+        const held = { kind: 'variable', name: '__tsr_changed' + chainCount++ };
+        const args = [coerce(expression(node.arguments[0], locals), key, node.arguments[0]),
+          ...value ? [coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), value, node.arguments[1])] : []];
+        return { type: object.type, ir: { kind: 'bind', name: held.name, value: object.ir,
+          effects: [{ kind: 'mutate', target: { kind: 'field', object: held, field: 'items' }, op: name, args }], then: held } };
+      }
+      case 'clear':
+        fail(node, `${kind}.clear must be a statement`);
         break;
       case 'union': case 'intersection': case 'difference': case 'symmetricDifference':
       case 'isSubsetOf': case 'isSupersetOf': case 'isDisjointFrom': {
@@ -17600,14 +17646,18 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       const signature = localSig ?? fn;
       const args = types.map((type, index) => {
-        if (signature.params[index] !== type && !sameHandle(signature.params[index], type)) fail(fnNode, 'callback parameter type does not match the collection');
+        const taken = signature.params[index];
+        // (An element given to a parameter that takes less of it, or that a call may leave out.)
+        const wider = taken !== type && (definedOf(taken) === type || canWidenRecord(type, definedOf(taken) ?? taken));
+        if (taken !== type && !wider && !sameHandle(taken, type)) fail(fnNode, 'callback parameter type does not match the collection');
         if (!localSig && mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
           fail(fnNode, 'a callback cannot change a borrowed collection argument');
         }
         const role = roles[index];
         const name = '__tsr_' + role;
         callback[role] = name;
-        return { kind: 'variable', name };
+        const given = { kind: 'variable', name };
+        return wider ? coerce({ type, ir: given }, taken, fnNode) : given;
       });
       const call = localSig
         ? { kind: localOwned ? 'callfunc' : 'invoke', callee: local.ir ?? { kind: 'variable', name: local.name }, args }
@@ -17841,11 +17891,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   function functionType(type) {
     const signatures = type.getCallSignatures();
     if (!signatures.length) return undefined;
-    const types = signatures.map(signatureType);
+    const types = signatures.map(signature => signatureType(signature));
     return types.every(lowered => lowered && lowered === types[0]) ? types[0] : undefined;
   }
 
-  function signatureType(signature) {
+  // (`chosen`: the types of its parameters and of its result, where they are not those it is written with.)
+  function signatureType(signature, chosen) {
+    const typeOf = param => chosen?.params[signature.parameters.indexOf(param)] ?? checker.getTypeOfSymbol(param);
     if (signature.typeParameters?.length || signature.thisParameter) return undefined;
     const params = [];
     const slots = mutSlots.get(signature.declaration);
@@ -17857,23 +17909,24 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const declaration = param.valueDeclaration;
       if (declaration && ts.isParameter(declaration) && declaration.dotDotDotToken) {
         // A rest parameter (last) takes a fresh array of the remaining arguments.
-        const rest = valueType(checker.getTypeOfSymbol(param));
+        const rest = valueType(typeOf(param));
         if (index !== signature.parameters.length - 1 || !elementOf(rest ?? '') || tupleOf(rest) || hasFn(rest)) return undefined;
         params.push(rest);
         continue;
       }
       // An optional parameter (`value?: string`, or one with a default) takes `undefined` when
       // a call leaves it out.
-      const optional = declaration && ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
+      const optional = declaration ? ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer)
+        : param.flags & ts.SymbolFlags.Optional;
       // A parameter borrows its value, also of a function type a value owns (a record field).
-      let value = borrowedType(checker.getTypeOfSymbol(param));
+      let value = borrowedType(typeOf(param));
       // A `void` parameter (`(value: void) => void`, the resolve function of a `Promise<void>`)
       // takes `undefined`, whether a call passes it or leaves it out.
-      if (checker.getTypeOfSymbol(param).flags & ts.TypeFlags.Void) value = 'unit';
+      if (typeOf(param).flags & ts.TypeFlags.Void) value = 'unit';
       // A `never` parameter (`f: (value: never) => unknown`, a function of any one parameter) takes
       // what a call passes, which only a cast can give it: a dynamic value, as an `any` one does.
-      if (own && checker.getTypeOfSymbol(param).flags & (ts.TypeFlags.Never | ts.TypeFlags.Any)) value = DYN;
-      if (value === DYN && opaqueNever && checker.getTypeOfSymbol(param).flags & ts.TypeFlags.Never) value = HELD;
+      if (own && typeOf(param).flags & (ts.TypeFlags.Never | ts.TypeFlags.Any)) value = DYN;
+      if (value === DYN && opaqueNever && typeOf(param).flags & ts.TypeFlags.Never) value = HELD;
       // A callback passed into a function value may escape the call. Give it
       // the same owned representation as a callback stored in a field.
       if (hasFn(value)) value = toFunc(value);
@@ -17884,11 +17937,28 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (declaration && ts.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return undefined;
       params.push(slots?.has(index) && (isCollection(value) || value === 'bytes') ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
     }
-    const returned = checker.getReturnTypeOfSignature(signature);
+    const returned = chosen?.result ?? checker.getReturnTypeOfSignature(signature);
     const result = returned.flags & ts.TypeFlags.Void ? 'void' : returned.flags & ts.TypeFlags.Never ? 'never'
       : own && returned.flags & ts.TypeFlags.Any ? DYN : awaitableResult(returned) ?? toFunc(ownedType(returned));
     if (!result || hasFn(result) || result === 'bytes' || result === 'dataview') return undefined;
     return `fn<${[result, ...params].join(';')}>`;
+  }
+
+  // The signature TypeScript calls a union of functions by. Each parameter takes what all of them
+  // take: the type one of them has, where the others take every value of it, rather than an
+  // intersection (`Options & StrictOptions`). The result is the one that holds the others likewise.
+  function joinedSignature(signature, members) {
+    if (members.some(member => member.typeParameters?.length || member.parameters.some(param => {
+      const declaration = param.valueDeclaration;
+      return declaration && ts.isParameter(declaration) && declaration.dotDotDotToken;
+    }))) return undefined;
+    const fits = (from, to) => from === to || checker.isTypeAssignableTo(from, to);
+    const params = signature.parameters.map((_, index) => {
+      const taken = members.flatMap(member => member.parameters[index] ? [checker.getTypeOfSymbol(member.parameters[index])] : []);
+      return taken.find(type => taken.every(other => fits(type, other)));
+    });
+    const results = members.map(member => checker.getReturnTypeOfSignature(member));
+    return signatureType(signature, { params, result: results.find(type => results.every(other => fits(other, type))) });
   }
 
   // A function result of a value or a promise of it (`boolean | Promise<boolean>`): a promise,
@@ -24344,6 +24414,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         return constantOf(left.ir) === and ? condition(node.right, locals) : left;
       }
       const right = condition(node.right, locals);
+      // (`test || false`: the test alone.)
+      if (right.ir.kind === 'literal' && constantOf(right.ir) === and) return left;
       return { type: 'bool', ir: { kind: 'binary', op: logical.get(node.operatorToken.kind), left: left.ir, right: right.ir } };
     }
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken && !chainValues.has(node)) {
@@ -27243,7 +27315,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall' && call.ir.kind !== 'optionalchain'
           // (`(await import('./other.js')).change();`: the import, then the call.)
           && !(call.ir.kind === 'bind' && call.ir.value.kind === 'dynamicimport')) {
-        fail(update, 'only calls to module functions can be statements');
+        // (A call whose result nothing uses, made for what its callback does: `JSON.stringify(x, visit)`.)
+        if (!call.ir || ['undefined', 'void', 'never'].includes(call.type) || hasFn(call.type)) fail(update, 'only calls to module functions can be statements');
+        return [{ kind: 'let', name: '__tsr_unused' + chainCount++, type: call.type, mutable: false, value: call.ir }];
       }
       if (call.instanceCall) {
         // A method call of a caught value: its result, a dynamic value, is left unused.

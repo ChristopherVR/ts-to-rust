@@ -402,10 +402,15 @@ export function createWidening(ctx) {
       ...ctx.tupleOf(type) ? { shape: ctx.tupleShape(type, ctx.substituted(declared), node) } : {} } };
   }
 
-  // Whether `from` and `to` differ only in which values are dynamic, so that an adapter converts.
+  // Whether `from` and `to` differ only in which values are dynamic, may be missing or are objects of a
+  // type with other fields, so that an adapter converts.
   function adapts(from, to) {
     if (from === to) return true;
     if (from === DYN || to === DYN || from === HELD || to === HELD) return true;
+    // (A value given where one may be missing, such as the argument of a parameter with a default.)
+    if (definedOf(to)) return adapts(definedOf(from) ?? from, definedOf(to));
+    // (An object of a type with other fields, which a call of the function itself converts too.)
+    if (ctx.recordOf(from) && ctx.recordOf(to)) return ctx.canWidenRecord(from, to);
     const [a, b] = [funcOf(ctx.toFunc(from)), funcOf(ctx.toFunc(to))];
     if (!a || !b) return false;
     return a.params.length <= b.params.length && (b.result === 'void' || (a.result === 'void' ? b.result === DYN : adapts(a.result, b.result)))

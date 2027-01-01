@@ -157,8 +157,9 @@ export function createDynamic(ctx) {
         && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length) return true;
     if (checker.isTupleType(type)) return false;
     const indexes = checker.getIndexInfosOfType(type);
-    // (`Record<string, any>` holds values of any type, as `Record<string, unknown>` does.)
-    const dynamicValues = index => Boolean(index.type.flags & F.Any) || isDynamic(index.type, depth + 1);
+    // (`Record<string, any>` holds values of any type, as `Record<string, unknown>` does. What the
+    // pattern `{ a, ...rest }` expects of the value it takes apart has such an index too, which nobody wrote.)
+    const dynamicValues = index => Boolean(index.type.flags & F.Any) && !type.pattern || isDynamic(index.type, depth + 1);
     if (!type.getCallSignatures().length && !type.getConstructSignatures().length && openObject(type, indexes)
         && indexes.some(index => index.keyType.flags & F.String && dynamicValues(index))) return true;
     if (indexes.some(index => index.keyType.flags & (F.String | F.Number))

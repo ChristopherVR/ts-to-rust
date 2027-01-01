@@ -1265,6 +1265,18 @@ impl<'m> Emitter<'m> {
                     .borrow_mut()
                     .push_str(include_str!("map_mixed_keys.rs"));
             }
+            let dynamic_keys = {
+                let output = emitter.output.borrow();
+                ["Map<self::__tsr_dyn::Value,", "Set<self::__tsr_dyn::Value>"]
+                    .iter()
+                    .any(|keyed| output.contains(keyed))
+            };
+            if dynamic_keys {
+                emitter
+                    .output
+                    .borrow_mut()
+                    .push_str(include_str!("map_dynamic_keys.rs"));
+            }
         }
         // Function values are Map keys and Set elements by identity.
         let keyed_functions = {

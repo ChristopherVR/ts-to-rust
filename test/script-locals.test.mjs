@@ -1,19 +1,8 @@
 // Variables of a script that only its top-level code uses are locals of a block (src/script-locals.mjs).
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dependencies, runRustMain, success, workspace } from './support/host.mjs';
+import { script } from './support/script.mjs';
 
-const main = rust => `#![deny(warnings)]\nmod generated;\nfn main() { ${/^pub fn init\(\) -> /mu.test(rust) ? 'generated::init().unwrap()' : 'generated::init()'}; }\n`;
-// What a script prints in Rust, which must be what it prints in Node.js, and its Rust.
-function script(t, source) {
-  const space = workspace(t);
-  space.write('entry.ts', source);
-  const node = success(space.run(process.execPath, ['--experimental-transform-types', '--no-warnings', 'entry.ts']));
-  success(space.compile());
-  const rust = space.read('generated.rs');
-  assert.equal(success(runRustMain(rust, dependencies(space), main(rust), space.root)).replace(/\r\n/gu, '\n'), node.replace(/\r\n/gu, '\n'));
-  return rust;
-}
 const statics = rust => [...rust.matchAll(/^(?:pub )?static ([A-Z_0-9]+):/gmu)].map(match => match[1]);
 
 test('variables only top-level code uses are locals', t => {

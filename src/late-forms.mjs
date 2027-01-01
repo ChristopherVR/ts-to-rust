@@ -27,6 +27,7 @@
 import ts from 'typescript';
 import { rewriteEverydayForms, importedFrom } from './everyday-forms.mjs';
 import { nodesNamed } from './node-index.mjs';
+import { calledDefaults, emptyArms, emptyIterables, mappedObjects, pickedClasses } from './written-types.mjs';
 
 const K = ts.SyntaxKind;
 const FORMAT = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseSingleQuotesForStringLiteralType;
@@ -42,7 +43,8 @@ const isFunctionValue = node => ts.isArrowFunction(node) || ts.isFunctionExpress
 
 // Before object literals are written as classes (src/literal-classes.mjs), which follow the types.
 export const rewriteAssertedForms = (program, entry, host, errorsOf) =>
-  rewriteEverydayForms(program, entry, host, errorsOf, [evolvedTypes, assertedUndefined, returnedInterfaces, emptyPlaceholders]);
+  rewriteEverydayForms(program, entry, host, errorsOf, [evolvedTypes, assertedUndefined, returnedInterfaces, emptyPlaceholders,
+    pickedClasses, mappedObjects, emptyArms, emptyIterables, calledDefaults]);
 // Of a program refused as written.
 export const rewriteLateLocals = (program, entry, host, errorsOf) => rewriteEverydayForms(program, entry, host, errorsOf, [lateLocals]);
 // An object whose own closures mention it (`const drawing = { parse: node => parseWith(node, drawing) }`)

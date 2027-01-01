@@ -531,7 +531,10 @@ impl<'m> Emitter<'m> {
             for member in members {
                 self.handle_roots(member, out, records);
             }
-        } else if let Some(key) = ty.map_key().filter(|key| key.class_name().is_some()) {
+        } else if let Some(key) = ty
+            .map_key()
+            .filter(|key| key.class_name().is_some() || *key == Scalar::dynamic())
+        {
             // A Map or Set keyed by objects holds them in its keys.
             out.insert(key.class_name().unwrap_or_default());
             if let Some(value) = ty.map_value() {
@@ -646,7 +649,10 @@ impl<'m> Emitter<'m> {
             }
             return (!lines.is_empty()).then_some(lines);
         }
-        if let Some(key) = ty.map_key().filter(|key| key.class_name().is_some()) {
+        if let Some(key) = ty
+            .map_key()
+            .filter(|key| key.class_name().is_some() || *key == Scalar::dynamic())
+        {
             // Objects as Map keys or Set elements: each key, then each value of a Map.
             let mut lines = Vec::new();
             if let Some(body) = self.trace_value(key, &binding, group, records, depth + 1) {

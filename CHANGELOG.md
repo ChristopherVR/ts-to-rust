@@ -1657,6 +1657,17 @@ Host APIs:
 - `...(test && { 'a:b': value })` and `...(test ? { 'a:b': value } : {})` in an object of no fixed shape take names that no Rust
   field can have.
 - A variable declared without a value that a `try` block and its `catch` clause each assign gave Rust that did not compile.
+- A value that holds one of two functions (`parse: typeof parseXml | typeof parseReadOnly`) converts, and so does a function given
+  where one with other optional parameters is expected.
+- `Set<unknown>`, `Map<Record<string, unknown>, V>` and the like: numbers, text and booleans are found by value, objects by identity.
+- `Pick<Budget, 'used' | 'refuse'>` of a class with methods, where the program gives it objects of the class.
+- `texts.map(text => ({ 'a:t': text }))` and `isXml(found) ? found : {}` where objects of no fixed shape are expected.
+- A parameter whose default is a function a call makes: `function build(next: Next = ids())`.
+- A named function given to `map`, `filter` or `forEach` can take less of the elements, or an index it may be called without.
+- `views.set(sheet, known.add(view))`, `views.get(sheet) ?? []` of a set, and calls made only for what their callback does
+  (`JSON.stringify(value, visit);`).
+- `value === true` in a function that is also called with text or numbers.
+- `JSON.stringify` with a replacer function of an object whose arrays the program shares is refused. The Rust program stopped there.
 - Converting a large program takes less time: its names are looked up in one walk of the program, and what has to be shared is
   found in fewer passes.
 

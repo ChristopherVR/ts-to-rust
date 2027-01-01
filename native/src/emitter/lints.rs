@@ -273,7 +273,12 @@ fn shapes(item: &str) -> Vec<&'static str> {
         lints.push("clippy::question_mark");
     }
     let tail = lines.iter().any(|line| matches!(*line, "true" | "false"));
-    if item.contains("if ") && (tail || boolean.iter().any(|shape| item.contains(shape))) {
+    // (`if test { return Some(true); } Some(false)` too, as of Rust 1.100.)
+    let wrapped = ["Some", "Ok"]
+        .iter()
+        .any(|of| item.contains(&format!("{of}(true)")) && item.contains(&format!("{of}(false)")));
+    if item.contains("if ") && (tail || wrapped || boolean.iter().any(|shape| item.contains(shape)))
+    {
         lints.extend(["clippy::needless_bool", "clippy::needless_bool_assign"]);
     }
     // `!(a < b)` differs from `a >= b` for NaN.
