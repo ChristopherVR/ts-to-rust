@@ -27,6 +27,8 @@ release workflow uses it as the GitHub release notes.
   a `WeakMap<object, V>`.
 - A `WeakMap` may hold WeakMaps whose values are changeable collections
   (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`).
+- A parameter or field given to an async call is copied where nothing in the program changes such an
+  object, and shared with the caller where something does; conversion stopped there.
 - A program whose arrays could be left with holes, which fails without them too, reports why it fails
   without them.
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has

@@ -249,3 +249,52 @@ export async function tasks(): Promise<string> {
 }
 `, ['given', 'values', 'tasks']);
 });
+
+// An object no code of the program changes may be copied into the promise; the others are shared.
+const GIVEN = {
+  'options and fields of a caller': `
+interface Limits { max: number; names?: readonly string[] }
+interface Opts { level?: number; choices?: Record<string, string>; limits: Limits }
+interface Ctx { limits: Limits; n: number; opts: Opts; live: { count: number } }
+async function merge(o: Opts, l: Limits, live: { count: number }): Promise<string> { await null; return [o.level ?? 0, o.choices?.['a'] ?? '-', o.limits.max, l.max, l.names?.join('+') ?? '', live.count].join(); }
+function run(o: Opts, c: Ctx): Promise<string> { return merge(o, c.limits, c.live); }
+export async function main(): Promise<string> {
+  const o: Opts = { level: 2, choices: { a: 'x' }, limits: { max: 4 } };
+  const c: Ctx = { limits: { max: 7, names: ['p', 'q'] }, n: 1, opts: o, live: { count: 1 } };
+  const p = run(o, c);
+  o.choices!['a'] = 'y';
+  c.limits = { max: 100 };
+  c.live.count = 5;
+  const q = run({ limits: c.limits }, c);
+  return (await p) + ';' + (await q);
+}
+`,
+  'changed fields and lists': `
+interface O { level?: number; deep: { n: number; tags: string[] } }
+async function f(o: O): Promise<string> { await null; return \`\${o.level}|\${o.deep.n}|\${o.deep.tags.join()}\`; }
+function run(o: O): Promise<string> { return f(o); }
+export async function main(): Promise<string> { const o: O = { level: 1, deep: { n: 1, tags: ['a'] } }; const p = run(o); Object.assign(o, { level: 2 }); o.deep.n++; o.deep.tags.push('b'); return p; }
+`,
+  'objects of a field': `
+interface In { n: number } interface O { deep: In; list: readonly In[] }
+async function f(o: O, i: In): Promise<string> { await null; return \`\${o.deep.n}|\${o.list[0]!.n}|\${i.n}|\${o.deep === i}\`; }
+function run(o: O): Promise<string> { return f(o, o.deep); }
+function bump(i: In): void { i.n += 10; }
+export async function main(): Promise<string> { const i: In = { n: 1 }; const o: O = { deep: i, list: [i] }; const p = run(o); bump(i); o.deep = { n: 50 }; return p; }
+`,
+  'a field the caller sets again': `
+interface O { level?: number; m?: Map<string, number> }
+async function f(o: O, a: readonly O[]): Promise<string> { await null; return \`\${o.level ?? 'none'}|\${o.m?.get('k')}|\${a.length}\`; }
+class H { opts: O = { level: 1 }; all: O[] = []; run(o: O): Promise<string> { this.opts = o; return f(this.opts, this.all); } }
+export async function main(): Promise<string> { const h = new H(); const o: O = { level: 3, m: new Map() }; const p = h.run(o); delete o.level; o.m!.set('k', 4); h.all.push(o); h.opts = {}; return p; }
+`,
+  'a union of objects': `
+type V = { kind: 'a'; xs: number[] } | { kind: 'b'; s: string };
+async function f(v: V): Promise<string> { await null; return v.kind === 'a' ? v.xs.join() : v.s; }
+function run(v: V): Promise<string> { return f(v); }
+export async function main(): Promise<string> { const v: V = { kind: 'a', xs: [1] }; const p = run(v); v.xs.push(2); const q = run({ kind: 'b', s: 'z' }); return await p + await q; }
+`,
+};
+for (const [label, source] of Object.entries(GIVEN)) {
+  test(`parameters and fields given to an async call: ${label}`, t => compareAwaited(t, source, ['main']));
+}
