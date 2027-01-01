@@ -3,6 +3,19 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.173
+
+- Walk the program once for its names, and learn what is shared in fewer passes (27caf458)
+- Name the locals of private fields in snake case (31a4a211)
+- Regenerate the examples (6d9d72d2)
+- Write plain numbers and field names in more places (afeb7799)
+- Have rustfmt set the lines of what is written (c26f3b14)
+- Join text without copies and calls that say nothing (3b6ec3d7)
+- Let tests that build with Cargo use several build folders (8662d549)
+- Share the arrays of a union's members wherever their type is named (a2641425)
+
+Built from main commit 27caf4586d96f2b204aa09a5c0fa1ad03fa40744.
+
 ## Unreleased
 
 - The generated Rust is easier to read and to go on working in:
