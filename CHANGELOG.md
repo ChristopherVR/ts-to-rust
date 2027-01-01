@@ -1574,6 +1574,7 @@ Host APIs:
   element) passes it on, as JavaScript does; the program stopped.
 - `new Set(items)`, `new Map(pairs)`, `[...(items ?? [])]` and `Array.from(items ?? [])` of a shared array
   convert in a statement that changes the array before or after them.
+- `(test && f()) || g()` called `f` twice where its result may be `undefined` or `null`. It runs once.
 
 ## 0.1.0
 

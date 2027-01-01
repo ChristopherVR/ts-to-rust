@@ -1895,7 +1895,20 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   const plainLinks = new Set();
   // Arguments to `unknown` parameters their function only reads (src/readonly-unknown.mjs).
   const readOnlyUnknown = createReadOnlyUnknown({ checker, builtin });
-  const chainValues = new Map();
+  // (What is held for `(f(x))` is held for `f(x)` too: a path that looks inside the parentheses
+  // must not evaluate it again.)
+  const chainValues = new class extends Map {
+    set(node, value) {
+      for (let at = node; ; at = at.expression) {
+        super.set(at, value);
+        if (!ts.isParenthesizedExpression(at)) return this;
+      }
+    }
+    delete(node) {
+      for (let at = node; ts.isParenthesizedExpression(at);) super.delete(at = at.expression);
+      return super.delete(node);
+    }
+  }();
   // Callbacks that are computed function values (src/held-callbacks.mjs).
   const heldCallbacks = createHeldCallbacks({ checker, funcOf, chainValues, stripParens,
     expression: (node, locals) => expression(node, locals), nextName: () => chainCount++ });
