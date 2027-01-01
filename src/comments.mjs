@@ -126,6 +126,40 @@ function opening(file, comments) {
   return count;
 }
 
+// The file an item, record or class of the module is made of, if it is one the program has.
+function fileOf(object) {
+  for (const node of object[SOURCE] ?? []) {
+    const file = anchorOf(node)?.getSourceFile();
+    if (file?.text) return file;
+  }
+  return undefined;
+}
+
+// Notes for each item, record and class of a finished module that is not made of `entry` the file it is
+// made of: `ir.files`, a list of `{ path, names }`. A path has no extension, and starts where the paths
+// of all the program's files part; a package's starts with `packages/`.
+export function attachFiles(ir, entry) {
+  const files = new Map();
+  for (const item of [...ir.items, ...ir.records, ...ir.classes]) {
+    const file = fileOf(item);
+    if (!file || file === entry) continue;
+    if (!files.has(file)) files.set(file, new Set());
+    files.get(file).add(item.name);
+  }
+  if (!files.size) return;
+  const parts = file => file.fileName.replaceAll('\\', '/').split('/');
+  const packaged = file => parts(file).lastIndexOf('node_modules');
+  const own = [entry, ...files.keys()].filter(file => packaged(file) < 0).map(parts);
+  let shared = 0;
+  while (own.length && own.every(path => shared < path.length - 1 && path[shared] === own[0][shared])) shared++;
+  ir.files = [...files].map(([file, names]) => {
+    const at = packaged(file);
+    const path = at < 0 ? parts(file).slice(shared) : ['packages', ...parts(file).slice(at + 1)];
+    path.push(path.pop().replace(/(?:\.d)?\.[cm]?[jt]sx?$/u, ''));
+    return { path: path.join('/'), names: [...names] };
+  });
+}
+
 // Adds its comments to a finished module: `{ kind: 'comment', lines, of }` around a statement, and
 // `docs` for its items, records, classes and their fields.
 // `entry` is the module the Rust one is named after: a comment that opens it opens that.
@@ -173,6 +207,8 @@ export function attachComments(ir, entry) {
     if (lines.length) list[index] = { kind: 'comment', lines, of: list[index] };
   }
   const docs = [];
+  // What opens another file stands before the first declaration made of it.
+  const opened = new Set([entry]);
   const header = places.get(entry).get(entry);
   if (header) docs.push({ name: '', notes: header.flatMap(comment => comment.lines), lines: [] });
   const add = (object, name, field) => {
@@ -180,7 +216,13 @@ export function attachComments(ir, entry) {
     // The last `/** */` documents the declaration; other comments before it stand as they are.
     const last = comments.findLastIndex(comment => comment.doc);
     const notes = comments.filter((_, index) => index !== last).flatMap(comment => comment.lines);
-    if (comments.length) docs.push({ name, ...field === undefined ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
+    const file = field === undefined ? fileOf(object) : undefined;
+    if (file && !opened.has(file)) {
+      opened.add(file);
+      const opening = (places.get(file)?.get(file) ?? []).flatMap(comment => comment.lines);
+      if (opening.length) notes.unshift(...opening, ...comments.length ? [''] : []);
+    }
+    if (comments.length || notes.length) docs.push({ name, ...field === undefined ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
   };
   for (const item of named) {
     add(item, item.name);

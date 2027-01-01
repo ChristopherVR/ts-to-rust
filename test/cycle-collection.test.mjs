@@ -265,8 +265,8 @@ test('reference cycles between objects are reclaimed without changing results', 
     ...(emitter ? ['--emitter', emitter] : [])]);
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // Only hierarchies that can be part of a cycle are traced.
-  assert.match(generated, /impl self::__tsr_object::Object for TreeTsrObject \{\n {4}const CYCLIC: bool = true;/u);
-  assert.match(generated, /impl self::__tsr_object::Object for LeafTsrObject \{\}/u);
+  assert.match(generated, /impl __tsr_object::Object for TreeTsrObject \{\n {4}const CYCLIC: bool = true;/u);
+  assert.match(generated, /impl __tsr_object::Object for LeafTsrObject \{\}/u);
   writeFileSync(join(root, 'main.rs'), MAIN);
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   // Debug assertions on: the live-object counter is compiled in.
@@ -368,7 +368,7 @@ test('reference cycles through promises are reclaimed', async t => {
     ...(emitter ? ['--emitter', emitter] : [])]);
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // The promise holding a value of the hierarchy is traced with its value.
-  assert.match(generated, /impl self::__tsr_object::Object for DocTsrObject \{\n {4}const CYCLIC: bool = true;/u);
+  assert.match(generated, /impl __tsr_object::Object for DocTsrObject \{\n {4}const CYCLIC: bool = true;/u);
   assert.match(generated, /\.trace\(__tsr_tracer, \|__tsr_v1, __tsr_tracer\| \{/u);
   writeFileSync(join(root, 'main.rs'), PROMISE_MAIN);
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
@@ -589,7 +589,7 @@ test('reference cycles through suspended generators and pending reactions are re
     ...(emitter ? ['--emitter', emitter] : [])]);
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // The values the suspended computations captured are in frames their holders trace.
-  assert.match(generated, /impl self::__tsr_object::Object for HolderTsrObject \{\n {4}const CYCLIC: bool = true;/u);
+  assert.match(generated, /impl __tsr_object::Object for HolderTsrObject \{\n {4}const CYCLIC: bool = true;/u);
   assert.match(generated, /__tsr_gen::Gen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
   assert.match(generated, /__tsr_agen::AsyncGen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
   assert.match(generated, /__tsr_async::spawn_traced\(__tsr_frame\.share\(\), async move/u);

@@ -217,9 +217,177 @@ pub(super) fn shorten(source: &str) -> String {
     output
 }
 
+/// The runtime's types a program names most, and the modules they are in.
+const TYPES: &[(&str, &str)] = &[
+    ("self::__tsr_error::Error", "Error"),
+    ("self::__tsr_date::Date", "Date"),
+    ("self::__tsr_map::Map", "Map"),
+    ("self::__tsr_object::Handle", "Handle"),
+    ("self::__tsr_async::Promise", "Promise"),
+    ("self::__tsr_symbol::Symbol", "Symbol"),
+    ("self::__tsr_dict::Dict", "Dict"),
+];
+
+/// `source` with the runtime's types imported by name, other paths without their `self::`, and
+/// whole numbers written `3.0` instead of `3_f64`. What the program calls its own things stays.
+pub(super) fn readable(source: &str) -> String {
+    let names = defined(source);
+    let mut used = Vec::new();
+    let mut output = String::with_capacity(source.len());
+    let mut copied = 0;
+    walk(source, |at, end| {
+        let rest = &source[at..];
+        let mut replace = |len: usize, text: &str| {
+            output.push_str(&source[copied..at]);
+            output.push_str(text);
+            copied = at + len;
+            copied
+        };
+        if let Some(path) = rest.strip_prefix("self::") {
+            let len = path.bytes().take_while(|byte| part_of_name(*byte)).count();
+            let name = &path[..len];
+            // (`use self::name as other;` keeps its form.)
+            let import = source[..at].trim_end().ends_with("use");
+            if name.starts_with("__tsr_") {
+                let known = TYPES.iter().find(|(path, name)| {
+                    rest.starts_with(path)
+                        && !rest
+                            .as_bytes()
+                            .get(path.len())
+                            .copied()
+                            .is_some_and(part_of_name)
+                        && !names.contains(name)
+                });
+                if let Some(known) = known
+                    && !import
+                {
+                    if !used.contains(known) {
+                        used.push(*known);
+                    }
+                    return replace(known.0.len(), known.1);
+                }
+                return if import {
+                    end
+                } else {
+                    replace("self::".len(), "")
+                };
+            }
+            // A type of the program's own: no value has such a name.
+            if !import
+                && name.starts_with(|first: char| first.is_ascii_uppercase())
+                && name.contains(|char: char| char.is_ascii_lowercase())
+                && names.contains(name)
+            {
+                return replace("self::".len() + len, name);
+            }
+            return end;
+        }
+        let token = &source[at..end];
+        if let Some(digits) = token.strip_suffix("_f64")
+            && !digits.is_empty()
+            && digits.len() <= 15
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            // (`1.5_f64` is two tokens. What a method is called on keeps its type.)
+            && !source[..at].ends_with('.')
+            && !source[end..]
+                .trim_start_matches(|char: char| char == ')' || char.is_whitespace())
+                .starts_with('.')
+        {
+            return replace(token.len(), &format!("{digits}.0"));
+        }
+        end
+    });
+    output.push_str(&source[copied..]);
+    if used.is_empty() {
+        return output;
+    }
+    used.sort_unstable();
+    let imports: String = used
+        .iter()
+        .map(|(path, _)| format!("use {path};\n"))
+        .collect();
+    let at = after_header(&output);
+    output.insert_str(at, &format!("\n{imports}"));
+    output
+}
+
+/// Where the first item can stand: after the line saying what the file is and the crates it needs.
+fn after_header(source: &str) -> usize {
+    let mut at = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        if index > 0 && !line.starts_with("// Cargo dependency") {
+            break;
+        }
+        at += line.len();
+    }
+    at
+}
+
+/// `source` with the lints that more than one item allows allowed once, for the file.
+pub(super) fn hoist_allows(source: &str) -> String {
+    let lints = |line: &str| {
+        line.strip_prefix("#[allow(")
+            .and_then(|rest| rest.trim_end().strip_suffix(")]"))
+            .map(|lints| lints.split(", ").map(str::to_owned).collect::<Vec<_>>())
+    };
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for lint in source.lines().filter_map(lints).flatten() {
+        *counts.entry(lint).or_default() += 1;
+    }
+    let shared: Vec<&str> = counts
+        .iter()
+        .filter(|(lint, count)| {
+            **count > 1 && !matches!(lint.as_str(), "clippy::all" | "clippy::pedantic")
+        })
+        .map(|(lint, _)| lint.as_str())
+        .collect();
+    if shared.is_empty() {
+        return source.to_owned();
+    }
+    let mut output = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let Some(mut own) = lints(line) else {
+            output.push_str(line);
+            continue;
+        };
+        own.retain(|lint| !shared.contains(&lint.as_str()));
+        if !own.is_empty() {
+            output.push_str(&format!("#[allow({})]\n", own.join(", ")));
+        }
+    }
+    let list: String = shared.iter().map(|lint| format!("    {lint},\n")).collect();
+    let at = after_header(&output);
+    output.insert_str(at, &format!("\n// Shapes the TypeScript had, which Rust's tools would remark on.\n#![allow(\n{list})]\n"));
+    output
+}
+
 #[cfg(test)]
 mod tests {
-    use super::shorten;
+    use super::{hoist_allows, readable, shorten};
+
+    #[test]
+    fn the_runtime_types_are_imported() {
+        assert_eq!(
+            readable(
+                "// head\n// Cargo dependency: a = \"1\"\nfn f(d: self::__tsr_date::Date) -> Result<(), self::__tsr_error::Error> { self::__tsr_int_ops::go(3_f64, 1.5_f64, 2_f64.max(x), (4_f64).abs()) }\nmod __tsr_date { self::__tsr_error::Error; 1_f64 }"
+            ),
+            "// head\n// Cargo dependency: a = \"1\"\n\nuse self::__tsr_date::Date;\nuse self::__tsr_error::Error;\nfn f(d: Date) -> Result<(), Error> { __tsr_int_ops::go(3.0, 1.5_f64, 2_f64.max(x), (4_f64).abs()) }\nmod __tsr_date { self::__tsr_error::Error; 1_f64 }"
+        );
+        assert_eq!(
+            readable(
+                "// head\nstruct Date {} fn f(a: self::__tsr_date::Date, b: self::Date, c: self::LIMIT) {}"
+            ),
+            "// head\nstruct Date {} fn f(a: __tsr_date::Date, b: Date, c: self::LIMIT) {}"
+        );
+    }
+
+    #[test]
+    fn shared_lints_are_allowed_once() {
+        assert_eq!(
+            hoist_allows("// head\n#[allow(a, b)]\nfn x() {}\n#[allow(a)]\nfn y() {}\n"),
+            "// head\n\n// Shapes the TypeScript had, which Rust's tools would remark on.\n#![allow(\n    a,\n)]\n#[allow(b)]\nfn x() {}\nfn y() {}\n"
+        );
+    }
 
     #[test]
     fn names_in_scope_lose_their_paths() {

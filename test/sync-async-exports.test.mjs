@@ -442,7 +442,7 @@ test('exports calling a callback stay plain when only exported async functions s
   const { space } = await converted(t, `${each}
     export async function load(name: string): Promise<string> { await null; return name + '!'; }`);
   const generated = space.read('generated.rs');
-  assert.doesNotMatch(generated, /^\s*self::__tsr_async::run_sync_in|fn __tsr_async_each/mu);
+  assert.doesNotMatch(generated, /^\s*(?:self::)?__tsr_async::run_sync_in|fn __tsr_async_each/mu);
   const plain = built(space, main('generated::each(&names, &mut |name: Vec<u16>| generated::load(name).show("load")).show("each");'))();
   assert.equal(plain.status, 0, plain.stderr);
   assert.deepEqual(lines(plain.stdout).trim().split('\n'), ['load: a!', 'load: b!', 'each: 2']);

@@ -86,7 +86,7 @@ test('CommonJS scalar entry exports are emitted as public Rust declarations', t 
   const root = fixture(t, { 'entry.cts': 'const value: number = 42; export = value;' });
   succeeded(compile(root, 'entry.cts'));
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
-  assert.match(generated, /pub const VALUE: f64 = 42_f64;/u);
+  assert.match(generated, /pub const VALUE: f64 = 42\.0;/u);
   assert.match(generated, /pub use self::VALUE as value;/u);
   writeFileSync(join(root, 'main.rs'), 'mod generated; fn main() { assert_eq!(generated::VALUE, generated::value); println!("{}", generated::value); }\n');
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');

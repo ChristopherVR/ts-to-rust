@@ -174,7 +174,7 @@ test('a declare const enum is its values', t => {
   const { write, read, compile } = workspace(t);
   write('entry.ts', 'declare const enum D { A = 3, B = A + 1 }\nexport function run(): string { return String(D.A + D.B); }\n');
   success(compile());
-  assert.match(read('generated.rs'), /3_f64.*4_f64/u);
+  assert.match(read('generated.rs'), /3\.0.*4\.0/u);
 });
 
 test('enum forms that would not behave as in Node.js are refused', async t => {

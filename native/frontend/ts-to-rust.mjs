@@ -4278,7 +4278,7 @@ function buildModel(program, pkg, { errors } = {}) {
   function valueAt(node) {
     if (typescript_default.isIdentifier(node) && node.parent && typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node) node = node.parent;
     if (typescript_default.isPropertyAccessExpression(node) && typescript_default.isIdentifier(node.expression)) {
-      const ns = modules.get(fileOf.get(node.getSourceFile()))?.namespaces.get(checker.getSymbolAtLocation(node.expression));
+      const ns = modules.get(fileOf2.get(node.getSourceFile()))?.namespaces.get(checker.getSymbolAtLocation(node.expression));
       const item = modules.get(ns?.target)?.exports.get(node.name.text);
       if (item?.derived && item.symbol && (functions.has(item.symbol) || variables.has(item.symbol))) return item.symbol;
     }
@@ -4290,11 +4290,11 @@ function buildModel(program, pkg, { errors } = {}) {
     const symbol = valueAt(node);
     return symbol && classes.get(symbol);
   }
-  const fileOf = /* @__PURE__ */ new Map();
+  const fileOf2 = /* @__PURE__ */ new Map();
   const sources = [...pkg.modules.keys()].map((file) => {
     const source = program.getSourceFile(file);
     if (!source) throw new JsError(`${file}: package module was not loaded`);
-    fileOf.set(source, file);
+    fileOf2.set(source, file);
     return source;
   });
   const heap = evaluatePackage(pkg, (file) => program.getSourceFile(file));
@@ -4329,7 +4329,7 @@ function buildModel(program, pkg, { errors } = {}) {
         }
         if (decl && typescript_default.isVariableDeclaration(decl) && decl.initializer && decl.parent.parent.parent === source) {
           const required = requireOf(decl.initializer);
-          const file = required && pkg.modules.get(fileOf.get(source)).requires.get(required);
+          const file = required && pkg.modules.get(fileOf2.get(source)).requires.get(required);
           const value = file && heap.exportsOf(file);
           if (value instanceof JsFunction && typescript_default.isFunctionDeclaration(value.node) && value.node.name) {
             used3.set(checker.getSymbolAtLocation(value.node.name), true);
@@ -4341,7 +4341,7 @@ function buildModel(program, pkg, { errors } = {}) {
   }
   for (const source of sources) {
     const module = {
-      file: fileOf.get(source),
+      file: fileOf2.get(source),
       source,
       namespaces: new SymbolMap(),
       named: new SymbolMap(),
@@ -4649,7 +4649,7 @@ function buildModel(program, pkg, { errors } = {}) {
     const functionNode = (value, what) => {
       if (!(value instanceof JsFunction)) return { error: `${what} ${name} is not a function of the package` };
       const fn = value.node;
-      if (fn.getSourceFile() !== owner.getSourceFile() && !(prototype && what === "member" && fileOf.has(fn.getSourceFile()))) {
+      if (fn.getSourceFile() !== owner.getSourceFile() && !(prototype && what === "member" && fileOf2.has(fn.getSourceFile()))) {
         return { error: `${what} ${name} is a function of another module` };
       }
       const local = capturedLocal(fn);
@@ -4866,7 +4866,7 @@ function buildModel(program, pkg, { errors } = {}) {
       if (state?.status !== "done") continue;
       const exportsObject = state.module.props.get("exports")?.value;
       const site = module.source.statements.find((statement) => typescript_default.isExpressionStatement(statement) && typescript_default.isBinaryExpression(strip2(statement.expression)) && isModuleExports(strip2(strip2(statement.expression).left))) ?? module.source.statements[0];
-      const declaredFunction = (value) => value instanceof JsFunction && typescript_default.isFunctionDeclaration(value.node) && value.node.name && value.node.parent === value.node.getSourceFile() && fileOf.has(value.node.getSourceFile());
+      const declaredFunction = (value) => value instanceof JsFunction && typescript_default.isFunctionDeclaration(value.node) && value.node.name && value.node.parent === value.node.getSourceFile() && fileOf2.has(value.node.getSourceFile());
       if (exportsObject instanceof JsFunction) {
         if (declaredFunction(exportsObject) && !module.exports.size) {
           module.exports.set("default", { name: "default", value: exportsObject.node.name, node: site, derived: true });
@@ -5059,7 +5059,7 @@ function buildModel(program, pkg, { errors } = {}) {
     const call = strip2(node.right);
     const specifier = requireOf(call);
     if (specifier === void 0 || checker.getSymbolAtLocation(call.expression)?.valueDeclaration) return;
-    const file = fileOf.get(node.getSourceFile());
+    const file = fileOf2.get(node.getSourceFile());
     const target = modules.get(pkg.modules.get(file)?.requires.get(specifier));
     const exported2 = target?.exports.get("default");
     if (!exported2?.derived) return;
@@ -5067,8 +5067,8 @@ function buildModel(program, pkg, { errors } = {}) {
     if (info?.module === target) return info;
   };
   model.inBounds = boundsProver(model);
-  model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
-  model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
+  model.evaluateCall = (fn, args) => heap.callFunction(fileOf2.get(fn.getSourceFile()), fn.name.text, args);
+  model.fold = (node, bindings) => heap.fold(fileOf2.get(node.getSourceFile()), node, bindings);
   model.exportsOf = (file) => heap.exportsOf(file);
   model.constructorTables = /* @__PURE__ */ new Map();
   const constructors = new Map([...classes.values()].map((info) => [info.decl, info]));
@@ -5092,10 +5092,10 @@ function buildModel(program, pkg, { errors } = {}) {
     })(module.source);
   }
   model.functionNames = new Map([...functions.values()].map((info) => [info.decl, info.name]));
-  model.lookupTables = (isDefaultsCall) => lookupTables(model, heap, fileOf, isDefaultsCall);
+  model.lookupTables = (isDefaultsCall) => lookupTables(model, heap, fileOf2, isDefaultsCall);
   model.exportedGlobal = (node) => {
     if (!typescript_default.isPropertyAccessExpression(node) || !typescript_default.isIdentifier(node.expression)) return;
-    const module = modules.get(fileOf.get(node.getSourceFile()));
+    const module = modules.get(fileOf2.get(node.getSourceFile()));
     const target = module?.namespaces.get(checker.getSymbolAtLocation(node.expression))?.target;
     if (!target) return;
     const object = heap.exportsOf(target);
@@ -5176,7 +5176,7 @@ function isRecordConstructor({ decl, module, base, members: members2, statics, f
   }
   return nullable;
 }
-function lookupTables(model, heap, fileOf, isDefaultsCall) {
+function lookupTables(model, heap, fileOf2, isDefaultsCall) {
   const { modules, checker } = model;
   const tables = /* @__PURE__ */ new Map();
   const handlers = /* @__PURE__ */ new Map();
@@ -5201,7 +5201,7 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
     if (value instanceof JsFunction) {
       const fn = value.node;
       if (usesThis(fn, true) || fn.asteriskToken || typescript_default.findAncestor(fn.parent, typescript_default.isFunctionLike) || !(typescript_default.isFunctionDeclaration(fn) || typescript_default.isFunctionExpression(fn) || typescript_default.isArrowFunction(fn))) return;
-      const module = modules.get(fileOf.get(fn.getSourceFile()));
+      const module = modules.get(fileOf2.get(fn.getSourceFile()));
       if (!module) return;
       if (!handlers.has(fn)) handlers.set(fn, { fn, module, name: fresh2("tsrExportHandler") });
       const handler = handlers.get(fn);
@@ -48703,9 +48703,9 @@ function moduleErrors(program, kind, file, find) {
   kept.set(file, found.map((error) => placed(error, (source) => source.fileName)));
   return found;
 }
-function placed(error, fileOf) {
-  const file = error.file && fileOf(error.file);
-  const related = error.relatedInformation?.map((item) => placed(item, fileOf));
+function placed(error, fileOf2) {
+  const file = error.file && fileOf2(error.file);
+  const related = error.relatedInformation?.map((item) => placed(item, fileOf2));
   if (error.file && !file || related?.includes(void 0)) return void 0;
   return { ...error, file, ...related ? { relatedInformation: related } : {} };
 }
@@ -69960,6 +69960,13 @@ function opening(file, comments) {
   }
   return count;
 }
+function fileOf(object) {
+  for (const node of object[SOURCE] ?? []) {
+    const file = anchorOf(node)?.getSourceFile();
+    if (file?.text) return file;
+  }
+  return void 0;
+}
 function attachComments(ir, entry) {
   const files = /* @__PURE__ */ new Map([[entry, /* @__PURE__ */ new Set()]]);
   const note = (object) => {
@@ -70003,13 +70010,20 @@ function attachComments(ir, entry) {
     if (lines.length) list[index] = { kind: "comment", lines, of: list[index] };
   }
   const docs = [];
+  const opened = /* @__PURE__ */ new Set([entry]);
   const header = places.get(entry).get(entry);
   if (header) docs.push({ name: "", notes: header.flatMap((comment) => comment.lines), lines: [] });
   const add = (object, name, field) => {
     const comments = of(object);
     const last = comments.findLastIndex((comment) => comment.doc);
     const notes = comments.filter((_, index) => index !== last).flatMap((comment) => comment.lines);
-    if (comments.length) docs.push({ name, ...field === void 0 ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
+    const file = field === void 0 ? fileOf(object) : void 0;
+    if (file && !opened.has(file)) {
+      opened.add(file);
+      const opening2 = (places.get(file)?.get(file) ?? []).flatMap((comment) => comment.lines);
+      if (opening2.length) notes.unshift(...opening2, ...comments.length ? [""] : []);
+    }
+    if (comments.length || notes.length) docs.push({ name, ...field === void 0 ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
   };
   for (const item of named2) {
     add(item, item.name);
