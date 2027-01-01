@@ -17,6 +17,10 @@ release workflow uses it as the GitHub release notes.
 - `const table = [f, g] as const` in module code that runs in `init()` converts.
 - Code of a module `import()` loads may use a constant of another module that is read under an
   asserted read-only type, `(CODES as readonly string[]).includes(text)`.
+- `Intl` options can be given to functions of the program: a parameter of type
+  `Intl.DateTimeFormatOptions` (or another of these types) takes the options each call writes, and can
+  be read, extended (`{ ...options, timeZone: 'UTC' }`), passed on and given to a formatter. Options
+  can also be chosen by a condition within another.
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has
   top-level code.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.

@@ -10,23 +10,23 @@ import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 
 const K = ts.SyntaxKind;
-const OPTION_TYPES = new Set(['DateTimeFormatOptions', 'NumberFormatOptions', 'PluralRulesOptions', 'RelativeTimeFormatOptions',
+export const OPTION_TYPES = new Set(['DateTimeFormatOptions', 'NumberFormatOptions', 'PluralRulesOptions', 'RelativeTimeFormatOptions',
   'ListFormatOptions', 'CollatorOptions', 'SegmenterOptions', 'DisplayNamesOptions']);
 // The position of the options argument of a method or constructor.
 const METHODS = new Map([['toLocaleString', 1], ['toLocaleDateString', 1], ['toLocaleTimeString', 1], ['localeCompare', 2]]);
 
-const strip = node => {
+export const strip = node => {
   while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
       || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
   return node;
 };
-const wrapped = node => {
+export const wrapped = node => {
   while (node.parent && (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent)
       || ts.isSatisfiesExpression(node.parent) || ts.isNonNullExpression(node.parent))) node = node.parent;
   return node;
 };
 
-function literalValue(node) {
+export function literalValue(node) {
   node = strip(node);
   return ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword
     || ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken && ts.isNumericLiteral(node.operand)
@@ -34,7 +34,7 @@ function literalValue(node) {
 }
 
 // Whether an expression is the options argument of a formatting call.
-function optionsPosition(node, checker) {
+export function optionsPosition(node, checker) {
   const at = wrapped(node);
   const call = at.parent;
   if (!call || !(ts.isCallExpression(call) || ts.isNewExpression(call))) return false;
@@ -47,6 +47,36 @@ function optionsPosition(node, checker) {
   // (A method of the program could keep or change the object it is given.)
   return METHODS.get(callee.name.text) === index
     && Boolean(checker.getResolvedSignature(call)?.declaration?.getSourceFile().isDeclarationFile);
+}
+
+// Nothing can read the variable before its declaration runs (which JavaScript refuses):
+// every use follows it outside hoisted functions, or no earlier module statement calls.
+export function initializedFirst(declaration, uses, checker) {
+  const file = declaration.getSourceFile();
+  const statement = declaration.parent.parent;
+  if (!ts.isVariableStatement(statement) || declaration.parent.declarations.length !== 1
+      || statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) return false;
+  const scope = statement.parent;
+  const follows = uses.every(use => {
+    if (use.pos < statement.end) return false;
+    for (let at = use.parent; at && at !== scope; at = at.parent) if (ts.isFunctionDeclaration(at)) return false;
+    return true;
+  });
+  if (follows || !ts.isSourceFile(scope)) return follows && (ts.isSourceFile(scope) || ts.isBlock(scope));
+  {
+    const before = scope.statements.slice(0, scope.statements.indexOf(statement));
+    // (`new Map([...])` of the library calls nothing of the program with plain entries.)
+    const collection = node => ts.isIdentifier(node) && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(node.text)
+      && Boolean(checker.getSymbolAtLocation(node)?.declarations?.every(item => item.getSourceFile().isDeclarationFile));
+    const runs = node => ts.isCallExpression(node) || ts.isTaggedTemplateExpression(node)
+      || ts.isNewExpression(node) && !/^Intl\./u.test(node.expression.getText(file))
+        && !(collection(node.expression) && (!node.arguments?.length || ts.isArrayLiteralExpression(strip(node.arguments[0]))))
+      || !ts.isFunctionLike(node) && Boolean(ts.forEachChild(node, runs));
+    // (A use in a function runs only after the variable is initialized when nothing before it
+    // can call one.)
+    return before.every(item => ts.isFunctionDeclaration(item) || ts.isInterfaceDeclaration(item) || ts.isTypeAliasDeclaration(item)
+      || ts.isImportDeclaration(item) || ts.isVariableStatement(item) && !runs(item));
+  }
 }
 
 export function rewriteIntlOptions(program, entry, host, errorsOf) {
@@ -105,37 +135,13 @@ function editsOf(file, checker) {
   }
   const written = properties => `{ ${[...properties].map(([key, value]) => `${key}: ${value}`).join(', ')} }`;
 
-  // Nothing can read the variable before its declaration runs (which JavaScript refuses):
-  // every use follows it outside hoisted functions, or no earlier module statement calls.
-  function initializedFirst(declaration, uses) {
-    const statement = declaration.parent.parent;
-    if (!ts.isVariableStatement(statement) || declaration.parent.declarations.length !== 1
-        || statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) return false;
-    const scope = statement.parent;
-    const follows = uses.every(use => {
-      if (use.pos < statement.end) return false;
-      for (let at = use.parent; at && at !== scope; at = at.parent) if (ts.isFunctionDeclaration(at)) return false;
-      return true;
-    });
-    if (follows || !ts.isSourceFile(scope)) return follows && (ts.isSourceFile(scope) || ts.isBlock(scope));
-    {
-      const before = scope.statements.slice(0, scope.statements.indexOf(statement));
-      const runs = node => ts.isCallExpression(node) || ts.isNewExpression(node) && !/^Intl\./u.test(node.expression.getText(file))
-        || ts.isTaggedTemplateExpression(node) || !ts.isFunctionLike(node) && Boolean(ts.forEachChild(node, runs));
-      // (A use in a function runs only after the variable is initialized when nothing before it
-      // can call one.)
-      return before.every(item => ts.isFunctionDeclaration(item) || ts.isInterfaceDeclaration(item) || ts.isTypeAliasDeclaration(item)
-        || ts.isImportDeclaration(item) || ts.isVariableStatement(item) && !runs(item));
-    }
-  }
-
   for (const declaration of found) {
     const symbol = ts.isIdentifier(declaration.name) && checker.getSymbolAtLocation(declaration.name);
     const initializer = symbol && declaration.initializer && strip(declaration.initializer);
     if (!initializer || !ts.isObjectLiteralExpression(initializer)) continue;
     const properties = merged(initializer);
     const uses = references.get(symbol);
-    if (!properties || !initializedFirst(declaration, uses)) continue;
+    if (!properties || !initializedFirst(declaration, uses, checker)) continue;
     const passed = uses.every(use => {
       if (optionsPosition(use, checker)) return true;
       const spread = wrapped(use).parent;

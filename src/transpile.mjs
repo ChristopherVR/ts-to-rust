@@ -71,6 +71,7 @@ import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs
 import { rewriteGenericHolders } from './generic-holders.mjs';
 import { rewriteGenericAliases } from './generic-aliases.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
+import { rewriteIntlOptionSets } from './intl-option-sets.mjs';
 import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
@@ -188,6 +189,13 @@ const ICU_CONSTRUCTORS = ['Collator', 'Segmenter'];
 const DATE_OPTIONS = { label: 'Date locale', keys: ['year', 'month', 'day', 'hour', 'minute', 'second', 'weekday', 'era',
   'fractionalSecondDigits', 'dayPeriod', 'hour12', 'hourCycle', 'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName',
   'formatMatcher', 'calendar', 'numberingSystem'], bool: ['hour12'], number: ['fractionalSecondDigits'] };
+// The compiled date formats by what they are derived from: a program is lowered several times, and a
+// locale known only at run time takes the format of every locale each time. (Undefined: a time zone
+// read when the program runs, which is a part of that program.)
+const DATE_FORMATS = new Map();
+const DATE_SPECS = new Map();
+const dateFormatKey = (method, tags, options, parts, ranges) => options.timeZone instanceof RuntimeZone ? undefined
+  : JSON.stringify([method, tags, Object.entries(options).sort(([a], [b]) => a < b ? -1 : 1), parts, ranges]);
 // A `timeZone` option read when the program runs: its number there and its text.
 class RuntimeZone {
   constructor(zone, text) {
@@ -846,6 +854,8 @@ function analyzeProgram(input, project, options, types) {
   rewrite(rewriteDestructuring(program, source, host, errorsOf));
   // Object literal methods using `this` become closures over their object (src/object-methods.mjs).
   rewrite(rewriteObjectMethods(program, source, host, errorsOf));
+  // Intl options given to functions of the program are numbered (src/intl-option-sets.mjs).
+  rewrite(rewriteIntlOptionSets(program, source, host, errorsOf));
   // Intl options held in a variable are written where they are passed (src/intl-options-inline.mjs).
   rewrite(rewriteIntlOptions(program, source, host, errorsOf));
   // Calls that copy the properties of a literal that are not `undefined` (src/defined-copies.mjs).
@@ -20569,7 +20579,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
       if (index === list.length) {
         const runtime = options.timeZone instanceof RuntimeZone ? options.timeZone : undefined;
-        if (fields.length) {
+        if (fields.length && !DATE_FORMATS.has(dateFormatKey(method, [tag], options, Boolean(parts), ranges))) {
           try {
             localeFormat(method, 0, tag, runtime ? { ...options, timeZone: 'UTC' } : options);
           } catch (error) {
@@ -21422,6 +21432,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const variants = [conditional.whenTrue, conditional.whenFalse].map(branch => {
         const object = stripAssertions(branch);
         const chosen = { config: Object.create(null), fields: [] };
+        // (The tests of both branches run first.)
+        if (ts.isConditionalExpression(object)) {
+          if (!isPure(object.condition)) fail(object.condition, `${schema.label} options chosen by a condition within another take a pure test`);
+          conditionalOptions(object);
+          chosen.fields.push(fields.pop());
+          return chosen;
+        }
         if (isUndefined(object) && object.kind !== K.NullKeyword) return chosen;
         if (!ts.isObjectLiteralExpression(object)) fail(branch, `${schema.label} options chosen by a condition must be object literals`);
         const start = fields.length;
@@ -21523,6 +21540,18 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   // type of each part.
   // With `ranges` (formatRange), also the text of a range for each largest field that differs.
   function dateLocale(node, method, tags, values, parts = false, ranges = false) {
+    const key = dateFormatKey(method, tags, values, parts, ranges);
+    if (!DATE_FORMATS.has(key)) {
+      const spec = deriveDateLocale(node, method, tags, values, parts, ranges);
+      if (key === undefined) return spec;
+      // (Most locales share their format with others.)
+      const text = JSON.stringify(spec, (_, value) => value === undefined ? ['undefined'] : Object.is(value, -0) || typeof value === 'number' && !Number.isFinite(value) ? ['number', String(Object.is(value, -0) ? '-0' : value)] : value);
+      if (!DATE_SPECS.has(text)) DATE_SPECS.set(text, structuredClone(spec));
+      DATE_FORMATS.set(key, DATE_SPECS.get(text));
+    }
+    return structuredClone(DATE_FORMATS.get(key));
+  }
+  function deriveDateLocale(node, method, tags, values, parts, ranges) {
     const options = node.arguments[1];
     const config = { ...values };
     const date = ['year', 'month', 'day'];

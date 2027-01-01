@@ -96,7 +96,19 @@ The digit options (`minimumIntegerDigits`, `minimumFractionDigits`, `maximumFrac
 
 `currency` can be any `string` with a literal locale or a finite union of locales: the program carries the format of every currency ICU formats differently from a code it does not know (about 300) and one for the other codes, and throws Node.js's `RangeError: Invalid currency code : ...` for a code that is not three letters. Such a format adds about 40 to 150 KB of source (more for names than symbols), and takes literal digit options. With a `string` or missing locale too, the program carries each locale's symbols and layouts for every currency ICU names, which adds about 1.4 MB of source and one to two minutes to the conversion; currency names (`currencyDisplay: 'name'`) and compact notation then fail at conversion.
 
-A `const` (or a `let` nothing assigns) annotated with an Intl options type, such as `const opts: Intl.DateTimeFormatOptions = { month: 'long' }`, can be passed as options or spread into them: its literal values are read where it is used. Changing it, returning it, or passing it anywhere else fails at conversion.
+A `const` (or a `let` nothing assigns) annotated with an Intl options type, such as `const opts: Intl.DateTimeFormatOptions = { month: 'long' }`, can be passed as options or spread into them: its literal values are read where it is used. Changing it, returning it, or passing it anywhere else but to a function as below fails at conversion.
+
+A function of the program can take options in a parameter of such a type. Every call must be by name and write its options as an object literal of literals, variables of a finite union and another such variable spread first, a choice of these, or an options parameter or constant of its own; the function can read a property (`options.month ?? ''`), make a constant of the options with other properties, pass them on and give them to a formatter:
+
+```ts
+function name(date: Date, locale: string, options: Intl.DateTimeFormatOptions, utc: boolean): string {
+  const all = utc ? { ...options, timeZone: 'UTC' } : options;
+  return new Intl.DateTimeFormat(locale, all).format(date);
+}
+export const month = (date: Date, locale: string, width: 'long' | 'short') => name(date, locale, { month: width }, true);
+```
+
+The program carries the format of each set of options its calls give, not of every combination of their values, and at most 32 sets for one parameter. With a `string` locale that is a format for every locale and set: the 12 sets of a function for month and weekday names take about 8 MB of source. A function exported by the entry module, whose callers are not known, takes a record of literal unions instead. Changing the options, comparing or keeping them, and passing options that may be `undefined` to a parameter with a default fail at conversion.
 
 ```ts
 export function money(amount: number, currency: string, places: number): string {

@@ -169,3 +169,68 @@ test('an options variable that changes or is read some other way fails at conver
 }`, /DateTimeFormatOptions/],
   ]);
 });
+
+// Options given to functions of the program: src/intl-option-sets.mjs.
+test('options given to a function format as the options of each call', async t => {
+  await compareStrings(t, ASCII + `
+type Width = 'long' | 'short';
+const cache = new Map<string, Intl.DateTimeFormat>();
+const WEEK: Intl.DateTimeFormatOptions = { weekday: 'short', timeZone: 'UTC' };
+function formatterFor(locale: string, utc: boolean, options: Intl.DateTimeFormatOptions) {
+  const key = \`\${locale}|\${utc}|\${options.month ?? ''}|\${options.weekday ?? ''}|\${options.day ?? ''}|\${options.hour12 ?? '-'}\`;
+  let found = cache.get(key);
+  if (found) return found;
+  const all = utc ? { ...options, timeZone: 'UTC' } : options;
+  found = new Intl.DateTimeFormat(locale === 'de' ? 'de-DE' : 'en-US', all);
+  cache.set(key, found);
+  return found;
+}
+function name(date: Date, locale: string, options: Intl.DateTimeFormatOptions, part?: 'month'): string {
+  const formatter = formatterFor(locale, true, options);
+  return part ? formatter.formatToParts(date).find(item => item.type === part)?.value ?? '' : formatter.format(date);
+}
+const money = (n: number, options: Intl.NumberFormatOptions = { maximumFractionDigits: 1 }): string => n.toLocaleString('en-US', options) + '/' + options.maximumFractionDigits;
+const plain = (n: number, options?: Intl.NumberFormatOptions): string => n.toLocaleString('en-US', { ...options, minimumFractionDigits: 2 }) + options?.style;
+function twice(n: number, options: Intl.NumberFormatOptions): string { return money(n, options) + plain(n, options) + plain(n, (options)); }
+export function main(): string {
+  const date = new Date(Date.UTC(2024, 2, 5, 14, 7, 9));
+  const label = (options: Intl.DateTimeFormatOptions) => name(date, 'de', options);
+  const month = (width: Width) => name(date, 'en', { month: width, day: 'numeric' }, 'month') + label({ month: width });
+  const hour12: boolean = date.getTime() > 0;
+  const out = [month('long'), month('short'), label(WEEK), label({ ...WEEK, weekday: 'long' }), name(date, 'en', { hour: 'numeric', hour12 })];
+  out.push(money(1.256), money(1.256, undefined), money(1.256, { style: 'percent' }), money(1.256, hour12 ? { maximumFractionDigits: 2 } : {}));
+  out.push(plain(3), plain(3, undefined), plain(3, { style: 'percent' }), twice(0.5, { style: 'percent' }), String(cache.size));
+  return ascii(out.join(';'));
+}
+`, ['main']);
+});
+
+test('options given to a function format in a locale known only at run time', async t => {
+  await compareStrings(t, ASCII + `
+function name(date: Date, locale: string, options: Intl.DateTimeFormatOptions): string {
+  try { return new Intl.DateTimeFormat([locale, 'en-US'], options).format(date); } catch (error) { return (error as Error).name; }
+}
+export function main(): string {
+  const date = new Date(Date.UTC(2024, 2, 5, 14, 7, 9));
+  return ascii(['de', 'ja-JP', 'pl', 'xx', 'not a tag'].map(locale => name(date, locale, { month: 'long', timeZone: 'UTC' })
+    + name(date, locale, { weekday: 'short', timeZone: 'UTC' })).join('|'));
+}
+`, ['main']);
+});
+
+test('options a function keeps, changes or takes from anywhere fail at conversion', async t => {
+  const call = "\nexport function main(): string { return f({ month: 'long' }); }\n";
+  await rejects(t, [
+    ['changed', `function f(options: Intl.DateTimeFormatOptions): string { options.timeZone = 'UTC'; return new Date(0).toLocaleDateString('en-US', options); }` + call, /DateTimeFormatOptions/],
+    ['replaced', `function f(options: Intl.DateTimeFormatOptions): string { options = {}; return new Date(0).toLocaleDateString('en-US', options); }` + call, /DateTimeFormatOptions/],
+    ['kept', `const all: object[] = [];\nfunction f(options: Intl.DateTimeFormatOptions): string { all.push(options); return new Date(0).toLocaleDateString('en-US', options) + all.length; }` + call, /DateTimeFormatOptions/],
+    ['compared', `function f(options: Intl.DateTimeFormatOptions, other = options): string { return String(options === other); }` + call, /DateTimeFormatOptions/],
+    ['of a caller outside', `export function f(options: Intl.DateTimeFormatOptions): string { return new Date(0).toLocaleDateString('en-US', options); }` + call, /DateTimeFormatOptions/],
+    ['of any text', `function f(options: Intl.DateTimeFormatOptions): string { return new Date(0).toLocaleDateString('en-US', options); }\nexport function main(calendar: string): string { return f({ calendar }); }`, /DateTimeFormatOptions/],
+    ['of a function held elsewhere', `function f(options: Intl.DateTimeFormatOptions): string { return new Date(0).toLocaleDateString('en-US', options); }\nexport function main(): string { return [{ month: 'long' } as const].map(f).join(); }`, /DateTimeFormatOptions/],
+    ['perhaps undefined for a default', `function g(options: Intl.NumberFormatOptions = { style: 'percent' }): string { return (1).toLocaleString('en-US', options); }
+function f(options?: Intl.NumberFormatOptions): string { return g(options); }\nexport function main(): string { return f() + f({ style: 'decimal' }); }`, /NumberFormatOptions/],
+    ['of a module constant not made yet', `const first = f();\nconst OPTIONS: Intl.DateTimeFormatOptions = { month: 'long' };\nfunction g(options: Intl.DateTimeFormatOptions): string { return new Date(0).toLocaleDateString('en-US', options); }
+function f(): string { return g(OPTIONS); }\nexport function main(): string { return first; }`, /./],
+  ]);
+});
