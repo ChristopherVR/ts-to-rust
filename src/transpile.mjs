@@ -49,7 +49,7 @@ import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
-import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
+import { liftsIndexRefusal, refusesHoles, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms, SPECIALIZED_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
@@ -972,7 +972,7 @@ function analyzeProgram(input, project, options, types) {
       }
       // Then the arrays stay dense, and a write that would leave a hole stops the program (see
       // docs/language/arrays.md#writes-past-the-end).
-      if (liftsIndexRefusal(error)) return stopAtHoles(source, program);
+      if (refusesHoles(error)) return stopAtHoles(source, program);
       if (unproven) {
         try {
           return analyze(source, program, true);

@@ -29,6 +29,8 @@ const K = ts.SyntaxKind;
 // The refusals a rewrite can lift.
 const REFUSALS = /an element write whose index may be past the end|needs an element write whose index is an integer from 0|a write past the end of an array would leave holes|a hole and undefined would be told apart|may hold holes, which needs an array of defined elements|a write at an index that may be past the end\) needs|new Array\(n\) without a fill\) (cannot|needs)|new Array\(n\)\.fill\(value\) supports|unsupported result type: any\[\]/u;
 export const liftsIndexRefusal = error => REFUSALS.test(error?.message ?? '');
+// Those of an array that could have holes, which a dense array has not: also of what becomes of it.
+export const refusesHoles = error => liftsIndexRefusal(error) || /an array that may have holes \(/u.test(error?.message ?? '');
 
 // Array methods that neither give the array itself to other code nor see its plain properties.
 const PLAIN_METHODS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'slice', 'concat', 'indexOf', 'lastIndexOf',
