@@ -43,10 +43,16 @@ function rewriteTimes(count) {
 
 test('a rewritten program keeps its files and not the programs before it', async () => {
   const { program, earlier, entry } = rewriteTimes(5);
-  // (What a WeakRef gave stays for the rest of the job.)
-  await new Promise(resolve => setTimeout(resolve, 10));
-  collect();
-  assert.deepEqual(earlier.map(ref => ref.deref() !== undefined), [false, false, false, false, false]);
+  // (What a WeakRef gave stays for the rest of the job, and one collection may leave an object to
+  // the next: a program something still holds is there after all of them.)
+  let held;
+  for (let round = 0; round < 20; round++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    collect();
+    held = earlier.map(ref => ref.deref() !== undefined);
+    if (!held.includes(true)) break;
+  }
+  assert.deepEqual(held, [false, false, false, false, false]);
   assert.match(program.getSourceFile(entry).text, /four = two \+ 2;\n(?:export const added\d = \d;\n){5}$/u);
   assert.deepEqual(ts.getPreEmitDiagnostics(program).length, 0);
 });
