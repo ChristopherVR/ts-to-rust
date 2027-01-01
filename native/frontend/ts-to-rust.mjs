@@ -48763,7 +48763,7 @@ var outermost3 = (node) => {
 var inside3 = (outer4, node) => node.pos >= outer4.pos && node.end <= outer4.end;
 var PROTOTYPES = { string: String, number: Number, boolean: Boolean, symbol: Symbol, bigint: BigInt, promise: Promise, array: Array };
 var prototypeFor = (kind, name) => (Object.hasOwn(PROTOTYPES, kind) ? PROTOTYPES[kind] : kind === "lib" && typeof globalThis[name] === "function" ? globalThis[name] : void 0)?.prototype;
-function rewriteUndeclaredMembers(program, files, packages) {
+function rewriteUndeclaredMembers(program, files, packages, makeHost = createCompilerHost) {
   const checker = program.getTypeChecker();
   const packageOf = new Map(packages.filter((pkg) => pkg.types).map((pkg) => [resolve11(pkg.types), pkg]));
   const declaredBy = (node) => {
@@ -49200,7 +49200,7 @@ ${text2}` });
     if (pkg.types && declarations3.has(resolve11(pkg.types))) pkg.typesText = declarations3.get(resolve11(pkg.types));
   }
   const options = program.getCompilerOptions();
-  const host = createCompilerHost(options);
+  const host = makeHost(options);
   const consumers = new Map([...consumerEdits].map(([source, edits]) => [resolve11(source.fileName), { ...applyEdits(source.text, edits), origin: source.fileName, source }]));
   const getSourceFile = host.getSourceFile.bind(host);
   const made2 = /* @__PURE__ */ new Map();
@@ -49391,8 +49391,8 @@ function loadPackages(input, projectRoot, names2, builtinPackages) {
   const builtins2 = builtinPackageMap(builtinPackages);
   return names2.map((name) => loadPackage(name, dirname13(input), projectRoot, { builtinPackages: builtins2 }));
 }
-function rewritePackageUses(callers, sources, packages) {
-  const found = rewriteUndeclaredMembers(callers, sources, packages);
+function rewritePackageUses(callers, sources, packages, makeHost) {
+  const found = rewriteUndeclaredMembers(callers, sources, packages, makeHost);
   if (!found) return void 0;
   for (const [source, file] of found.origins) setRewrittenOrigin(source, file);
   for (const pkg of packages) pkg.views = found.views.filter((view) => view.pkg === pkg);
@@ -49423,7 +49423,7 @@ function lowerPackages(input, projectRoot, names2, sources = [input], {
   const argumentsAt = callers && callerArguments(apart(callers), sources, remembered?.("calls"));
   const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
-    const imported2 = inputs.map((input2, index) => importedNames(asWritten ? input2 : sources[index], pkg.name));
+    const imported2 = inputs.map((input2, index) => importedNames(asWritten?.getSourceFile(sources[index]) ?? sources[index], pkg.name));
     const names3 = imported2.includes(void 0) ? void 0 : /* @__PURE__ */ new Set([...imported2.flatMap((set) => [...set]), ...programImports?.get(pkg.name) ?? []]);
     const facts = {
       argumentsAt,
@@ -49593,8 +49593,8 @@ function packageCoverage(name, fromDirectory, { builtinPackages = [] } = {}) {
     unresolvedExpressions: Object.fromEntries([...kinds].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)))
   };
 }
-function packageHost(options, lowered) {
-  const host = createCompilerHost(options);
+function packageHost(options, lowered, makeHost = createCompilerHost) {
+  const host = makeHost(options);
   const cache4 = typescript_default.createModuleResolutionCache(host.getCurrentDirectory(), host.getCanonicalFileName, options);
   const { virtual, packages } = lowered;
   const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
@@ -66402,6 +66402,16 @@ function imported(program, checker, file) {
   })(file);
   return { running, all };
 }
+function surfacesHost(host, surfaces) {
+  const made2 = Object.create(host);
+  made2.readFile = (name) => surfaces.get(resolve18(name))?.text ?? host.readFile(name);
+  made2.getSourceFile = (name, version, ...args) => {
+    const surface = surfaces.get(resolve18(name));
+    if (!surface) return host.getSourceFile(name, version, ...args);
+    return surface.file ??= typescript_default.createSourceFile(name, surface.text, version, true, typescript_default.ScriptKind.TS);
+  };
+  return made2;
+}
 function typeOnlySurfaces(program, host, entry, errorsOf, any = false) {
   const same = { program, host };
   const checker = program.getTypeChecker();
@@ -66459,15 +66469,9 @@ function typeOnlySurfaces(program, host, entry, errorsOf, any = false) {
     if (text2 !== void 0 && !result.diagnostics.length) surfaces.set(resolve18(file.fileName), { text: text2 });
   }
   if (!surfaces.size) return same;
-  const surfaceHost = Object.create(host);
-  surfaceHost.readFile = (name) => surfaces.get(resolve18(name))?.text ?? host.readFile(name);
-  surfaceHost.getSourceFile = (name, version, ...args) => {
-    const surface = surfaces.get(resolve18(name));
-    if (!surface) return host.getSourceFile(name, version, ...args);
-    return surface.file ??= typescript_default.createSourceFile(name, surface.text, version, true, typescript_default.ScriptKind.TS);
-  };
+  const surfaceHost = surfacesHost(host, surfaces);
   const next = typescript_default.createProgram({ rootNames: program.getRootFileNames(), options: program.getCompilerOptions(), host: surfaceHost });
-  return errorsOf(next).length ? same : { program: next, host: surfaceHost, erased: new Set(surfaces.keys()) };
+  return errorsOf(next).length ? same : { program: next, host: surfaceHost, texts: surfaces, erased: new Set(surfaces.keys()) };
 }
 
 // src/package-types.mjs
@@ -78669,7 +78673,10 @@ function isCommonJsEntry(source, options) {
 }
 function analyzeFile(input, project, options = {}) {
   startConversion();
-  const types = { apart: false, possible: false };
+  return analyzeAs(input, project, options, true);
+}
+function analyzeAs(input, project, options, early) {
+  const types = { apart: false, possible: false, early };
   const attempt = (given, types2) => {
     try {
       return analyzeProgram(input, project, given, types2);
@@ -78687,6 +78694,10 @@ function analyzeFile(input, project, options = {}) {
   try {
     return attempt(options, types);
   } catch (error) {
+    if (types.surfaced) {
+      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused with declarations before its packages: " + error.message);
+      return analyzeAs(input, project, { ...options, onChecked: void 0 }, false);
+    }
     if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused with its types: " + error.message);
     return attempt(options, Object.assign(types, { apart: true }));
@@ -78708,7 +78719,8 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     configured = parsed.options;
   }
   const options = unitOptions(configured);
-  let baseHost = (hostOptions) => createCompilerHost(hostOptions);
+  let makeHost = createCompilerHost;
+  let baseHost = (hostOptions) => makeHost(hostOptions);
   let lowered;
   let dom;
   let written3;
@@ -78716,7 +78728,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     try {
       let callers = typescript_default.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) });
       const programFilesOf = (made2) => made2.getSourceFiles().filter((file) => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes("node_modules"));
-      const sources = [.../* @__PURE__ */ new Set([
+      let sources = [.../* @__PURE__ */ new Set([
         ...programFilesOf(callers).map((file) => resolve20(file.fileName)),
         ...packageSourceFiles(packageSources).map((file) => resolve20(file))
       ])];
@@ -78729,8 +78741,19 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       });
       const entry = callers.getSourceFile(input);
       const used3 = named2.length && entry && !builtinPackages.length && !packageSources.length ? packagesReached(callers, entry, named2) : named2;
+      if (used3.length && entry && types.early && !packageSources.length && !builtinPackages.length) {
+        const found = (of) => preEmitDiagnostics(of).filter(({ category }) => category === typescript_default.DiagnosticCategory.Error);
+        const surfaces = found(callers).length ? void 0 : typeOnlySurfaces(callers, createCompilerHost(options), entry, found);
+        if (surfaces?.erased) {
+          types.surfaced = true;
+          callers = surfaces.program;
+          sources = sources.filter((file) => callers.getSourceFile(file));
+          makeHost = (hostOptions) => surfacesHost(createCompilerHost(hostOptions), surfaces.texts);
+        }
+      }
       const packages = loadPackages(input, projectRoot, used3, builtinPackages);
-      const beyond = used3.length ? rewritePackageUses(callers, sources, packages) : void 0;
+      const plain3 = callers;
+      const beyond = used3.length ? rewritePackageUses(callers, sources, packages, makeHost) : void 0;
       if (beyond) callers = beyond.program;
       written3 = callers;
       const programFiles = programFilesOf(callers);
@@ -78740,7 +78763,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
         callers,
         packages,
         remembered: rememberedModules(callers),
-        asWritten: !beyond,
+        asWritten: plain3,
         programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
         programImports: dom && /* @__PURE__ */ new Map([[XMLDOM, /* @__PURE__ */ new Set([...dom.classes, "DOMImplementation", "DOMParser"])]])
@@ -78749,7 +78772,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
     }
-    if (lowered) baseHost = (hostOptions) => packageHost(hostOptions, lowered);
+    if (lowered) baseHost = (hostOptions) => packageHost(hostOptions, lowered, makeHost);
   }
   const units2 = packageSources.length ? loadUnits(packageSources, baseHost) : void 0;
   if (units2?.owner(resolve20(input))) throw new Error("Input belongs to a package compiled from source: " + input);
