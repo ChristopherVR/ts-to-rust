@@ -605,10 +605,11 @@ test('mapping to elements and undefined stores both', t => compareStrings(t, COU
 export function either(): string { const f = (a: readonly number[], i: number): string => count(a.map((v): number | undefined => v > 1 ? v : undefined), i); return f([1, 2], 4) + f([], 2) + f([3], 0); }
 `, ['either']));
 
+// (Without holes in its arrays, which stops the program in such a `map`, it is refused for `in`.)
 test('a callback that may leave holes in the array it maps to undefined fails at conversion', t => rejects(t, [
   ['by its length', COUNT + "export function f(): string { const a = [1, 2, 3]; const k: (number | undefined)[] = a.map(() => { a.length = 1; return undefined; }); return count(k, 5); }", /cannot change the array it iterates|may have holes/u],
-  ['by a method', COUNT + "export function f(): string { const a = [1, 2, 3]; const k: (number | undefined)[] = a.map(() => { a.pop(); return undefined; }); return count(k, 5); }", /may have holes/u],
-  ['through a getter', COUNT + "class C { list = [1, 2, 3]; get n(): number { this.list.length = 1; return 1; } }\nexport function f(): string { const c = new C(); const k: (number | undefined)[] = c.list.map(() => c.n > 5 ? 1 : undefined); return count(k, 5); }", /may have holes/u],
+  ['by a method', COUNT + "export function f(): string { const a = [1, 2, 3]; const k: (number | undefined)[] = a.map(() => { a.pop(); return undefined; }); return count(k, 5); }", /may have holes|unsupported binary operator: in/u],
+  ['through a getter', COUNT + "class C { list = [1, 2, 3]; get n(): number { this.list.length = 1; return 1; } }\nexport function f(): string { const c = new C(); const k: (number | undefined)[] = c.list.map(() => c.n > 5 ? 1 : undefined); return count(k, 5); }", /may have holes|unsupported binary operator: in/u],
 ]));
 
 // (`[{ ...baseRun, text: '' }]` has a type of its own beside `runs`.)
