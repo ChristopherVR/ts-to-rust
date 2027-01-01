@@ -992,7 +992,20 @@ function* words(length, first, rest) {
   for (const head of first) for (const tail of words(length - 1, rest, rest)) yield head + tail;
 }
 
+// The tables found so far: a program whose locale is known only at run time asks for that of every
+// locale, and again each time it is compiled.
+const nameTables = new Map();
+// The types of codes whose case rules were checked: they are the lookup's, not a locale's.
+const caseChecked = new Set();
+
 export function displayNamesValueSpec(locales, options) {
+  const key = JSON.stringify([locales ?? null, Object.entries(options ?? {}).sort(([a], [b]) => a < b ? -1 : 1)]);
+  let found = nameTables.get(key);
+  if (!found) nameTables.set(key, found = nameTable(locales, options));
+  return { text: found.text, resolved: { ...found.resolved } };
+}
+
+function nameTable(locales, options) {
   const names = new Intl.DisplayNames(locales, options);
   const resolved = names.resolvedOptions();
   const none = new Intl.DisplayNames(locales, { ...options, fallback: 'none' });
@@ -1025,7 +1038,7 @@ export function displayNamesValueSpec(locales, options) {
   }
   // The lookup's case rules (see above), checked on variants of the codes.
   const swap = code => [...code].map(c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()).join('');
-  for (const [code, name] of type === 'dateTimeField' ? [] : entries) {
+  for (const [code, name] of type === 'dateTimeField' || caseChecked.has(type) ? [] : entries) {
     for (const variant of new Set([code.toLowerCase(), code.toUpperCase(), swap(code)])) {
       if (variant === code) continue;
       const got = none.of(variant);
@@ -1033,6 +1046,7 @@ export function displayNamesValueSpec(locales, options) {
       if (got !== want) unsupported(`the name of ${JSON.stringify(variant)} is ${JSON.stringify(got)}, unlike that of ${JSON.stringify(code)}`);
     }
   }
+  if (entries.length) caseChecked.add(type);
   const text = ['D1', type, resolved.fallback, ...entries.map(entry => entry.join('\u0002')),
     ...[...unnamed].map(code => code + '\u0002\u0003')].join('\u0001');
   return { text, resolved };
