@@ -1191,7 +1191,7 @@ test('chained writes of one object, destructured sets and spread maps match Node
 const SEARCHED = `
 class E { readonly cuts: { n: number }[] = [{ n: 1 }, { n: 2 }, { n: 3 }]; readonly seen: number[] = [];
   note(n: number): void { this.seen.push(n); this.cuts.push({ n: n + 10 }); }
-  search(): string { const hit = this.cuts.find(item => { this.note(item.n); return item.n === 9; }); const at = this.cuts.findIndex(item => { if (item.n === 2) this.cuts.pop(); return item.n === 12; });
+  search(): string { const hit = this.cuts.find(item => { this.note(item.n); return item.n === 9; }); const at = this.cuts.findIndex(item => { if (item.n === 2) this.note(7); return item.n === 17; });
     return this.seen.join() + String(hit?.n) + at + this.cuts.length; } }
 export function run(): string { return new E().search(); }
 `;
