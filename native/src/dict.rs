@@ -99,6 +99,7 @@ pub mod __tsr_dict {
         }
     }
 
+    // @helper dict_group
     impl<E: Clone> Dict<Vec<E>> {
         pub fn push_group(&mut self, key: Vec<u16>, item: E) {
             assert!(
@@ -116,6 +117,8 @@ pub mod __tsr_dict {
         }
     }
 
+    // @end-helper
+    // @helper dict_group_opt
     impl<E: Clone> Dict<Option<Vec<E>>> {
         pub fn push_group_opt(&mut self, key: Vec<u16>, item: E) {
             assert!(
@@ -141,6 +144,7 @@ pub mod __tsr_dict {
             }
         }
     }
+    // @end-helper
 
     impl<T: Clone> Dict<T> {
 
@@ -187,7 +191,7 @@ pub mod __tsr_dict {
         }
 
         // @end-helper
-        // @helper dict_number
+        // @helper dict_number_get
         /// `dict[n]` of a number key: an array index is looked up as an integer; any other
         /// number reads the key `text(n)` (its `String(n)`).
         pub fn get_number(&self, key: f64, text: impl FnOnce(f64) -> Vec<u16>) -> Option<T> {
@@ -196,7 +200,8 @@ pub mod __tsr_dict {
                 None => self.get(&text(key)),
             }
         }
-
+        // @end-helper
+        // @helper dict_number_set
         /// `dict[n] = value` of a number key.
         pub fn set_number(&mut self, key: f64, value: T, text: impl FnOnce(f64) -> Vec<u16>) {
             match number_index(key) {

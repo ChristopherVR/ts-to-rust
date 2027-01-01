@@ -17,12 +17,16 @@
 //   const NONE = {};                    const NONE: Record<string, Style> = {};
 //   cache.get(sheet ? sheet.styles : NONE)
 //
+//   const out = []; out.push(name);     const out: string[] = []; out.push(name);
+//   let best; best = name;              let best: string | undefined; best = name;
+//
 // JavaScript throws a ReferenceError where a `const` is read that has no value yet, which stops
 // the compiled program (`!`); in one that catches errors the read is `late ?? early('sub')`, a
 // function that throws the same. JavaScript goes on with the `undefined` of the second form,
 // where the compiled program stops.
 import ts from 'typescript';
-import { rewriteEverydayForms } from './everyday-forms.mjs';
+import { rewriteEverydayForms, importedFrom } from './everyday-forms.mjs';
+import { nodesNamed } from './node-index.mjs';
 
 const K = ts.SyntaxKind;
 const FORMAT = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseSingleQuotesForStringLiteralType;
@@ -38,7 +42,7 @@ const isFunctionValue = node => ts.isArrowFunction(node) || ts.isFunctionExpress
 
 // Before object literals are written as classes (src/literal-classes.mjs), which follow the types.
 export const rewriteAssertedForms = (program, entry, host, errorsOf) =>
-  rewriteEverydayForms(program, entry, host, errorsOf, [assertedUndefined, returnedInterfaces, emptyPlaceholders]);
+  rewriteEverydayForms(program, entry, host, errorsOf, [evolvedTypes, assertedUndefined, returnedInterfaces, emptyPlaceholders]);
 // Of a program refused as written.
 export const rewriteLateLocals = (program, entry, host, errorsOf) => rewriteEverydayForms(program, entry, host, errorsOf, [lateLocals]);
 // An object whose own closures mention it (`const drawing = { parse: node => parseWith(node, drawing) }`)
@@ -50,6 +54,77 @@ const fresh = (file, name) => {
   while (file.identifiers?.has(name)) name += '_';
   return name;
 };
+// A local or module variable written without a type, whose type TypeScript takes from what the
+// program gives it later (`const out = []`, `let best`, `let match = null`): the type is written.
+function evolvedTypes(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || node.type || node.exclamationToken || !ts.isIdentifier(node.name)
+      || !ts.isVariableDeclarationList(node.parent) || ts.isForInStatement(node.parent.parent) || ts.isForOfStatement(node.parent.parent)) return;
+  const init = node.initializer && strip(node.initializer);
+  const isEmpty = value => ts.isArrayLiteralExpression(value) && !value.elements.length;
+  const isList = Boolean(init && isEmpty(init));
+  if (init && !isList && init.kind !== K.NullKeyword && !(ts.isIdentifier(init) && init.text === 'undefined')) return;
+  const file = node.getSourceFile();
+  if (ts.isSourceFileJS(file)) return;
+  const symbol = checker.getSymbolAtLocation(node.name);
+  const itemOf = type => checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : undefined;
+  const isAny = type => Boolean(type && type.flags & ts.TypeFlags.Any);
+  const own = checker.getTypeAtLocation(node.name);
+  if (!symbol || !isAny(isList ? itemOf(own) : own)) return;
+  // What is read of it, as TypeScript sees it there, and what it is given.
+  const read = [], given = [];
+  const give = value => given.push(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)));
+  for (const use of nodesNamed(file, [node.name.text])) {
+    if (use === node.name || !ts.isIdentifier(use) || checker.getSymbolAtLocation(use) !== symbol) continue;
+    const at = outermost(use), parent = at.parent;
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.left === at) {
+      if (!isList) give(parent.right);
+      else if (!isEmpty(strip(parent.right))) return;
+      continue;
+    }
+    if (isList) {
+      const access = parent.parent;
+      if (ts.isPropertyAccessExpression(parent) && ['push', 'unshift'].includes(parent.name.text) && ts.isCallExpression(access) && access.expression === parent) {
+        for (const value of access.arguments) {
+          if (!ts.isSpreadElement(value)) give(value);
+          else if (itemOf(checker.getTypeAtLocation(value.expression))) given.push(itemOf(checker.getTypeAtLocation(value.expression)));
+          else return;
+        }
+        continue;
+      }
+      if (ts.isElementAccessExpression(parent) && parent.expression === at && ts.isBinaryExpression(access)
+          && access.operatorToken.kind === K.EqualsToken && access.left === parent) {
+        give(access.right);
+        continue;
+      }
+    }
+    const type = checker.getTypeAtLocation(use);
+    const held = isList ? itemOf(type) : type;
+    // (`out.length = 0` and the like say nothing of the elements.)
+    if (isList && (!held || isAny(held))) {
+      if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') continue;
+      if (!held) return;
+    }
+    read.push(held);
+  }
+  const types = read.filter(type => !(type.flags & ts.TypeFlags.Never));
+  for (const type of given) if (!types.some(known => checker.isTypeAssignableTo(type, known))) types.push(type);
+  if (!types.length || !isList && types.some(isAny)) return;
+  if (init && !isList) types.push(checker.getTypeAtLocation(init));
+  const names = new Set();
+  for (const type of types) {
+    for (const part of type.isUnion() && !(type.flags & ts.TypeFlags.EnumLiteral) && !type.aliasSymbol
+      && type.types.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null))
+      ? [checker.getNonNullableType(type), ...type.types.filter(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null))] : [type]) {
+      names.add(checker.typeToString(part, node, FORMAT | ts.TypeFormatFlags.InTypeAlias));
+    }
+  }
+  names.delete('never');
+  // (Of `undefined` and `null`, those TypeScript widens to `any`.)
+  const text = importedFrom(file, [...names].map(name => names.size > 1 && /=>/u.test(name) ? `(${name})` : name).join(' | '));
+  if (!text || ['undefined', 'null'].includes(text)) return;
+  list.push({ start: node.name.end, end: node.name.end, text: `: ${isList ? `(${text})[]` : text}` });
+}
+
 // A module constant that stands for a missing dictionary, an empty object of no type of its own:
 // it is one of those it is chosen beside (the choice would have the type `{}`).
 function emptyPlaceholders(node, list, { checker }) {

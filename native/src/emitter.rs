@@ -3391,6 +3391,9 @@ impl<'m> Emitter<'m> {
                     .owned_value(value, scope)?
                     .expect(element, "dictionary value")?;
                 let name = self.emitted_name(name, scope);
+                if number.is_some() {
+                    self.require_helpers(&["dict_number_set"]);
+                }
                 let line = match number {
                     Some((_, text)) => format!("{name}.set_number({key}, {value}, {text});"),
                     None => format!("{name}.set({key}, {value});"),
@@ -4524,6 +4527,7 @@ impl<'m> Emitter<'m> {
             }
             CallbackOp::GroupByDict => {
                 needs(Scalar::Text)?;
+                self.require_helpers(&["dict_group"]);
                 let Some(dict_ty) = Scalar::dict(ty) else {
                     return invalid("Object.groupBy value type is unsupported");
                 };
@@ -4539,6 +4543,7 @@ impl<'m> Emitter<'m> {
             }
             CallbackOp::GroupByDictOpt => {
                 needs(Scalar::Text)?;
+                self.require_helpers(&["dict_group_opt"]);
                 let Some(opt_ty) = Scalar::optional(ty) else {
                     return invalid("Object.groupBy optional value type is unsupported");
                 };
@@ -9365,6 +9370,7 @@ impl<'m> Emitter<'m> {
                     unreachable!("matched a field read")
                 };
                 let (ty, rust) = if let Some((number, text)) = self.number_key(key, scope)? {
+                    self.require_helpers(&["dict_number_get"]);
                     // `this[i]`: the number is evaluated first, then looked up under the lock.
                     self.load_view(
                         target,
@@ -9391,7 +9397,10 @@ impl<'m> Emitter<'m> {
                     return invalid("keyed read requires a dictionary");
                 };
                 let read = match self.number_key(key, scope)? {
-                    Some((number, text)) => format!("{dict}.get_number({number}, {text})"),
+                    Some((number, text)) => {
+                        self.require_helpers(&["dict_number_get"]);
+                        format!("{dict}.get_number({number}, {text})")
+                    }
                     None => format!("{dict}.get({})", self.text_view(key, scope)?),
                 };
                 Self::lookup_result(value, read, *nullable)?

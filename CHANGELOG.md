@@ -1647,6 +1647,18 @@ Host APIs:
 - A `readonly T[] | undefined` tested with `Array.isArray`, which TypeScript narrows to `any[]`, keeps its
   element type in array methods and `for...of`.
 - `const { kind, value = '' } = color ?? {}` of an object that may be `undefined` or `null` converts.
+- `groups[key] = groups[key] || []`, `if (!groups[key]) groups[key] = []`, `n[key] = (n[key] || 0) + 1` and other tests and
+  fallbacks of an entry that is not there yet work whatever the type of the entry says: of a `Record` whose keys are a union
+  or a type parameter, and in programs without `noUncheckedIndexedAccess`. The Rust program stopped there before.
+- Variables of a script that only its top-level code uses are locals in Rust (`let mut count = 0;`) instead of statics behind a
+  lock. They take every form a function's locals do, such as `while ((match = words.exec(text)) !== null)`.
+- `const out = []`, `let best;` and `let match = null`, whose types TypeScript works out from the code after them, convert.
+- `Record<string, any>`, `{ [key: string]: any }` and `any[]` are dynamic values, as those of `unknown` are.
+- `...(test && { 'a:b': value })` and `...(test ? { 'a:b': value } : {})` in an object of no fixed shape take names that no Rust
+  field can have.
+- A variable declared without a value that a `try` block and its `catch` clause each assign gave Rust that did not compile.
+- Converting a large program takes less time: its names are looked up in one walk of the program, and what has to be shared is
+  found in fewer passes.
 
 ## 0.1.0
 

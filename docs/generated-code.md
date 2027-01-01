@@ -112,7 +112,7 @@ fn main() {
 - A top-level `await` that nothing settles ends the process with status 13, as Node.js does.
 - When an export is itself named `init`, the function is `init_modules()` (then `init_program()`).
 
-A program with no exports is a script: `init()` runs it.
+A program with no exports is a script: `init()` runs it. Variables that only its top-level code uses are plain locals there; one that a function, a class or an export also uses is a `static`.
 
 ## Module namespaces
 

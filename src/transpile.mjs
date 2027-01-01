@@ -86,6 +86,7 @@ import { createArrayConcat } from './array-concat.mjs';
 import { rewriteCastElements } from './cast-elements.mjs';
 import { rewriteDefinedCopies } from './defined-copies.mjs';
 import { rewriteTreeCopies } from './tree-copies.mjs';
+import { rewriteScriptLocals } from './script-locals.mjs';
 import { rewriteSingleOverloads } from './single-overloads.mjs';
 import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
@@ -97,7 +98,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN, readsMissing } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
-import { nodesOfKinds } from './node-index.mjs';
+import { nodesNamed, nodesOfKinds } from './node-index.mjs';
 import { createTupleArrays } from './tuple-arrays.mjs';
 import { attachComments, attachFiles, markSource, sameSource } from './comments.mjs';
 import { rewriteTupleForms } from './tuple-forms.mjs';
@@ -1048,76 +1049,97 @@ function analyzeProgram(input, project, options, types) {
       throw error;
     }
   };
-  checkWhole(program);
-  let first;
-  try {
+  const finish = () => {
+    checkWhole(program);
+    let first;
     try {
-      first = convert(source, program);
+      try {
+        first = convert(source, program);
+      } catch (error) {
+        if (error !== REDUCED) throw error;
+        unproven = false;
+        first = convert(source, program);
+      }
+      if (!narrowed) return first;
     } catch (error) {
-      if (error !== REDUCED) throw error;
-      unproven = false;
-      first = convert(source, program);
-    }
-    if (!narrowed) return first;
-  } catch (error) {
-    if (first) throw error;
-    // No other way to write the program gives it the code of a package, or runs its code at another time.
-    if (error?.unlinked || error?.settled) throw error;
-    // Functions used before they are declared (src/early-functions.mjs), tests of whether a function
-    // returned a promise (src/direct-results.mjs), and locals that closures
-    // mention before they have a value (src/late-forms.mjs).
-    const early = rewriteEarlyFunctions(program, source, host, errorsOf);
-    const placed = early ?? program;
-    const awaited = rewriteDirectResults(placed, placed.getSourceFile(input), host, errorsOf) ?? placed;
-    const late = rewriteLateLocals(awaited, awaited.getSourceFile(input), host, errorsOf)
-      ?? (awaited === program ? undefined : awaited);
-    if (late) {
-      unproven = false;
-      try {
-        return convert(late.getSourceFile(input), late);
-      } catch (failure) {
-        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('late locals: ' + failure.message);
-        // (What these forms solved is not why the program is refused.)
-        error = failure;
+      if (first) throw error;
+      // No other way to write the program gives it the code of a package, or runs its code at another time.
+      if (error?.unlinked || error?.settled) throw error;
+      // Functions used before they are declared (src/early-functions.mjs), tests of whether a function
+      // returned a promise (src/direct-results.mjs), and locals that closures
+      // mention before they have a value (src/late-forms.mjs).
+      const early = rewriteEarlyFunctions(program, source, host, errorsOf);
+      const placed = early ?? program;
+      const awaited = rewriteDirectResults(placed, placed.getSourceFile(input), host, errorsOf) ?? placed;
+      const late = rewriteLateLocals(awaited, awaited.getSourceFile(input), host, errorsOf)
+        ?? (awaited === program ? undefined : awaited);
+      if (late) {
+        unproven = false;
+        try {
+          return convert(late.getSourceFile(input), late);
+        } catch (failure) {
+          if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('late locals: ' + failure.message);
+          // (What these forms solved is not why the program is refused.)
+          error = failure;
+        }
+        program = late;
+        source = program.getSourceFile(input);
       }
-      program = late;
-      source = program.getSourceFile(input);
-    }
-    // Implementations of one overload, with its types (src/single-overloads.mjs).
-    const single = rewriteSingleOverloads(program, source, host, errorsOf);
-    if (single) {
-      unproven = false;
-      try {
-        return convert(single.getSourceFile(input), single);
-      } catch (failure) {
-        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('single overloads: ' + failure.message);
+      // Implementations of one overload, with its types (src/single-overloads.mjs).
+      const single = rewriteSingleOverloads(program, source, host, errorsOf);
+      if (single) {
+        unproven = false;
+        try {
+          return convert(single.getSourceFile(input), single);
+        } catch (failure) {
+          if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('single overloads: ' + failure.message);
+        }
+        program = single;
+        source = program.getSourceFile(input);
       }
-      program = single;
-      source = program.getSourceFile(input);
-    }
-    // Generic functions and classes written out for the types they are used with (src/specialize.mjs).
-    for (const keys of [false, true]) {
-      let specialized = specializeGenerics(program, source, host, errorsOf, keys, classNames);
-      if (!specialized) continue;
-      specialized = rewriteEverydayForms(specialized, specialized.getSourceFile(input), host, errorsOf, SPECIALIZED_FORMS) ?? specialized;
-      unproven = false;
-      try {
-        return convert(specialized.getSourceFile(input), specialized);
-      } catch (failure) {
-        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('specialized: ' + failure.message);
+      // Generic functions and classes written out for the types they are used with (src/specialize.mjs).
+      for (const keys of [false, true]) {
+        let specialized = specializeGenerics(program, source, host, errorsOf, keys, classNames);
+        if (!specialized) continue;
+        specialized = rewriteEverydayForms(specialized, specialized.getSourceFile(input), host, errorsOf, SPECIALIZED_FORMS) ?? specialized;
+        unproven = false;
+        try {
+          return convert(specialized.getSourceFile(input), specialized);
+        } catch (failure) {
+          if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('specialized: ' + failure.message);
+        }
       }
+      throw error;
     }
-    throw error;
+    // (Written out for all the keys its arguments have, such a function meets no other.)
+    const specialized = specializeGenerics(program, source, host, errorsOf, false, classNames);
+    if (!specialized) return first;
+    try {
+      return convert(specialized.getSourceFile(input), specialized);
+    } catch (failure) {
+      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('specialized: ' + failure.message);
+      return first;
+    }
+  };
+  // Variables only the top-level code uses are its locals (src/script-locals.mjs).
+  const scripted = rewriteScriptLocals(program, source, host, errorsOf);
+  if (scripted) {
+    const written = [program, source, host];
+    follow({ program: scripted, host });
+    try {
+      return finish();
+    } catch (error) {
+      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('script locals: ' + error.message);
+      if (error?.unlinked) throw error;
+    }
+    // (Nothing that was learned holds for the program as it was written.)
+    [program, source, host] = written;
+    unproven = claims = stops = narrowed = false;
+    whole = true;
+    learned.clear();
+    for (const gaps of [allGaps, someGaps]) [gaps.flags, gaps.problems] = [new Map(), new Set()];
   }
-  // (Written out for all the keys its arguments have, such a function meets no other.)
-  const specialized = specializeGenerics(program, source, host, errorsOf, false, classNames);
-  if (!specialized) return first;
-  try {
-    return convert(specialized.getSourceFile(input), specialized);
-  } catch (failure) {
-    if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('specialized: ' + failure.message);
-    return first;
-  }
+  return finish();
 }
 
 // Whether a module only declares, imports and re-exports types: every top-level statement is a
@@ -1737,7 +1759,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     instantiate: (type, map) => instantiateType(checker, type, map) });
   const held = createHeldTypes({ types: heldTypes, erased: generics, closed: type => typeSubst.size ? instanceType(type) : undefined });
   // Dynamically typed values (src/dynamic.mjs).
-  const dynamic = createDynamic({ checker, held, fail, expression: (node, locals) => expression(node, locals),
+  const dynamic = createDynamic({ checker, held, fail, expression: (node, locals) => expression(node, locals), condition: (node, locals) => condition(node, locals),
     reasonView, reasonTest: (right, reason, locals) => reasonTest(right, reason, locals),
     narrowedReason: (value, node) => narrowedReason(value, node),
     boxedError: (value, node) => boxedError(value, node),
@@ -4321,6 +4343,34 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
   }
 
+  // Whether an expression reads an entry of an array or dictionary by a key that may not be there.
+  function mayMiss(node) {
+    const read = stripAssertions(node);
+    if (!ts.isElementAccessExpression(read) && !ts.isPropertyAccessExpression(read)) return false;
+    const held = unshared(valueType(checker.getNonNullableType(typeAt(read.expression))) ?? '');
+    return Boolean(dictOf(held) || ts.isElementAccessExpression(read) && elementOf(held) && !tupleElement(read));
+  }
+
+  // Whether the operation an entry is read for tells a missing one apart: a test, a fallback, text.
+  function handlesMissing(node) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+    const parent = use.parent;
+    if (ts.isBinaryExpression(parent)) {
+      const op = parent.operatorToken.kind;
+      if ((op === K.QuestionQuestionToken || op === K.BarBarToken) && parent.left === use) return true;
+      if ((strictEquality.has(op) || op === K.EqualsEqualsToken || op === K.ExclamationEqualsToken)
+          && isUndefined(parent.left === use ? parent.right : parent.left)) return true;
+    }
+    if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
+        && ['String', 'Boolean'].includes(parent.expression.text) && builtin(parent.expression)) return true;
+    return Boolean(ts.isTemplateSpan(parent) || ts.isTypeOfExpression(parent)
+      || ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken
+      || parent.condition === use
+      || parent.expression === use && (parent.questionDotToken || ts.isIfStatement(parent)
+        || ts.isWhileStatement(parent) || ts.isDoStatement(parent)));
+  }
+
   // For an open index signature, a non-optional checked type proves presence only
   // when unchecked reads would otherwise include undefined. A literal-keyed record
   // always has each required key, independently of that option.
@@ -4338,24 +4388,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       // TypeScript can retain a write's narrowing even after delete. Keep the
       // runtime presence check where the operation explicitly handles undefined.
-      let use = node;
-      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
-      const parent = use.parent;
-      if (ts.isBinaryExpression(parent)) {
-        const op = parent.operatorToken.kind;
-        if (op === K.QuestionQuestionToken && parent.left === use) return read;
-        if ((strictEquality.has(op) || op === K.EqualsEqualsToken || op === K.ExclamationEqualsToken)
-            && isUndefined(parent.left === use ? parent.right : parent.left)) return read;
-      }
-      if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
-          && ['String', 'Boolean'].includes(parent.expression.text) && builtin(parent.expression)) return read;
-      if (ts.isTemplateSpan(parent) || ts.isTypeOfExpression(parent)
-          || ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken
-          || parent.condition === use
-          || parent.expression === use && (parent.questionDotToken || ts.isIfStatement(parent)
-            || ts.isWhileStatement(parent) || ts.isDoStatement(parent))) return read;
-      return narrowRead(read, node);
+      return handlesMissing(node) ? read : narrowRead(read, node);
     }
+    // (`{} as Record<Key, T[]>` has no key yet, whatever its type says: `if (!groups[key]) groups[key] = []`.)
+    if (handlesMissing(node)) return read;
     const defined = definedOf(read.type);
     if (!defined || read.type === dictOf(valueType(type) ?? '')
         || mayBeEmpty(checker.getTypeAtLocation(node))) return read;
@@ -24324,9 +24360,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           && !(node.name.text === 'cause' && errorInstance(node.expression, 'cause'))
           && memberAt(node)?.kind === 'method') return { type: 'bool', ir: TRUE };
       const type = valueType(checker.getTypeAtLocation(node));
-      if (type && hasFn(type) && !definedOf(type)) return { type: 'bool', ir: TRUE };
+      // (An entry may be missing, whatever its type says: `if (!groups[key]) groups[key] = []`.)
+      const entry = mayMiss(node);
+      if (type && hasFn(type) && !definedOf(type) && !entry) return { type: 'bool', ir: TRUE };
       // Objects (class instances, records and collections) are always truthy.
-      if (type && (classOf(type) || recordOf(type) || elementOf(type) || dictOf(type))) return { type: 'bool', ir: TRUE };
+      if (type && !entry && (classOf(type) || recordOf(type) || elementOf(type) || dictOf(type))) return { type: 'bool', ir: TRUE };
       if (type === 'unit' || type === 'nullunit') return { type: 'bool', ir: FALSE };
     }
     const reads = (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !testedReads.has(node) && splitRead(node);
@@ -26265,6 +26303,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         // value whole (see collectionAssignment).
         if (type && isCollection(type) && !definedOf(type) && type !== 'bytes' && !isCell(checker.getSymbolAtLocation(decl.name))) {
           const local = bindLocal(decl.name, { type, mutable: true, reassignable: true }, locals);
+          if (elementOf(type) && assignedInTry(decl)) {
+            return [{ kind: 'let', name: local.name, type, mutable: true, value: { kind: 'arrayliteral', type, items: [] }, placeholder: true }];
+          }
           return [{ kind: 'declare', name: local.name, type }];
         }
         if (!type || isCollection(type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
@@ -26273,8 +26314,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         // `let x!: T` of a number, string or boolean in a lowered JavaScript package: assigned
         // before every read (the package lowering proved it), so it starts with a placeholder no
         // read observes. (Written in TypeScript, the assertion is not trusted.)
-        const placeholder = decl.exclamationToken && originOf(decl.getSourceFile(), decl.getStart()) && { f64: { kind: 'literal', type: 'f64', value: '0' },
-          text: { kind: 'textliteral', units: [] }, bool: { kind: 'literal', type: 'bool', value: 'false' } }[type];
+        // (Nor does one of a value that a `try` block and its `catch` clause each assign, which Rust does not follow.)
+        const placeholder = (decl.exclamationToken && originOf(decl.getSourceFile(), decl.getStart()) || assignedInTry(decl)) && (zeros =>
+          zeros[type] ?? (member => member && coerce({ type: member, ir: zeros[member] }, type, decl))(unionOf(type)?.find(member => zeros[member])))({ f64: { kind: 'literal', type: 'f64', value: '0' },
+          text: { kind: 'textliteral', units: [] }, bool: { kind: 'literal', type: 'bool', value: 'false' },
+          date: { kind: 'datecall', op: 'newtime', args: [numberIr('f64', '0')] } });
         if (isCell(checker.getSymbolAtLocation(decl.name)) && placeholder && cellable(type)) {
           const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
           return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false, value: { kind: 'cellnew', value: placeholder } }];
@@ -26295,6 +26339,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           const changes = reassigned(decl.name);
           const local = bindLocal(decl.name, { type, mutable: changes }, locals);
           return [{ kind: 'let', name: local.name, type, mutable: changes, value: { kind: 'undefined', type } }];
+        }
+        if (assignedInTry(decl) && (recordOf(type) || classOf(type) || handleOf(type)) && optionalOf(type) && !mayBeEmpty(checked)) {
+          const local = bindLocal(decl.name, { type: optionalOf(type), mutable: true }, locals);
+          return [{ kind: 'let', name: local.name, type: optionalOf(type), mutable: true, value: { kind: 'undefined', type: optionalOf(type) } }];
         }
         const local = bindLocal(decl.name, { type, mutable: true }, locals);
         if (mayBeEmpty(checked)) fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
@@ -36531,6 +36579,27 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         }
       }
     });
+  }
+
+  // Whether a `try` statement assigns a variable declared outside it.
+  function assignedInTry(decl) {
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    return nodesNamed(decl.getSourceFile(), [decl.name.text]).some(use => {
+      if (use === decl.name || checker.getSymbolAtLocation(use) !== symbol || !assignmentTarget(use)) return false;
+      for (let node = use.parent; node && !ts.isFunctionLike(node); node = node.parent) {
+        if (ts.isTryStatement(node)) return node.pos > decl.pos;
+      }
+      return false;
+    });
+  }
+  // Whether a name is what an assignment gives a value (also in a pattern).
+  function assignmentTarget(node) {
+    for (let at = node, { parent } = node; parent; at = parent, { parent } = parent) {
+      if (ts.isBinaryExpression(parent)) return parent.left === at && ts.isAssignmentOperator(parent.operatorToken.kind);
+      if (!(ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isSpreadElement(parent)
+          || ts.isSpreadAssignment(parent) || ts.isShorthandPropertyAssignment(parent) || ts.isPropertyAssignment(parent) && parent.initializer === at)) return false;
+    }
+    return false;
   }
 
   // The value a field holds from the object's creation until the constructor assigns it, when

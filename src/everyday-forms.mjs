@@ -103,6 +103,12 @@ export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FOR
   return current;
 }
 
+// The text of a type, the files it imports from named as the file it is written in names them.
+export const importedFrom = (file, text) => text.replace(/import\("([^"]+)"\)/gu, (_, path) => {
+  const from = /^(?:[a-z]:)?\//iu.test(path) ? relative(dirname(resolve(file.fileName)), resolve(path)).replace(/\\/gu, '/') + '.js' : path;
+  return `import(${JSON.stringify(from === path || from.startsWith('.') ? from : './' + from)})`;
+});
+
 // The library collection (`Map`, `Set`) a type is, or undefined.
 function collectionOf(type, { isLibrary }) {
   const name = type?.symbol?.name;
@@ -224,10 +230,7 @@ function listedProperties(node, list, { checker, isLibrary, exact }) {
     }
   }
   if (!names.size) return;
-  const element = `(${[...names].join(' | ')})`.replace(/import\("([^"]+)"\)/gu, (_, path) => {
-    const from = /^(?:[a-z]:)?\//iu.test(path) ? relative(dirname(resolve(node.getSourceFile().fileName)), resolve(path)).replace(/\\/gu, '/') + '.js' : path;
-    return `import(${JSON.stringify(from === path || from.startsWith('.') ? from : './' + from)})`;
-  });
+  const element = importedFrom(node.getSourceFile(), `(${[...names].join(' | ')})`);
   list.push({ start: node.getStart(), end: node.getStart(), text: '(' },
     { start: node.end, end: node.end, text: ` as ${node.expression.name.text === 'values' ? element : `[string, ${element}]`}[])` });
 }

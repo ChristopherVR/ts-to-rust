@@ -146,19 +146,25 @@ export function createDynamic(ctx) {
         && type.types.some(part => checker.getIndexInfosOfType(part).length && isDynamic(part, depth + 1));
     }
     if (!(type.flags & F.Object)) return false;
-    if (checker.isArrayType(type)) return isDynamic(checker.getTypeArguments(type)[0], depth + 1);
+    if (checker.isArrayType(type)) {
+      const [element] = checker.getTypeArguments(type);
+      // (Written `any[]`. What TypeScript has yet to find the elements of, `const out = []`, is another any.)
+      return element === checker.getAnyType() || isDynamic(element, depth + 1);
+    }
     // `{}` without a declaration: what TypeScript narrows `unknown` to once it is neither
     // `undefined` nor `null` (an annotation or an object literal `{}` has a symbol).
     if (!type.symbol && !type.aliasSymbol && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
         && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length) return true;
     if (checker.isTupleType(type)) return false;
     const indexes = checker.getIndexInfosOfType(type);
+    // (`Record<string, any>` holds values of any type, as `Record<string, unknown>` does.)
+    const dynamicValues = index => Boolean(index.type.flags & F.Any) || isDynamic(index.type, depth + 1);
     if (!type.getCallSignatures().length && !type.getConstructSignatures().length && openObject(type, indexes)
-        && indexes.some(index => index.keyType.flags & F.String && isDynamic(index.type, depth + 1))) return true;
+        && indexes.some(index => index.keyType.flags & F.String && dynamicValues(index))) return true;
     if (indexes.some(index => index.keyType.flags & (F.String | F.Number))
         && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
         && !type.getConstructSignatures().length) {
-      return indexes.every(index => index.keyType.flags & (F.String | F.Number | F.ESSymbol) && isDynamic(index.type, depth + 1));
+      return indexes.every(index => index.keyType.flags & (F.String | F.Number | F.ESSymbol) && dynamicValues(index));
     }
     return false;
   }
@@ -439,11 +445,25 @@ export function createDynamic(ctx) {
     return dynamicOf(node, locals);
   }
 
+  // What `...(test && { key: value })` or `...(test ? { a } : { b })` adds to a dynamic object: the
+  // literal chosen, or nothing (a falsy value has no properties to copy).
+  function spreadSource(node, locals) {
+    node = ctx.stripParens(node);
+    const and = ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken;
+    if (!and && !ts.isConditionalExpression(node)) return dataReason(node, locals);
+    const arms = (and ? [node.right] : [node.whenTrue, node.whenFalse]).map(ctx.stripParens);
+    const given = arm => ts.isObjectLiteralExpression(arm) || ts.isIdentifier(arm) && arm.text === 'undefined';
+    if (!arms.every(given) || !arms.some(ts.isObjectLiteralExpression)) return dataReason(node, locals);
+    const test = ctx.condition(and ? node.left : node.condition, locals).ir;
+    if (test.kind === 'literal') return dataReason(node, locals);
+    return { type: DYN, ir: condIr(test, dataReason(arms[0], locals).ir, and ? dyn('undefined') : dataReason(arms[1], locals).ir) };
+  }
+
   function objectLiteral(node, locals, reason = false) {
     const args = [];
     for (const property of node.properties) {
       if (ts.isSpreadAssignment(property)) {
-        args.push(dyn('spread', [dataReason(property.expression, locals).ir]));
+        args.push(dyn('spread', [spreadSource(property.expression, locals).ir]));
       } else if (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) {
         let key;
         const name = property.name;
