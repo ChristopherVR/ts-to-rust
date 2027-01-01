@@ -1201,6 +1201,34 @@ test('a function that the code an import() loads only makes may use state of ano
   'sum.ts': SUM, 'methods.ts': METHODS + "export const FIRST = [...METHODS.keys()].join('');\n",
 }, ['run'], ['run: 21/Bxy43ab']));
 
+// A class with a private member is what it says: a class that only names its methods alike is not run.
+const NOISY = "export class Noisy { put(text: string): string { console.log(text); return text; } }\n";
+const glyph = hidden => `export class Glyph { ${hidden} lines: string[] = []; put(text: string): string { this.lines.push(text); return this.lines.join('-'); } }\n`;
+const SAYS = `
+export const started = Date.now();
+export async function run(): Promise<string> {
+  const { TABLE, say } = await import('./table.js');
+  return TABLE.join() + (started < 0 ? say('!') : '');
+}
+`;
+const tableOf = (type, made) => "import { Glyph } from './glyph.js';\nimport { Noisy } from './noisy.js';\n"
+  + `const build = (glyph: ${type}, text: string): string => glyph.put(text) + glyph.put(text);\n`
+  + `export const TABLE = ['a', 'b'].map(text => build(${made}, text));\n`
+  + 'export function say(text: string): string { return new Noisy().put(text) + new Glyph().put(text); }\n';
+test('the code an import() loads runs the methods of the classes it names alone', t => traces(t, SAYS, {
+  'noisy.ts': NOISY, 'glyph.ts': glyph('private'), 'table.ts': tableOf('Glyph', 'new Glyph()'),
+}, ['run'], ['run: aa-a,bb-b']));
+test('the code an import() loads may run the methods of any class that fits', t => rejects(t, [
+  ['a class that fits', SAYS, /does something the outside can see/u, { 'noisy.ts': NOISY, 'glyph.ts': glyph('private'),
+    'table.ts': tableOf('{ put(text: string): string }', 'new Noisy()') }],
+  ['a class extending it', SAYS, /does something the outside can see/u, {
+    'noisy.ts': "import { Glyph } from './glyph.js';\nexport class Noisy extends Glyph { override put(text: string): string { console.log(text); return super.put(text); } }\n",
+    'glyph.ts': glyph('private'), 'table.ts': tableOf('Glyph', 'new Noisy()') }],
+  ['a class that fits one without private members', SAYS, /does something the outside can see/u, {
+    'noisy.ts': "export class Noisy { lines: string[] = []; put(text: string): string { console.log(text); return text; } }\n",
+    'glyph.ts': glyph(''), 'table.ts': tableOf('Glyph', 'new Noisy()') }],
+]));
+
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
 test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
   ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],

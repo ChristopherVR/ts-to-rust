@@ -119,6 +119,48 @@ export function createLoadEffects({ checker, modules, canonical }) {
     return members.get(name) ?? [];
   }
 
+  // The classes whose objects a member declared by a class can be read from, where only that class and
+  // those extending it can be meant: TypeScript takes no other object for one of a class with a private or
+  // protected member, and `this` is one of its own. Undefined where any object may be.
+  let extending;
+  const holders = new Map();
+  function holdersOf(declaration, node) {
+    const owner = declaration.parent;
+    if (!ts.isClassLike(owner) || isStatic(declaration)) return undefined;
+    const own = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node && node.parent.expression.kind === K.ThisKeyword;
+    if (!own && !nominal(owner)) return undefined;
+    if (!extending) {
+      extending = new Map();
+      for (const module of modules.keys()) {
+        (function scan(at) {
+          if (ts.isClassLike(at)) for (const base of basesOf(at)) extending.set(base, [...extending.get(base) ?? [], at]);
+          ts.forEachChild(at, scan);
+        })(module);
+      }
+    }
+    // (A class extending what an expression gives may extend any.)
+    if (extending.has(undefined)) return undefined;
+    if (!holders.has(owner)) {
+      const found = new Set([owner]);
+      for (const one of found) for (const next of extending.get(one) ?? []) found.add(next);
+      holders.set(owner, found);
+    }
+    return holders.get(owner);
+  }
+  function basesOf(node) {
+    const clause = node.heritageClauses?.find(({ token }) => token === K.ExtendsKeyword);
+    if (!clause) return [];
+    const symbol = canonical(checker.getSymbolAtLocation(clause.types[0].expression));
+    const classes = symbol?.declarations?.filter(ts.isClassLike) ?? [];
+    // (One of the language or of a package's declarations has no code here.)
+    return classes.length ? classes : symbol?.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile) ? [] : [undefined];
+  }
+  const nominal = (node, seen = new Set()) => !seen.has(node) && Boolean(seen.add(node)) && (node.members.some(member =>
+    !isStatic(member) && (member.name && ts.isPrivateIdentifier(member.name)
+      || ts.getCombinedModifierFlags(member) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))
+    || ts.isConstructorDeclaration(member) && member.parameters.some(parameter => ts.getCombinedModifierFlags(parameter) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)))
+    || basesOf(node).some(base => base && nominal(base, seen)));
+
   // What running `root` may reach: `references` (declaration -> 'write', 'maybe', 'call',
   // 'read' or 'copy') and `asynchronous`, the first async function it may run.
   // `inspect`, if given, sees every node the walk visits. `made`, if given (`madeFunctions()`),
@@ -164,6 +206,9 @@ export function createLoadEffects({ checker, modules, canonical }) {
     }
     return { references, asynchronous };
   }
+
+  const numbers = new Map();
+  const classNumber = node => numbers.get(node) ?? numbers.set(node, numbers.size).get(node);
 
   function noteIn(references, declaration, kind) {
     if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
@@ -254,8 +299,10 @@ export function createLoadEffects({ checker, modules, canonical }) {
         if (name !== undefined && name !== false) {
           // (A table of data names the same few properties in every row.)
           const calls = called && mayBeCalled(node);
-          enter(`${calls ? 'call' : 'read'} ${name}`, part => within(part, () => {
+          const among = holdersOf(declaration, node);
+          enter(`${calls ? 'call' : 'read'} ${name}${among ? ' of ' + classNumber(declaration.parent) : ''}`, part => within(part, () => {
             for (const member of membersNamed(name)) {
+              if (among && !among.has(member.parent)) continue;
               if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) run(member);
               else if (calls) call(member);
             }

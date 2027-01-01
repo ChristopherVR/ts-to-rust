@@ -5763,6 +5763,38 @@ function createLoadEffects({ checker, modules, canonical }) {
     }
     return members2.get(name) ?? [];
   }
+  let extending;
+  const holders = /* @__PURE__ */ new Map();
+  function holdersOf(declaration, node) {
+    const owner = declaration.parent;
+    if (!typescript_default.isClassLike(owner) || isStatic(declaration)) return void 0;
+    const own = typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node && node.parent.expression.kind === K8.ThisKeyword;
+    if (!own && !nominal(owner)) return void 0;
+    if (!extending) {
+      extending = /* @__PURE__ */ new Map();
+      for (const module of modules.keys()) {
+        (function scan(at) {
+          if (typescript_default.isClassLike(at)) for (const base of basesOf(at)) extending.set(base, [...extending.get(base) ?? [], at]);
+          typescript_default.forEachChild(at, scan);
+        })(module);
+      }
+    }
+    if (extending.has(void 0)) return void 0;
+    if (!holders.has(owner)) {
+      const found = /* @__PURE__ */ new Set([owner]);
+      for (const one of found) for (const next of extending.get(one) ?? []) found.add(next);
+      holders.set(owner, found);
+    }
+    return holders.get(owner);
+  }
+  function basesOf(node) {
+    const clause = node.heritageClauses?.find(({ token }) => token === K8.ExtendsKeyword);
+    if (!clause) return [];
+    const symbol = canonical(checker.getSymbolAtLocation(clause.types[0].expression));
+    const classes = symbol?.declarations?.filter(typescript_default.isClassLike) ?? [];
+    return classes.length ? classes : symbol?.declarations?.every((declaration) => declaration.getSourceFile().isDeclarationFile) ? [] : [void 0];
+  }
+  const nominal = (node, seen = /* @__PURE__ */ new Set()) => !seen.has(node) && Boolean(seen.add(node)) && (node.members.some((member) => !isStatic(member) && (member.name && typescript_default.isPrivateIdentifier(member.name) || typescript_default.getCombinedModifierFlags(member) & (typescript_default.ModifierFlags.Private | typescript_default.ModifierFlags.Protected)) || typescript_default.isConstructorDeclaration(member) && member.parameters.some((parameter) => typescript_default.getCombinedModifierFlags(parameter) & (typescript_default.ModifierFlags.Private | typescript_default.ModifierFlags.Protected))) || basesOf(node).some((base) => base && nominal(base, seen)));
   function reach(root2, inspect, made2, seen) {
     if (!inspect && !made2) return reachOf(root2);
     const found = { references: /* @__PURE__ */ new Map() };
@@ -5799,6 +5831,8 @@ function createLoadEffects({ checker, modules, canonical }) {
     }
     return { references, asynchronous };
   }
+  const numbers = /* @__PURE__ */ new Map();
+  const classNumber = (node) => numbers.get(node) ?? numbers.set(node, numbers.size).get(node);
   function noteIn(references, declaration, kind) {
     if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
   }
@@ -5874,8 +5908,10 @@ function createLoadEffects({ checker, modules, canonical }) {
         const name = (typescript_default.isClassElement(declaration) || typescript_default.isTypeElement(declaration) || typescript_default.isObjectLiteralElementLike(declaration)) && memberName(declaration);
         if (name !== void 0 && name !== false) {
           const calls = called && mayBeCalled(node);
-          enter(`${calls ? "call" : "read"} ${name}`, (part) => within3(part, () => {
+          const among = holdersOf(declaration, node);
+          enter(`${calls ? "call" : "read"} ${name}${among ? " of " + classNumber(declaration.parent) : ""}`, (part) => within3(part, () => {
             for (const member of membersNamed(name)) {
+              if (among && !among.has(member.parent)) continue;
               if (typescript_default.isGetAccessorDeclaration(member) || typescript_default.isSetAccessorDeclaration(member)) run(member);
               else if (calls) call(member);
             }
