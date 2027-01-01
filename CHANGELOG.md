@@ -32,6 +32,21 @@ release workflow uses it as the GitHub release notes.
     another that calls it. One that has to differ keeps the names of the parameters.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), the runtime's common types are imported
     (`Error`, `Date`, `Map`), numbers are `3.0`, and lints the program's shapes would raise are allowed once for the file.
+- Converting is faster in two cases that took minutes: `Intl.NumberFormat` with a locale and a currency both chosen when the
+  program runs (2 minutes the first time, now 80 seconds, and 3 seconds from then on: what Node.js's locale data gives is kept
+  for the next run), and long `else if` ladders (a thousand of them took 2 minutes, now 30 seconds).
+- Code written before TypeScript had `unknown` converts much more often:
+  - Functions held by `any` values are called, as are methods of objects of classes (`const store: any = new Store();
+    store.get('a')`), with Node.js's `TypeError` where there is none. See
+    [Calling what a value holds](docs/language/dynamic-values.md#calling-what-a-value-holds).
+  - Variables of type `any` at module level, `let x: any` without a value, `any` keys (`row[key]`), and Dates in `any` values
+    (`row.when.getTime()`).
+  - `(...args: any[]) => void` as the type of fields, parameters and lists, the type `Function`, callbacks with an optional
+    `any` parameter, and wrappers such as `debounce(fn)` and `once(fn)`, which are written out for the function they are given.
+  - `rows.reduce((groups: any, row) => ..., {})`, `(groups[key] = groups[key] || []).push(row)`, lists of several types that
+    start empty, and the `this` argument of `map` and `forEach`.
+  - `Object.assign({}, a, b)` used as a value.
+  - `console.log(list, change(list))`, where a later argument changes what an earlier one shows.
 - `JSON.stringify({ r, limit })` and other objects that become dynamic values can name constants, state and data of the module
   in short form.
 - `fflate` from npm converts with `--compile-package fflate` where a program makes ZIP files from one flat dictionary

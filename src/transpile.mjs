@@ -51,7 +51,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, refusesHoles, rewriteIndexWrites } from './index-writes.mjs';
-import { rewriteEverydayForms, SPECIALIZED_FORMS } from './everyday-forms.mjs';
+import { rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { rewriteAssertedForms, rewriteLateLocals, rewriteSelfReferences } from './late-forms.mjs';
@@ -1006,6 +1006,9 @@ function analyzeProgram(input, project, options, types) {
       // (The caller converts what is left, as this call keeps the program it was given.)
       if (reduce()) throw REDUCED;
       if (error?.unlinked || error?.settled) throw error;
+      // Objects the console shows after a later argument may have changed them.
+      const shown = (error?.shownArguments || /read it in a separate statement/u.test(error.message)) && rewriteEverydayForms(program, source, host, errorsOf, SHOWN_FORMS);
+      if (shown) return convert(shown.getSourceFile(input), shown);
       // Element writes at an index not shown to be an array index are written with a test first
       // (src/index-writes.mjs), only for a program that is refused for one.
       const guarded = liftsIndexRefusal(error) && rewriteIndexWrites(program, source, host, errorsOf);
@@ -1740,7 +1743,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     toText: (value, node) => toText(value, node),
     byteLengthIr, numericTyped, bigTyped, numericUnionElements, elementOf, nullishOf, changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
-    isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
+    isPure: node => isPure(node), changesNothing: node => changesNothing(node), declaresMember: (...names) => declaresMember(...names), insideCaughtBlock: node => insideCaughtBlock(node),
     assignedIn: (symbol, root) => assignedIn(symbol, root),
     staticDecoder: node => staticDecoder(node),
     staticDecoderFacts: node => decoderFacts.get(staticDecoder(node)),
@@ -1783,7 +1786,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (local.caught) return shorthandReason(property, local);
       return { type: local.type, ir: localRead(local) };
     },
-    nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf, funcOf,
+    nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf, funcOf, declaresMember: name => declaresMember(name),
     emptyTypeAt: node => emptyTypeAt(node), nullEmpty: (type, declared) => widening.nullEmpty(type, declared), calledObject: node => calledObject(node),
     ownedFunction: (value, node) => ({ type: toFunc(value.type), ir: ownedFunction(value, toFunc(value.type), node) }),
     shapeOf: (type, irType, node) => dynamicShape(type, irType, node), claim: (value, target, node, declared) => widening.claim(value, target, node, declared),
@@ -1805,6 +1808,148 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     jsonWriter: (value, shape) => jsonWriter(value, shape), builtin: node => builtin(node),
     valueType: type => safeValueType(type), expression: (node, locals) => expression(node, locals),
     emitFunction: (name, params, result, body) => emitFunction(name, params, result, body) });
+  // The names of the members the program declares: of its classes, objects and accessors.
+  let members;
+  function declaresMember(...names) {
+    if (!members) {
+      members = new Set();
+      const scan = node => {
+        const name = (ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isAccessor(node)
+          || ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && node.name
+          || ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+            && ts.isPropertyAccessExpression(stripParens(node.left)) && stripParens(node.left).name;
+        if (name) {
+          members.add(ts.isComputedPropertyName(name)
+            ? ts.isStringLiteralLike(name.expression) ? name.expression.text : name.expression.getText() : name.text);
+        }
+        ts.forEachChild(node, scan);
+      };
+      for (const file of modules.keys()) scan(file);
+    }
+    return names.some(name => members.has(name));
+  }
+  // A function that calls a function of the type with the elements of an array of dynamic
+  // values, each read as the type of its parameter, and gives what it returns as a dynamic value.
+  const callers = new Map();
+  function dynamicCaller(type, host) {
+    if (callers.has(type)) return callers.get(type);
+    const { params, result } = funcOf(type);
+    const last = params.at(-1);
+    // (Functions with a rest parameter of numbers and those taking an array of them have one type.)
+    const rests = new Set(host.tsTypes.map(tsType => tsType?.getCallSignatures().length ? restSignature(tsType, host.node) : undefined));
+    const rest = elementOf(last ?? '') === DYN || rests.has(true);
+    if (last && elementOf(last) !== DYN && elementOf(unshared(last)) && (rests.size > 1 || rests.has(undefined))) {
+      fail(host.node, 'a function whose last parameter may be a rest parameter cannot be called as a dynamically typed value');
+    }
+    const name = `__tsr_call_${callers.size}`;
+    callers.set(type, name);
+    const fn = { kind: 'variable', name: 'function' }, list = { kind: 'variable', name: 'arguments' };
+    const args = params.map((param, index) => {
+      const at = numberIr('f64', String(index));
+      const value = { type: DYN, ir: rest && index === params.length - 1
+        ? { kind: 'dyn', op: 'slice', args: [list, at, { kind: 'dyn', op: 'undefined', args: [] }] } : { kind: 'dyn', op: 'getat', args: [list, at] } };
+      if (param === 'unit') return UNIT;
+      if (elementOf(param) === DYN) return { kind: 'dyn', op: 'snapshot', args: [value.ir] };
+      return param === DYN ? value.ir : readArgument(value, param, host.node,
+        host.tsTypes.flatMap(tsType => tsType?.getCallSignatures() ?? [])[0]?.parameters[index]?.valueDeclaration);
+    });
+    const call = { kind: 'callfunc', callee: fn, args };
+    const body = result === 'void' || result === 'never' ? [{ kind: 'expr', value: call }, { kind: 'return', value: { kind: 'dyn', op: 'undefined', args: [] } }]
+      : [{ kind: 'return', value: result === DYN ? call : dynamic.box({ type: result, ir: call }, host.node,
+        host.tsTypes.flatMap(tsType => tsType?.getCallSignatures() ?? []).map(signature => checker.getReturnTypeOfSignature(signature))[0]).ir }];
+    emitFunction(name, [{ name: 'function', type }, { name: 'arguments', type: DYN }], DYN, body);
+    return name;
+  }
+  // Where a dynamic value is read as a function of one type (`emitter.on('open', callback)` of an
+  // `any` emitter) and may hold one of another: it is given as it is where the types are the same,
+  // and otherwise as a function of the type that calls it with dynamic values, and is the same function
+  // to `===`. Gives whether any is called so.
+  const functionClaims = [];
+  // An argument in a dynamic value, as the type of the parameter it is passed for.
+  function readArgument(value, type, node, parameter) {
+    const from = functionClaims.length;
+    const ir = coerce(value, type, node);
+    for (const claim of functionClaims.slice(from)) claim.declared = parameter && checker.getTypeAtLocation(parameter);
+    return ir;
+  }
+  const readers = new Map();
+  function adaptFunctions(held) {
+    const claims = functionClaims.splice(0);
+    let adapted = false;
+    for (const { type, ir, declared, node } of claims) {
+      const others = [...held].filter(other => other !== type);
+      if (!others.length) continue;
+      const { params, result } = funcOf(type);
+      const signature = declared && checker.getNonNullableType(substituted(declared)).getCallSignatures()[0];
+      const rest = elementOf(params.at(-1) ?? '') === DYN;
+      const passes = param => param === DYN || dynamic.unboxable(param) || Boolean(dynamicHosts().kindOf(param));
+      // (A call that leaves out an optional argument would show it to a function that takes any number.)
+      const leaves = params.some(param => definedOf(param) || param === 'unit')
+        || signature?.parameters.some(param => param.valueDeclaration && ts.isParameter(param.valueDeclaration)
+          && (param.valueDeclaration.questionToken || param.valueDeclaration.initializer));
+      if (!signature || !(rest ? params.slice(0, -1) : params).every(passes) || !['void', 'never'].includes(result) && !passes(result)
+          || leaves && others.some(other => elementOf(funcOf(other)?.params.at(-1) ?? ''))) continue;
+      if (!readers.has(type)) {
+        const name = `__tsr_function_${readers.size}`;
+        readers.set(type, name);
+        const value = { kind: 'variable', name: 'value' };
+        const names = params.map(() => '__tsr_arg' + chainCount++);
+        const typeOfParam = index => signature.parameters[index] && checker.getTypeOfSymbol(signature.parameters[index]);
+        const items = names.slice(0, rest ? -1 : undefined).map((argument, index) => (params[index] === DYN ? { kind: 'variable', name: argument }
+          : dynamic.box({ type: params[index], ir: { kind: 'variable', name: argument } }, node, typeOfParam(index)).ir));
+        const list = { kind: 'arrayliteral', type: arrayOf(DYN), items };
+        const input = !rest ? list : !items.length ? { kind: 'arrayslice', input: { kind: 'variable', name: names.at(-1) }, start: numberIr('f64', '0') } : { kind: 'arrayconcat', type: arrayOf(DYN), parts: [list, { kind: 'variable', name: names.at(-1) }] };
+        const call = { kind: 'dyn', op: 'call', args: [value, { kind: 'dyn', op: 'box', args: [input] }] };
+        const body = result === 'void' ? [{ kind: 'expr', value: call }]
+          : [{ kind: 'return', value: result === DYN ? call : coerce({ type: DYN, ir: call }, result, node) }];
+        emitFunction(name, [{ name: 'value', type: DYN }], type, [
+          { kind: 'if', test: { kind: 'dyn', op: 'ishost', args: [value], type }, yes: [{ kind: 'return', value: { ...ir, args: [value] } }] },
+          { kind: 'return', value: { kind: 'func', type, identity: 'value', value: { kind: 'closure', type: fnFromFunc(type), params: names.map(argument => ({ name: argument })), body } } },
+        ]);
+      }
+      const args = ir.args;
+      for (const key of Object.keys(ir)) delete ir[key];
+      Object.assign(ir, { kind: 'call', name: readers.get(type), args });
+      adapted = true;
+    }
+    return adapted;
+  }
+  // The methods an object of the class `info` has under the names the program calls dynamic values
+  // by (`called`; `[]`: any name), each with a function that calls it with a dynamic array.
+  function methodCallers(info, type, called, host) {
+    const methods = new Map();
+    for (let at = info; at; at = at.base) {
+      for (const [key, member] of at.members) if (!methods.has(key)) methods.set(key, member);
+    }
+    const found = [];
+    for (const [key, member] of methods) {
+      if (member.kind !== 'method' || member.static || key.startsWith('#') || key.startsWith('@@') || !called.has(key) && !called.has('[]')) continue;
+      const fn = member.binding;
+      const at = called.get(key) ?? called.get('[]');
+      if (!fn || fn.generic || fn.forwardCount || readsCount(fn.declaration)) {
+        fail(at, `calling ${key} of a dynamically typed value that may hold an object of ${info.tsName} is unsupported (narrow it to the class first)`);
+      }
+      const caller = `${type}.${fn.name}`;
+      if (!callers.has(caller)) {
+        const name = `__tsr_call_${callers.size}`;
+        callers.set(caller, name);
+        const list = { kind: 'variable', name: 'arguments' };
+        const args = fn.params.map((param, index) => {
+          const from = numberIr('f64', String(index));
+          const value = { type: DYN, ir: fn.rest && index === fn.params.length - 1
+            ? { kind: 'dyn', op: 'slice', args: [list, from, { kind: 'dyn', op: 'undefined', args: [] }] } : { kind: 'dyn', op: 'getat', args: [list, from] } };
+          return param === 'unit' ? UNIT : param === DYN ? value.ir : readArgument(value, param, at, fn.declaration.parameters[index]);
+        });
+        const call = { kind: 'call', name: callName(fn, fn.params.length), args: [{ kind: 'variable', name: 'this' }, ...args] };
+        const body = fn.result === 'void' || fn.result === 'never' ? [{ kind: 'expr', value: call }, { kind: 'return', value: { kind: 'dyn', op: 'undefined', args: [] } }]
+          : [{ kind: 'return', value: fn.result === DYN ? call : dynamic.box({ type: fn.result, ir: call }, at,
+            checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn.declaration))).ir }];
+        emitFunction(name, [{ name: 'this', type }, { name: 'arguments', type: DYN }], DYN, body);
+      }
+      found.push({ key, call: callers.get(caller) });
+    }
+    return found;
+  }
   // Objects held by dynamic values (src/instance-dynamic.mjs).
   let hostObjects;
   // Whether a dynamic value is written as JSON or printed.
@@ -1818,6 +1963,18 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const root = unionRoots.find(root => classType(root) === rooted(type));
       return root && !classList.some(info => info.root === root) ? root.tsName : undefined;
     },
+    callOf: (type, host) => dynamicCaller(type, host),
+    adaptFunctions: held => adaptFunctions(held),
+    functionFields: name => {
+      const holds = type => {
+        if (!type) return false;
+        const held = sharedCollectionOf(type)?.items.type ?? type;
+        return hasFn(held) || /^func</u.test(held) || [definedOf, nullishOf, elementOf, dictOf].some(part => holds(part(held)))
+          || [mapOf(held) ?? []].flat().some(holds);
+      };
+      return ownFields(classList.find(info => info.name === name)).some(field => holds(field.type));
+    },
+    methodCalls: (info, type, called, host) => methodCallers(info, type, called, host),
     errorRoot: () => errorRoot, classOf: type => classOf(type), definedOf, nullishOf, unionOf, elementOf, dictOf,
     mapOf: type => mapOf(type), setOf: type => setOf(type), heldMember, valueType: type => valueType(type),
     sharedCollectionOf: type => sharedCollectionOf(type), sharedRecordOf: type => sharedRecordOf(type),
@@ -1834,7 +1991,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     keep: (type, declared, node) => widening.keep(type, declared, node), jsonShape: (type, irType, node, as) => dynamicShape(type, irType, node, as),
     inspectShape: (type, irType, node) => inspectShape(type, irType, node) });
   // Values of generic code seen through a wider type (src/widening.mjs).
-  const widening = createWidening({ claimed, holdAll: hold === 'all', checker, fail, erased, distinct, root: source, dictOf, substituted: type => substituted(type), closedInstance: type => closedInstance(type),
+  const widening = createWidening({ functionClaims, claimed, holdAll: hold === 'all', checker, fail, erased, distinct, root: source, dictOf, substituted: type => substituted(type), closedInstance: type => closedInstance(type),
     classInstance: type => classInstance(type), recordFields: type => recordFields(type), collectionOf: type => {
       const held = sharedCollectionOf(type)?.items.type ?? type;
       return mapOf(held) ?? (setOf(held) ? [setOf(held)] : undefined);
@@ -2466,6 +2623,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
 
   function declare(node, binding, map) {
+    if (binding?.type === DYN && ts.isIdentifier(node)) dynamic.mark(checker.getSymbolAtLocation(node));
     const symbol = checker.getSymbolAtLocation(node);
     if (!symbol || map.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + node.getText());
     map.set(symbol, binding);
@@ -6346,7 +6504,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     // A RegExp in module state is a shared handle: a call changes the object, not the state.
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
-        && stateOf(update.expression.expression) && stateOf(update.expression.expression).type !== 'regexp') {
+        && stateOf(update.expression.expression) && !['regexp', DYN].includes(stateOf(update.expression.expression).type)) {
       const binding = stateOf(update.expression.expression);
       if (!q(update.expression) && isCollection(binding.type) && !numericTyped(binding.type)) return stateMutation(update, binding, locals);
       // A method call on an object held by module state changes the object, not the state.
@@ -6372,7 +6530,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     if (ts.isElementAccessExpression(left) && !q(left)) {
       const binding = stateOf(left.expression);
-      if (!binding) return undefined;
+      // (A dynamic object in module state is changed as one a local holds is.)
+      if (!binding || binding.type === DYN) return undefined;
       fail(left, 'element writes of module state need an array, typed array or dictionary');
     }
     const binding = stateOf(left);
@@ -6439,11 +6598,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const binding = symbols.get(canonical(checker.getSymbolAtLocation(node)));
     return Boolean(binding && !binding.data && !binding.state && !binding.regex && !binding.pattern);
   }
+  // (A variable of type `any` holds a dynamic value, as a local does.)
+  const moduleType = checked => ownedType(checked) ?? (checked.flags & ts.TypeFlags.Any ? DYN : undefined);
   // A module constant whose value the load computes (see src/load-init.mjs): module data that
   // `init()` assigns where its declaration stands.
   function loadedBinding(nameNode, declaration, module, index, publicBinding) {
     const checked = checker.getTypeAtLocation(nameNode);
-    let type = ownedType(checked);
+    let type = moduleType(checked);
     // (`[f, g] as const`: the array holds its functions, as one with a written type does.)
     if (fnOf(elementOf(type ?? ''))) type = arrayOf(toFunc(elementOf(type)) ?? elementOf(type));
     // A function a factory made is called as module state holding a function is.
@@ -6482,7 +6643,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (initializer && (isEncoder(initializer) || isDecoder(initializer))) {
       fail(declaration, 'module state holding a TextEncoder or TextDecoder is unsupported');
     }
-    let type = ownedType(checker.getTypeAtLocation(declaration.name));
+    let type = moduleType(checker.getTypeAtLocation(declaration.name));
     // A function value in module state (`let current: (x: number) => number = double`) is an
     // owned function value (shared, immutable), replaced as a whole.
     if (type && hasFn(type) && (fnOf(type) || fnOf(definedOf(type)) || fnOf(nullishOf(type)))) {
@@ -6500,7 +6661,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           : !numericTyped(definedOf(type) ?? type) && !['bytes', 'dataview'].includes(definedOf(type) ?? type))) {
       fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
     }
-    if (!initializer && !definedOf(type) && !assignedAtTopLevel(declaration)) {
+    if (!initializer && !definedOf(type) && type !== DYN && !assignedAtTopLevel(declaration)) {
       fail(declaration, 'module state without an initializer must admit undefined, or be assigned by top-level code');
     }
     // Module data the program may leave with holes (src/holes.mjs).
@@ -7399,7 +7560,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (expected && own === expected) return true;
     // A dynamic result is asserted to the overload's type at its calls, as `as` does.
     const returned = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(implementation));
-    if (own && returned.flags & ts.TypeFlags.Unknown) {
+    if (own && returned.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) {
       narrowedOverloads.add(declaration);
       return true;
     }
@@ -8194,13 +8355,17 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           // collection go through it.
           if (state || declaration.initializer && isClassConstructor(stripAssertions(declaration.initializer))
               || madeFunction(declaration)
+              // (`const nothing: any = undefined`: a dynamic value.)
+              || declaration.type?.kind === K.AnyKeyword && declaration.initializer && literalInitializer(declaration.initializer, staticName)
               || changedByFunctions.has(declaration) && declaration.initializer
               && (isTypedConstructor(stripAssertions(declaration.initializer)) || stateCollection(declaration))
               && !sharedCollectionOf(ownedType(checker.getTypeAtLocation(declaration.name)))) {
             const binding = stateBinding(declaration, module, index, publicBinding, hasExport);
-            if (deferred || load && !declaration.initializer && !definedOf(binding.type)) {
+            // (A dynamic value starts as `undefined`, as an optional one does.)
+            const unset = !declaration.initializer && !definedOf(binding.type) && binding.type !== DYN;
+            if (deferred && binding.type !== DYN || deferred && declaration.initializer || load && unset) {
               binding.deferred = true;
-              if (!declaration.initializer && !definedOf(binding.type)) binding.awaitsSet = true;
+              if (unset) binding.awaitsSet = true;
               load.defer(declaration, binding);
             }
             declare(declaration.name, binding, symbols);
@@ -8279,7 +8444,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             binding.irName = root ? name : joinName('__tsr_m' + index, name);
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)
               || isEmptyOrOptionalInitializer(declaration)) {
-            const type = ownedType(checker.getTypeAtLocation(declaration.name));
+            const type = moduleType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               const declared = checker.getTypeAtLocation(declaration.name);
               if (!type && WEAK_TYPES.has(declared.symbol?.name)) weakConstantProblem(declaration, declared);
@@ -12180,6 +12345,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       // `this.handlers[key] = list as any` only quiets the checker: the value goes to the
       // target as it is.
       if (!target && node.type.kind === K.AnyKeyword && isAssignedValue(node)) return value;
+      // A string, number or boolean asserted `any` (`count as any`) is that value.
+      if (!target && node.type.kind === K.AnyKeyword && ['text', 'f64', 'bool'].includes(value.type)) return dynamic.box(value, node.expression);
       if (!target) fail(node, 'unsupported type assertion');
       // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
       if (target === 'bytes' && value.type === 'typed<u8>') return value;
@@ -13147,7 +13314,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       let fn = funcs.get(targetSymbol(stripParens(target)));
       const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
       // A function value whose type ends with a rest parameter gathers its arguments too.
-      const valueParams = !fn && !mathReference(target) && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target)) && (() => {
+      const valueParams = !fn && !mathReference(target) && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target), target) && (() => {
         const type = valueType(typeAt(target));
         const signature = fnOf(definedOf(type) ?? type ?? '') ?? funcOf(definedOf(type) ?? type ?? '');
         return signature && { rest: true, params: signature.params, optional: signature.params.map(param => Boolean(definedOf(param))) };
@@ -15505,7 +15672,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // only optional ones).
     const fill = params => {
       // (A `void` parameter, held as `unit`, may be left out too: `resolve()` of a `Promise<void>`.)
-      if (args.length > params.length || params.slice(args.length).some(param => !definedOf(param) && param !== 'unit')) {
+      if (args.length > params.length || params.slice(args.length).some(param => !definedOf(param) && param !== 'unit' && param !== DYN)) {
         fail(node, 'a function value must be called with exactly its declared parameters');
       }
       return params.slice(args.length).map(omittedArgument);
@@ -15973,6 +16140,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // (A handle to a fresh array, where the program shares the kind.)
     const type = fn.params[fixed];
     if (type === DYN) return [...values, dynamic.gather(argNodes.slice(fixed), locals)];
+    if (elementOf(type) === DYN) return [...values, { type, ir: { kind: 'dyn', op: 'snapshot', args: [dynamic.gather(argNodes.slice(fixed), locals).ir] } }];
     const gathered = unshared(type);
     const ir = arrayElements(argNodes.slice(fixed), gathered, locals);
     values.push({ type, ir: gathered === type ? ir : coerce({ type: gathered, ir }, type, node) });
@@ -17226,6 +17394,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   // Whether `return` gives a value JavaScript converts to a string (a replacement function's).
   let textReturn = false;
   function textValue(node, locals) {
+    // (Each side of a choice of an `any` value is converted by itself.)
+    const bare = stripParens(node);
+    if (ts.isConditionalExpression(bare) && checker.getTypeAtLocation(bare).flags & ts.TypeFlags.Any) {
+      return { kind: 'conditional', test: condition(bare.condition, locals).ir, yes: textValue(bare.whenTrue, locals), no: textValue(bare.whenFalse, locals) };
+    }
     const value = expression(node, locals);
     return value.type === 'text' ? value.ir : toText(value, node);
   }
@@ -17990,7 +18163,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const declaration = param.valueDeclaration;
       if (declaration && ts.isParameter(declaration) && declaration.dotDotDotToken) {
         // A rest parameter (last) takes a fresh array of the remaining arguments.
-        const rest = valueType(typeOf(param));
+        // (`...args: any[]` and `...args: unknown[]` take an array of dynamic values, which no other
+        // parameter does: one of type `any` or `any[]` is a dynamic value itself.)
+        const listed = typeOf(param);
+        const rest = own && checker.isArrayType(listed) && checker.getTypeArguments(listed)[0]?.flags & ts.TypeFlags.Any ? DYN : valueType(listed);
+        if (rest === DYN && own && index === signature.parameters.length - 1) {
+          params.push(arrayOf(DYN));
+          continue;
+        }
         if (index !== signature.parameters.length - 1 || !elementOf(rest ?? '') || tupleOf(rest) || hasFn(rest)) return undefined;
         params.push(rest);
         continue;
@@ -18011,11 +18191,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       // A callback passed into a function value may escape the call. Give it
       // the same owned representation as a callback stored in a field.
       if (hasFn(value)) value = toFunc(value);
-      if (optional && value && !definedOf(value) && !nullishOf(value) && value !== 'unit') value = optionalOf(value);
-      if (optional && !(definedOf(value) || nullishOf(value))) return undefined;
+      // (A dynamic value is `undefined` itself.)
+      if (optional && value && value !== DYN && !definedOf(value) && !nullishOf(value) && value !== 'unit') value = optionalOf(value);
+      if (optional && value !== DYN && !(definedOf(value) || nullishOf(value))) return undefined;
       if (!value || value === 'void' || hasFn(value)) return undefined;
       // `name?: T`: the parameter is `T | undefined`, which a call leaving it out passes.
-      if (declaration && ts.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return undefined;
+      if (declaration && ts.isParameter(declaration) && declaration.questionToken && value !== DYN && !definedOf(value)) return undefined;
       params.push(slots?.has(index) && (isCollection(value) || value === 'bytes') ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
     }
     const returned = chosen?.result ?? checker.getReturnTypeOfSignature(signature);
@@ -18753,13 +18934,19 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
 
   // Whether a function type's (single) signature ends with a rest parameter.
-  function restSignature(type) {
+  function restSignature(type, node) {
     if (!type) return false;
     type = checker.getNonNullableType(type);
     const signatures = type.getCallSignatures();
     if (signatures.length !== 1) return false;
     const last = signatures[0].parameters.at(-1)?.valueDeclaration;
-    return Boolean(last && ts.isParameter(last) && last.dotDotDotToken);
+    const rest = Boolean(last && ts.isParameter(last) && last.dotDotDotToken);
+    // The function a type parameter stands for (`F extends (...args: any[]) => any`) has parameters
+    // of its own: the function is written out for it (src/specialize.mjs).
+    if (rest && type.flags & ts.TypeFlags.TypeParameter && typeSubst.has(type)) {
+      fail(node, 'a function of a type parameter with a rest parameter takes the parameters of the function it is given');
+    }
+    return rest;
   }
 
   // A module function used as a value.
@@ -18770,6 +18957,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === node;
   }
 
+  const listed = new Map();
   function functionReference(fn, node) {
     if (readsCount(fn.declaration)) fail(node, 'a function reading arguments.length requires a direct call');
     if (fn.generic) fail(node, 'a generic function cannot be used as a value; wrap the call in an arrow function');
@@ -18777,7 +18965,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // A rest parameter is an array parameter of the value; the type it is used as must gather
     // its arguments the same way.
     const contextual = checker.getContextualType(node);
-    if (fn.rest && contextual && !restSignature(contextual)) {
+    const untyped = contextual?.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
+    if (fn.rest && contextual && !untyped && !restSignature(contextual)) {
       fail(node, 'a function with a rest parameter can only be used as a value of a function type with a rest parameter');
     }
     const changes = mutatedParams.get(fn.declaration) ?? NO_CHANGES;
@@ -18786,6 +18975,22 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const taken = params.map(param => hasFn(param) ? toFunc(param) : param);
     if (taken.some(param => !param)) fail(node, 'a function taking function values that change a parameter in place cannot itself be used as a value');
     const lends = taken.some((param, index) => param !== params[index]);
+    if (untyped && fn.rest && params.at(-1) === DYN && !fn.defaults.some(Boolean) && !fn.thisType && !lends) {
+      // (`(...args: any[]) => void` held by an `any` value: the arguments come as a list.)
+      const type = `fn<${[fn.result, ...params.slice(0, -1), arrayOf(DYN)].join(';')}>`;
+      // (One function of its own, so that it is the same one wherever it is used.)
+      if (!listed.has(fn.name)) {
+        const name = memberFnName(fn.name + '_list');
+        listed.set(fn.name, name);
+        const names = params.map((_, index) => '__tsr_arg' + index);
+        const variables = names.map(argument => ({ kind: 'variable', name: argument }));
+        const list = { kind: 'dyn', op: 'box', args: [{ kind: 'arrayslice', input: variables.pop(), start: numberIr('f64', '0') }] };
+        const call = { kind: 'call', name: fn.name, args: [...variables, list] };
+        emitFunction(name, names.map((argument, index) => ({ name: argument, type: index === names.length - 1 ? arrayOf(DYN) : params[index] })),
+          fn.result, [fn.result === 'void' ? { kind: 'expr', value: call } : { kind: 'return', value: call }]);
+      }
+      return { type, ir: { kind: 'fnref', name: listed.get(fn.name) } };
+    }
     const type = `fn<${[fn.result, ...taken].join(';')}>`;
     if (fn.defaults.some(Boolean) || fn.thisType || lends) {
       if (fn.thisType || params.some(param => param.startsWith('mut<'))) fail(node, 'this function cannot be used as a value');
@@ -18981,6 +19186,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return wellKnownSymbol(key) && key.name.text === 'asyncDispose';
   }
 
+  // The function type a function is used as, or its own where that says nothing (`any`).
+  function usedAs(fnNode) {
+    const contextual = checker.getContextualType(fnNode);
+    return contextual && !(contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ? contextual : checker.getTypeAtLocation(fnNode);
+  }
+
   // An arrow function or function expression, lowered with the function type it is used as.
   function rejectThis(fnNode) {
     const thisParameter = fnNode.parameters.find(param => ts.isIdentifier(param.name) && param.name.text === 'this');
@@ -19033,12 +19244,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // `(a, ...rest) =>` where the function type has no rest parameter: `rest` gathers the
     // parameters from its position on (none, when the type has fewer).
     const restIndex = parameters.findIndex(param => param.dotDotDotToken);
-    const gathers = restIndex >= 0 && !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode));
+    const gathers = restIndex >= 0 && !restSignature(usedAs(fnNode), fnNode);
     // `s => ...` or `(a, ...more) => ...` where the function type is `(...args: T[]) => R`: the
     // parameters from the rest parameter on read its array.
-    const restAt = !gathers && !textResult && restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode)) ? signature.params.length - 1 : -1;
+    const restAt = !gathers && !textResult && restSignature(usedAs(fnNode), fnNode) ? signature.params.length - 1 : -1;
     // (A callback of an interop package has its own parameters' types instead of an array.)
-    const spreads = restAt >= 0 && elementOf(signature.params[restAt]) && parameters.length > restAt && !(parameters.length === restAt + 1 && parameters[restAt].dotDotDotToken);
+    const spreads = restAt >= 0 && elementOf(signature.params[restAt]) && parameters.length > restAt
+      && (elementOf(signature.params[restAt]) === DYN || !(parameters.length === restAt + 1 && parameters[restAt].dotDotDotToken));
     const named = gathers ? restIndex : spreads ? restAt : parameters.length;
     if (named > signature.params.length) {
       fail(parameters[signature.params.length], 'closure takes more parameters than its function type');
@@ -19075,7 +19287,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (param.dotDotDotToken) {
         // `(...xs: T[]) =>`: the last parameter of a function type with a rest parameter.
         if (index !== parameters.length - 1 || index !== signature.params.length - 1
-            || !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode))) {
+            || !restSignature(usedAs(fnNode), fnNode)) {
           fail(param, 'a closure rest parameter needs a function type whose last parameter is a rest parameter');
         }
       }
@@ -19094,7 +19306,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       // TypeScript's two-parameter JSON.parse declaration requires an optional
       // third parameter, but the runtime always supplies the context object.
       const context = anyDynamic && index === 2;
-      if (param.questionToken && !definedOf(paramType) && !context) fail(param, 'an optional closure parameter needs an optional parameter type');
+      if (param.questionToken && paramType !== DYN && !definedOf(paramType) && !context) fail(param, 'an optional closure parameter needs an optional parameter type');
       const paramChecked = checker.getTypeAtLocation(param.name);
       // An `any` parameter where a dynamic value is passed is that dynamic value.
       // So is a `never` one, which the function type gives any value.
@@ -19172,18 +19384,26 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
     }
     if (spreads) {
-      const input = { kind: 'variable', name: '__tsr_arg' + restAt };
-      const list = signature.params[restAt];
+      let input = { kind: 'variable', name: '__tsr_arg' + restAt };
+      let list = signature.params[restAt];
+      if (elementOf(list) === DYN) {
+        const name = '__tsr_rest' + forOfEntries++;
+        prologueValues.push({ kind: 'let', name, type: DYN, mutable: false, value: { kind: 'dyn', op: 'box', args: [{ kind: 'arrayslice', input, start: numberIr('f64', '0') }] } });
+        [input, list] = [{ kind: 'variable', name }, DYN];
+      }
       parameters.slice(restAt).forEach((param, offset) => {
         const at = numberIr('f64', String(offset));
         const declared = valueType(checker.getTypeAtLocation(param.name));
-        let entry = param.dotDotDotToken ? { type: list, ir: { kind: 'arrayslice', input, start: at } }
+        let entry = list === DYN ? { type: DYN, ir: param.dotDotDotToken
+          ? { kind: 'dyn', op: 'slice', args: [input, at, { kind: 'dyn', op: 'undefined', args: [] }] }
+          : { kind: 'dyn', op: 'getat', args: [input, at] } }
+          : param.dotDotDotToken ? { type: list, ir: { kind: 'arrayslice', input, start: at } }
           : { type: elementRead(list), ir: { kind: 'arrayat', input, index: at } };
         // (A call that leaves the argument out gives `undefined`, whatever type the parameter has.)
-        if (!param.initializer && !param.dotDotDotToken && declared === elementOf(list) && entry.type !== declared) {
+        if (list !== DYN && !param.initializer && !param.dotDotDotToken && declared === elementOf(list) && entry.type !== declared) {
           entry = { type: declared, ir: { kind: 'unwrap', value: entry.ir } };
         }
-        if (ts.isIdentifier(param.name) && !param.initializer) {
+        if (ts.isIdentifier(param.name) && !param.initializer && (list !== DYN || declared === DYN || !declared)) {
           const mutable = assignedIn(checker.getSymbolAtLocation(param.name), fnNode);
           const binding = bindLocal(param.name, { type: entry.type, mutable }, scope);
           prologueValues.push({ kind: 'let', name: binding.name, type: entry.type, mutable, value: entry.ir });
@@ -26473,7 +26693,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         // `undefined`, in which case it starts as `undefined` (also an optional collection, as
         // `let pair: [number, number] | undefined = undefined` would).
         const checked = checker.getTypeAtLocation(decl.name);
-        let type = valueType(checked);
+        let type = valueType(checked) ?? (checked.flags & ts.TypeFlags.Any ? DYN : undefined);
+        // `let value: any;`: `undefined` until it is assigned.
+        if (type === DYN) {
+          const cell = isCell(checker.getSymbolAtLocation(decl.name));
+          const mutable = !cell && reassigned(decl.name);
+          const local = bindLocal(decl.name, { type, mutable, ...cell ? { cell } : {} }, locals);
+          const value = { kind: 'dyn', op: 'undefined', args: [] };
+          return [{ kind: 'let', name: local.name, type: cell ? `cell<${type}>` : type, mutable, value: cell ? { kind: 'cellnew', value } : value }];
+        }
         // `let wake: (() => void) | undefined;`: the local owns the function each assignment gives it.
         if (type && definedOf(type) && fnOf(definedOf(type)) && toFunc(type)) type = toFunc(type);
         // `let list: Uint16Array;` of an array, typed array, dictionary, Map or Set: TypeScript
@@ -26843,6 +27071,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (hasFn(type) && toFunc(type) === expr.type) type = expr.type;
       // A dynamic value declared as a record or array type stays dynamic (see `dynamic.view`).
       if (expr.type === DYN && (!type || dynamic.viewable(type))) type = DYN;
+      if (!type && decl.type && checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.Any) type = DYN;
       if (!type) fail(decl, 'unsupported local type: ' + typeName(checker.getTypeAtLocation(decl.name)));
       // (As one declared without an initializer.)
       if (mutable && definedOf(type) && fnOf(definedOf(type)) && toFunc(type)) type = toFunc(type);
@@ -27399,7 +27628,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const signature = owned ?? fnOf(definedOf(callee.type) ?? '');
       if (!signature) fail(update.expression, 'expected an optional function value');
       const omitted = signature.params.slice(update.arguments.length);
-      if (update.arguments.length > signature.params.length || omitted.some(param => !definedOf(param) && param !== 'unit')) {
+      if (update.arguments.length > signature.params.length || omitted.some(param => !definedOf(param) && param !== 'unit' && param !== DYN)) {
         fail(update, 'a function value must be called with exactly its declared parameters');
       }
       const args = [...update.arguments.map((arg, index) => coerce(expression(arg, locals), signature.params[index], arg)), ...omitted.map(omittedArgument)];
@@ -33226,7 +33455,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     let access = node.parent;
     while (ts.isParenthesizedExpression(access) || ts.isNonNullExpression(access)) access = access.parent;
     return ts.isPropertyAccessExpression(access) && ts.isCallExpression(access.parent) && access.parent.expression === access
-      && dynamicHosts().kindOf(valueType(typeAt(node))) === 'class' && classMember(node, access.name.text)
+      && (dynamicHosts().kindOf(valueType(typeAt(node))) === 'class' && classMember(node, access.name.text)
+        || valueType(typeAt(node)) === 'date')
       && !widening.parsed(node);
   }
 
@@ -38293,7 +38523,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       if (binding.state) {
         const value = binding.declaration.initializer || topLevelCode.length || loadValues.has(binding.declaration)
-          ? dataValue(binding) : { kind: 'undefined', type: binding.type };
+          ? dataValue(binding) : binding.type === DYN ? { kind: 'dyn', op: 'undefined', args: [] } : { kind: 'undefined', type: binding.type };
         if (binding.exported) exposed.add(binding.irName);
         emitted.push({ kind: 'static', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
         markSource(emitted.at(-1), binding.declaration);
@@ -38397,7 +38627,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
   keepHiddenFields();
   checkCopiedBoxes();
-  const hosts = hostObjects?.finish({ inspect: dynamicInspected,
+  const hosts = hostObjects?.finish({ inspect: dynamicInspected, calls: dynamic.calls.size > 0, called: dynamic.calls,
     json: program.getSourceFiles().some(file => !file.isDeclarationFile && file.text.includes('stringify')) }) ?? [];
   if (hold !== 'all' && hosts.some(host => host.kind === 'record')) {
     const copied = new Set(hosts.filter(host => host.kind === 'record').flatMap(host => recordFields(host.type))

@@ -56,20 +56,37 @@ export function packageStore(pkg, identity) {
         const text = JSON.stringify({ read, kept: kept.map(({ result, ...typing }) => ({ ...typing, result: { environment: result.environment,
           files: [...result.files].map(([name, file]) => [name, fileText(file)]),
           wrappers: result.wrappers.map(({ name, module }) => ({ name, module: { file: module.file } })) } })) });
-        mkdirSync(folder, { recursive: true });
-        const made = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-        writeFileSync(made, text);
-        try {
-          renameSync(made, path);
-        } catch {
-          unlinkSync(made);
-        }
-        const entries = readdirSync(folder).map(name => join(folder, name));
-        if (entries.length > ENTRIES) {
-          const aged = entries.map(entry => [attempt(() => statSync(entry).mtimeMs) ?? 0, entry]).sort(([a], [b]) => a - b);
-          for (const [, entry] of aged.slice(0, entries.length - ENTRIES)) attempt(() => unlinkSync(entry));
-        }
+        keep(folder, path, text);
       });
     },
+  };
+}
+
+// Writes an entry, whole or not at all.
+function keep(folder, path, text) {
+  mkdirSync(folder, { recursive: true });
+  const made = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(made, text);
+  try {
+    renameSync(made, path);
+  } catch {
+    unlinkSync(made);
+  }
+  const entries = readdirSync(folder).map(name => join(folder, name));
+  if (entries.length > ENTRIES) {
+    const aged = entries.map(entry => [attempt(() => statSync(entry).mtimeMs) ?? 0, entry]).sort(([a], [b]) => a - b);
+    for (const [, entry] of aged.slice(0, entries.length - ENTRIES)) attempt(() => unlinkSync(entry));
+  }
+}
+
+// What was worked out from this Node.js's own locale data, `name` says which, kept the same way.
+export function dataStore(name) {
+  const folder = process.env.TS_TO_RUST_PACKAGE_DIR;
+  if (!folder) return undefined;
+  const { icu, cldr, unicode } = process.versions;
+  const path = join(folder, digest(JSON.stringify([process.version, icu, cldr, unicode, name])) + '.json');
+  return {
+    read: () => attempt(() => JSON.parse(readFileSync(path, 'utf8'))),
+    write: value => attempt(() => keep(folder, path, JSON.stringify(value))),
   };
 }

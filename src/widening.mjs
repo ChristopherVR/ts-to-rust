@@ -207,6 +207,7 @@ export function createWidening(ctx) {
     const { empty, classes } = test(owned, declared, node);
     const input = value.moved ? { kind: 'move', name: value.ir.name } : given(value, node).ir;
     const read = { type: owned, ir: { kind: 'dyn', op: 'unbox', args: [input], type: owned, ...empty ? { null: true } : {}, ...classes.length ? { classes } : {} } };
+    if (funcOf(owned)) ctx.functionClaims.push({ type: owned, ir: read.ir, declared, node });
     return owned === target ? read : { type: target, ir: ctx.coerce(read, target, node) };
   }
 

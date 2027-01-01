@@ -92,9 +92,54 @@ pub mod __tsr_dyn {
         fn number(&self) -> f64 {
             to_number(&self.text())
         }
+        /// The function called with the elements of `arguments`, where the object is a function.
+        fn call(&self, _arguments: &Value) -> Option<Result<Value, Thrown>> {
+            None
+        }
+        /// Whether the object's class has a method of this name.
+        fn takes(&self, _key: &[u16]) -> bool {
+            false
+        }
+        /// That method called with the elements of `arguments`.
+        fn invoke(&self, _key: &[u16], _arguments: &Value) -> Option<Result<Value, Thrown>> {
+            None
+        }
         /// The console runtime's tree of the object, where the program can show it.
         fn shown(&self, _path: &mut Vec<usize>) -> Option<::std::boxed::Box<dyn ::core::any::Any>> {
             None
+        }
+    }
+
+    /// A method of an object's class about to be called (`service.run()` of an `any` value).
+    struct Method {
+        object: Arc<dyn HostObject>,
+        key: Vec<u16>,
+    }
+
+    impl HostObject for Method {
+        fn address(&self) -> usize {
+            self.object.address()
+        }
+        fn constructor(&self) -> &'static str {
+            "function"
+        }
+        fn keys(&self) -> Vec<Vec<u16>> {
+            Vec::new()
+        }
+        fn property(&self, _key: &[u16]) -> Option<Value> {
+            None
+        }
+        fn inherits(&self, _key: &[u16]) -> bool {
+            false
+        }
+        fn json(&self, _out: &mut Vec<u16>) -> Result<(), Thrown> {
+            Ok(())
+        }
+        fn text(&self) -> Vec<u16> {
+            self.key.clone()
+        }
+        fn call(&self, arguments: &Value) -> Option<Result<Value, Thrown>> {
+            self.object.invoke(&self.key, arguments)
         }
     }
 
@@ -1575,6 +1620,38 @@ pub mod __tsr_dyn {
                 Value::Function(_) => panic!("calling the built-in method {:?} of a caught value is unsupported", lossy(key)),
                 _ => Err(not_function(callee)),
             }
+        }
+
+        /// `value[key]` about to be called: a method of the object's class, or a property.
+        pub fn member(&self, key: &[u16]) -> Result<Value, Thrown> {
+            match self {
+                Self::Host(object) if object.takes(key) => Ok(Self::Host(Arc::new(Method {
+                    object: object.clone(),
+                    key: key.to_vec(),
+                }))),
+                _ => self.get(key),
+            }
+        }
+
+        /// `value[key]` about to be called, by a name the library's own objects have a method of.
+        pub fn method(&self, key: &[u16]) -> Result<Value, Thrown> {
+            let found = self.member(key)?;
+            if !matches!(self, Self::Object(_)) && !matches!(found, Self::Host(_)) {
+                panic!("calling the built-in method {:?} of a dynamically typed value is unsupported here", lossy(key));
+            }
+            Ok(found)
+        }
+
+        /// `value(...arguments)`.
+        pub fn call(&self, arguments: &Value, callee: Option<&str>) -> Result<Value, Thrown> {
+            if let Self::Function(_) = self {
+                panic!("calling a built-in function of a caught value is unsupported");
+            }
+            match self {
+                Self::Host(object) => object.call(arguments),
+                _ => None,
+            }
+            .unwrap_or_else(|| Err(not_function(callee)))
         }
 
         pub fn constructor_is(&self, name: &str) -> Result<bool, Thrown> {

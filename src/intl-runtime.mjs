@@ -8,6 +8,7 @@
 
 import { availableLocales } from './intl-locales.mjs';
 import { IntlUnsupported, PLURAL_PROBES } from './intl.mjs';
+import { dataStore } from './package-store.mjs';
 
 // The `u` keys that change a constructor's formats, in the order of a tag, and the values a
 // table holds entries for besides the locale's own (also each calendar a locale prefers, and
@@ -308,6 +309,7 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
       }
     }
     deriving = false;
+    keepCurrencyTables();
     if (!succeeded) throw failure;
     // Arms that differ only in their texts (compiled formats) are one arm that reads its texts
     // from columns; a binary choice remains over the arms of different shapes.
@@ -451,15 +453,39 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
   // does not show as itself in the first layout, its layout and symbol (see
   // native/src/host/intl.rs's `currency_table_spec`). Codes share a layout when the text of
   // some values is the same apart from the symbol, which covers digits and spacing.
+  //
+  // There are some 300 codes for each of 750 locales, so that making and using their formats is
+  // most of the conversion: the tables are kept for the next run (`dataStore`), and a code's other
+  // values are formatted only where the parts of its first one, or the characters at the ends of
+  // its symbol (which decide the spacing), are new in the locale.
   let currencyCodes;
   const currencyTables = new Map();
+  const edges = symbol => {
+    const points = [...symbol];
+    return [points[0] ?? '', points.at(-1) ?? ''].map(point => /^\p{L}$/u.test(point) ? 'letter' : point);
+  };
+  function keptTables(options) {
+    const name = JSON.stringify(options);
+    if (!currencyTables.has(name)) {
+      const store = dataStore('currency ' + name);
+      const { tables = {}, specs = [] } = store?.read() ?? {};
+      currencyTables.set(name, { store, tables: new Map(Object.entries(tables)), specs: new Map(specs.map((spec, index) => [spec, index])), added: false });
+    }
+    return currencyTables.get(name);
+  }
+  function keepCurrencyTables() {
+    for (const kept of currencyTables.values()) {
+      if (kept.added) kept.store?.write({ tables: Object.fromEntries(kept.tables), specs: [...kept.specs.keys()] });
+      kept.added = false;
+    }
+  }
   const currencyTemplates = new Map();
   const symbolOf = format => format.formatToParts(1).find(part => part.type === 'currency')?.value ?? '';
   const layoutOf = (format, symbol) => [-1234567.5, 1, NaN].map(value => format.format(value).split(symbol).join('\u0011')).join('\u0012');
   // The layouts of the codes ICU knows in the locale `tag`.
   function currencyLayouts(tag, options) {
-    const key = JSON.stringify([tag, options]);
-    if (currencyTables.has(key)) return currencyTables.get(key);
+    const kept = keptTables(options);
+    if (kept.tables.has(tag)) return kept.tables.get(tag);
     const format = code => new Intl.NumberFormat(tag, { ...options, currency: code });
     const unknown = format('XQQ');
     const pattern = layoutOf(unknown, symbolOf(unknown));
@@ -470,22 +496,27 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
     if (base !== tag) {
       const plain = new Intl.NumberFormat(base, { ...options, currency: 'XQQ' });
       const digits = text => text.replace(/\p{Nd}/gu, '0');
-      if (digits(layoutOf(plain, symbolOf(plain))) === digits(pattern)) layouts = currencyLayouts(base, options);
+      if (digits(layoutOf(plain, symbolOf(plain))) === digits(pattern)) layouts = { ...currencyLayouts(base, options), specs: undefined };
     }
     if (!layouts) {
       const byShape = new Map();
       const entries = [];
+      const known = new Map();
       for (const code of ['XQQ', ...currencyCodes]) {
         const made = code === 'XQQ' ? unknown : format(code);
-        const symbol = symbolOf(made);
-        const shape = layoutOf(made, symbol);
+        const parts = made.formatToParts(-1234567.5);
+        const symbol = parts.find(part => part.type === 'currency')?.value ?? '';
+        const like = JSON.stringify([parts.map(part => part.type === 'currency' ? 0 : part.value), edges(symbol)]);
+        if (!known.has(like)) known.set(like, layoutOf(made, symbol));
+        const shape = known.get(like);
         if (!byShape.has(shape)) byShape.set(shape, { index: byShape.size, code, symbol });
         const layout = byShape.get(shape).index;
         if (code !== 'XQQ' && (layout || symbol !== code)) entries.push([code, layout, symbol].join('\u0014'));
       }
       layouts = { shapes: [...byShape.values()], entries: entries.join('\u0015') };
     }
-    currencyTables.set(key, layouts);
+    kept.tables.set(tag, layouts);
+    kept.added = true;
     return layouts;
   }
   // The codes ICU has data for in any locale (those it names in English): every code with a
@@ -506,6 +537,11 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
     currencyCodes ??= namedCurrencies();
     const rest = { ...options, currency: undefined };
     const layouts = currencyLayouts(tag, rest);
+    const kept = keptTables(rest);
+    if (layouts.specs) {
+      const specs = [...kept.specs.keys()];
+      return layouts.specs.map(index => specs[index]).join('\u0012') + '\u0013' + layouts.entries;
+    }
     const templates = layouts.shapes.map(({ code, symbol }) => {
       // Locales whose formats differ only in the symbol have one template.
       const chosen = { ...options, currency: code };
@@ -518,6 +554,11 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
       }
       return text;
     });
+    layouts.specs = templates.map(text => {
+      if (!kept.specs.has(text)) kept.specs.set(text, kept.specs.size);
+      return kept.specs.get(text);
+    });
+    kept.added = true;
     return templates.join('\u0012') + '\u0013' + layouts.entries;
   }
 

@@ -89,7 +89,8 @@ export function createDynamicHosts(ctx) {
     if (kind === 'typed' && ctx.fileBytes(node)) fail(node, FILE_BYTES);
     if (kind) {
       ctx.keep(type, tsType, node);
-      if (!hosts.has(type)) hosts.set(type, { kind, tsType: tsType ?? (kind === 'record' ? ctx.recordSource(type) : undefined), node });
+      if (hosts.has(type)) hosts.get(type).tsTypes.push(tsType);
+      else hosts.set(type, { tsTypes: [tsType], kind, tsType: tsType ?? (kind === 'record' ? ctx.recordSource(type) : undefined), node });
       return;
     }
     const fields = ctx.recordFields(type);
@@ -270,7 +271,9 @@ export function createDynamicHosts(ctx) {
       }
       const toJson = ctx.properties().toJson(info, host.node);
       if (toJson && uses.json) register(toJson.result, undefined, host.node, { share: false });
-      return { class: info.name, label, keys: fields.map(field => ({ key: field.key, field: field.ir })),
+      // (`row.close()` of an `any` value holding an object of the class.)
+      const methods = uses.calls ? ctx.methodCalls(info, type, uses.called, host) : [];
+      return { class: info.name, label, ...methods.length ? { methods } : {}, keys: fields.map(field => ({ key: field.key, field: field.ir })),
         inherited, ...toString ? { toString } : {}, ...toJson ? { toJson: toJson.name } : {} };
     });
   }
@@ -278,8 +281,15 @@ export function createDynamicHosts(ctx) {
   // The descriptions of the noted types, once lowering has seen every use of dynamic values.
   function finish(uses) {
     const described = [];
-    // (Describing one notes the types its properties hold.)
-    for (const [type, host] of hosts) {
+    // (Describing one notes the types its properties hold, and the functions the program takes.)
+    const direct = uses.calls;
+    const adapt = () => {
+      if (ctx.adaptFunctions([...hosts].filter(([, host]) => host.kind === 'function').map(([type]) => type))) uses.calls = true;
+    };
+    for (let index = 0; ; index++) {
+      if (!index || index === hosts.size) adapt();
+      if (index >= hosts.size) break;
+      const [type, host] = [...hosts][index];
       const entry = { type, kind: host.kind };
       const members = ctx.objectUnion(type);
       if (members) {
@@ -290,6 +300,12 @@ export function createDynamicHosts(ctx) {
         || (host.kind === 'class' && classInfo(type) ? checker.getTypeAtLocation(classInfo(type).node) : undefined);
       if (host.kind === 'class') entry.classes = describeClass(type, host, uses);
       if (host.kind === 'function') {
+        try {
+          if (uses.calls) entry.call = ctx.callOf(type, host);
+        } catch (error) {
+          // (A program that only passes functions on stops where one is called that cannot be.)
+          if (direct) throw error;
+        }
         described.push(entry);
         continue;
       }
@@ -312,7 +328,10 @@ export function createDynamicHosts(ctx) {
       if (uses.json && !['map', 'set', 'typed'].includes(host.kind)) {
         entry.json = host.kind === 'date' ? { t: 'date' } : ctx.jsonShape(tsType, type, host.node, 'json');
       }
-      if (uses.inspect) {
+      // (Printing an object with a function in a field stops the program, as printing a function does:
+      // which name Node.js shows for it is not kept.)
+      const functions = host.kind === 'class' && entry.classes.some(({ class: name }) => ctx.functionFields(name));
+      if (uses.inspect && !functions) {
         entry.inspect = host.kind === 'date' ? { t: 'date' } : ctx.inspectShape(tsType, type, host.node);
       }
       described.push(entry);

@@ -7,6 +7,9 @@
 //   function sum<K extends string>(t: Record<K, number>, k: K) {...}   sum(t, 'a')
 //   function sum(t: Record<"a" | "b", number>, k: "a" | "b") {...}     sum(t, 'a')
 //
+// A function written for any function (`F extends (...args: any[]) => any`) passes on the arguments
+// of the one it is given: `(...args: any[]) => fn(...args)` is `(...args: [a: number]) => fn(...args)`.
+//
 // A function called with several lists of types is written once per list (`sum_tsrv0`, ...). A
 // class must have one list, as its objects print and compare by their class. The lists of code
 // inside generic code are known once that code is written out, so the rewrite repeats.
@@ -208,6 +211,7 @@ function plansOf(program, entry, keys, refused, classNames) {
     const angle = list => ({ start: list.pos - 1, end: text.indexOf('>', list.end) + 1, text: '' });
     // The declaration with one list of types written in.
     const inside = (texts, name) => {
+      const functions = item.uses.find(use => use.key === texts.join('\0'))?.types;
       const edits = [angle(item.holder.typeParameters)];
       if (name) edits.push({ start: item.node.name.getStart(), end: item.node.name.end, text: name });
       walk(item.statement, node => {
@@ -218,6 +222,8 @@ function plansOf(program, entry, keys, refused, classNames) {
         return undefined;
       });
       function visit(node) {
+        const passed = passedArguments(node, functions);
+        if (passed) edits.push({ start: node.type.getStart(), end: node.type.end, text: passed });
         const use = item.uses.find(use => use.at === node);
         if (use) {
           if (name) edits.push({ start: use.node.getStart(), end: use.node.end, text: name });
@@ -237,6 +243,34 @@ function plansOf(program, entry, keys, refused, classNames) {
         return undefined;
       }
       return edits;
+    };
+    // The parameters of the function a list of arguments of any type is passed on to, as a tuple.
+    const signatureOf = type => {
+      const signatures = type?.getCallSignatures() ?? [];
+      return signatures.length === 1 && !signatures[0].typeParameters?.length ? signatures[0] : undefined;
+    };
+    const passedArguments = (node, functions) => {
+      if (!ts.isParameter(node) || !node.dotDotDotToken || !ts.isIdentifier(node.name) || !node.type || !node.parent.body) return undefined;
+      const list = checker.getTypeFromTypeNode(node.type);
+      if (!checker.isArrayType(list) || !(checker.getTypeArguments(list)[0].flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) return undefined;
+      const symbol = checker.getSymbolAtLocation(node.name);
+      let taker;
+      walk(node.parent.body, child => {
+        if (taker || !ts.isCallExpression(child) || child.arguments.length !== 1 || !ts.isSpreadElement(child.arguments[0])) return;
+        if (!ts.isIdentifier(child.arguments[0].expression) || checker.getSymbolAtLocation(child.arguments[0].expression) !== symbol) return;
+        const type = checker.getNonNullableType(checker.getTypeAtLocation(child.expression));
+        const index = type.flags & ts.TypeFlags.TypeParameter ? item.parameters.indexOf(type) : -1;
+        if (index >= 0) taker = index;
+      });
+      const given = taker === undefined ? undefined : signatureOf(functions?.[taker]);
+      if (!given) return undefined;
+      return `[${given.parameters.map(parameter => {
+        const declaration = parameter.valueDeclaration;
+        const rest = declaration && ts.isParameter(declaration) && declaration.dotDotDotToken;
+        const optional = declaration && ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
+        const type = checker.typeToString(checker.getTypeOfSymbol(parameter), item.node, ts.TypeFormatFlags.NoTruncation);
+        return `${rest ? '...' : ''}${/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(parameter.name) ? parameter.name : 'value'}${optional ? '?' : ''}: ${type}`;
+      }).join(', ')}]`;
     };
     const within = use => use.file === item.file && use.node.pos >= item.statement.pos && use.node.end <= item.statement.end;
     const outside = item.uses.filter(use => !within(use));

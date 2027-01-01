@@ -2,7 +2,7 @@
 // dense and with holes, compared with Node.
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
-import { rejects } from './support/compare.mjs';
+import { script } from './support/script.mjs';
 
 test('console.log shows arrays of numbers, strings and booleans as util.inspect does', async t => {
   await matchesNode(t, `
@@ -155,9 +155,9 @@ export function typed(): string {
 `);
 });
 
-test('console output of arrays that could change while the arguments run fails at conversion', async t => {
-  await rejects(t, [
-    ['a later argument changes the array', 'export function f(): string { const a = [1]; console.log(a, a.push(2)); return ""; }',
-      /followed by an argument that may change it/u],
-  ]);
+test('the console shows an array as a later argument leaves it', t => {
+  script(t, `
+    function f(): number { const a = [1]; console.log(a, a.push(2)); console.log('%d', a.pop(), a, a.length); return a.length; }
+    console.log(f());
+  `);
 });

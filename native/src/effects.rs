@@ -1250,7 +1250,7 @@ impl<'a> Effects<'a> {
             }
             Expr::Dyn { op, args, .. } => {
                 use crate::ir::DynOp as D;
-                if *op == D::Parse {
+                if matches!(op, D::Parse | D::Call) {
                     self.fatal = true;
                     self.throws = true;
                 }
@@ -1271,6 +1271,7 @@ impl<'a> Effects<'a> {
                             | D::ConstructorIs
                             | D::ConstructorName
                             | D::CallMissing
+                            | D::Method
                             | D::Keys
                             | D::Values
                             | D::Entries

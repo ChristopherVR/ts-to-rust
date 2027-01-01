@@ -108,10 +108,19 @@ function digest(text: string): number {
 const LOCALES: string[] = ${tags};
 const CODES: string[] = ['USD', 'eur', 'JPY', 'CHF', 'ATS', 'ADP', 'BHD', 'ILS', 'INR', 'CNY', 'BYB', 'VEF', 'XXX', 'XQQ', 'abc'];
 const AMOUNTS = [-1234567.5, 1, 0, -0, 0.005, NaN, 1e21, 21];
-export function symbols(): string {
-  return ascii(LOCALES.map(locale => locale + ':' + digest(CODES.map(currency =>
-    AMOUNTS.map(amount => amount.toLocaleString(locale, { style: 'currency', currency })).join(';')).join('|'))).join(' '));
+// A part of the locales at a time: Node.js holds some 150 KB for each format it made until it
+// collects garbage, which the comparison does between the exports it calls. (One format serves
+// all amounts for the same reason: one for each took 14 GB.)
+function symbols(part: number): string {
+  return ascii(LOCALES.filter((_, index) => index % 4 === part).map(locale => locale + ':' + digest(CODES.map(currency => {
+    const format = new Intl.NumberFormat(locale, { style: 'currency', currency });
+    return AMOUNTS.map(amount => format.format(amount)).join(';') + (-98765.5).toLocaleString(locale, { style: 'currency', currency });
+  }).join('|'))).join(' '));
 }
+export function symbols0(): string { return symbols(0); }
+export function symbols1(): string { return symbols(1); }
+export function symbols2(): string { return symbols(2); }
+export function symbols3(): string { return symbols(3); }
 export function narrow(): string {
   return ascii(LOCALES.map(locale => locale + ':' + digest(CODES.map(currency => {
     const format = new Intl.NumberFormat(locale, { style: 'currency', currency, currencyDisplay: 'narrowSymbol',
@@ -126,7 +135,7 @@ export function sample(locale: string, currency: string): string {
 export function samples(): string {
   return ['de-CH', 'ja', 'ar-EG'].map(locale => CODES.map(currency => sample(locale, currency)).join(';')).join('|');
 }
-`, ['symbols', 'narrow', 'samples']);
+`, ['symbols0', 'symbols1', 'symbols2', 'symbols3', 'narrow', 'samples']);
 });
 
 test('currency names and compact notation need a literal locale for a code known only at run time', async t => {

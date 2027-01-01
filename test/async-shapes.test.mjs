@@ -55,8 +55,6 @@ export async function run(): Promise<string> {
 `, ['run'], {}, true));
 
 test('arrows whose annotation gives another signature still fail', t => rejects(t, [
-  ['a rest parameter', `const sum: (...values: number[]) => number = (...values) => values.length;
-export function run(): number { return sum(1, 2); }`, /annotate the arrow parameters and return type directly/u],
   ['two signatures', `interface F { (value: string): string; (value: number): string }
 const show: F = (value: string | number) => String(value);
 export function run(): string { return show(1); }`, /annotate the arrow parameters and return type directly/u],

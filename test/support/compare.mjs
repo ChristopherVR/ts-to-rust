@@ -6,11 +6,17 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 import { frontEnd } from './front-end.mjs';
 import { nativeDependencies, runRustMain, writeGenerated } from './host.mjs';
 
 const require = createRequire(import.meta.url);
+// Collects garbage: Node.js does not count what `Intl` objects hold outside its heap, so a program
+// that makes thousands of them would take gigabytes.
+setFlagsFromString('--expose-gc');
+const collect = runInNewContext('gc');
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
 
@@ -57,7 +63,10 @@ export async function compareStrings(t, source, names, modules = {}, awaited = f
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
   const expected = [];
-  for (const name of names) expected.push(JSON.stringify(awaited ? await js[name]() : js[name]()));
+  for (const name of names) {
+    expected.push(JSON.stringify(awaited ? await js[name]() : js[name]()));
+    if (source.includes('Intl.') || source.includes('toLocale')) collect();
+  }
   success(compile());
   const rust = read('generated.rs');
   writeGenerated(root, rust);

@@ -3209,6 +3209,7 @@ impl<'m> Emitter<'m> {
                                 | DynOp::Fill
                                 | DynOp::CopyWithin
                                 | DynOp::Splice
+                                | DynOp::Call
                                 | DynOp::Parse,
                             ..
                         }
@@ -5778,16 +5779,23 @@ impl<'m> Emitter<'m> {
                 let mut outside = String::new();
                 let identity = if let Some(name) = identity {
                     if !captured.contains(&name)
-                        || scope
-                            .get(name)
-                            .and_then(|v| v.ty.func_signature())
-                            .is_none()
+                        || scope.get(name).is_none_or(|v| {
+                            v.ty.func_signature().is_none() && v.ty != Scalar::dynamic()
+                        })
                     {
                         return invalid("a signature adapter must capture its source function");
                     }
                     let source = self.emitted_name(name, scope);
-                    write!(outside, "let __tsr_identity = {source}.identity(); ")
-                        .expect("writing to a String cannot fail");
+                    let address = if scope.get(name).is_some_and(|v| v.ty == Scalar::dynamic()) {
+                        " as usize"
+                    } else {
+                        ""
+                    };
+                    write!(
+                        outside,
+                        "let __tsr_identity = {source}.identity(){address}; "
+                    )
+                    .expect("writing to a String cannot fail");
                     "__tsr_identity"
                 } else {
                     "0"

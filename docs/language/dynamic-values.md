@@ -107,12 +107,34 @@ Supported operations on a dynamic value:
 - An inherited property read as a value (`value.toString`, `list['map']`, `value.constructor`) is the built-in function: `typeof` gives `'function'`, `===` compares which function it is (`({}).toString === [].toString` is false, `''.trimLeft === ''.trimStart` is true), `name` and `length` read its name and arity, `String` gives `function toString() { [native code] }`, and `JSON.stringify` skips it (or writes `null` in an array). The prototypes' property lists are Node 24's.
 - Converting an object with an own `toString` (a data property, which is not callable) to a string or number throws `TypeError: Cannot convert object to primitive value`, as JavaScript's ToPrimitive does.
 - On an array TypeScript proved one (`Array.isArray`): `join`, `indexOf`, `lastIndexOf`, `includes` (SameValueZero), `slice`, `at` and `concat`, and the callback methods `map`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `some`, `every`, `forEach`, `reduce` and `flatMap`. The callback methods walk the array in place as JavaScript does: the length is read once before the first call, and each element when its turn comes, so a callback may change the array (elements it pushes are not visited, elements it changes are seen, a shortened array ends the walk early, skipping or reading as `undefined` as each method does with holes). `map` skips holes and retains their positions when the result stays dynamic. This also works for primitive results consumed directly by `join`, `slice`, other array reads, `length`, `Object.keys`, `Object.values`, `Object.entries`, `Object.hasOwn` and `JSON.stringify`. A result stored as a static Rust vector still requires a dense array. `filter` and `find` with a type guard to a primitive type (`(item): item is string => ...`) return the elements read as that type; a guard to a record type fails at conversion.
-- Methods of a value typed `any`: the value is tested when the method is called. The array methods above (and `push`, `pop`, `shift`, `unshift`, `splice`, `fill`, `reverse`, `copyWithin`) run on an array; the string methods (`toUpperCase`, `split`, `startsWith`, `replace`, `padStart` and the rest) on a string; `toFixed`, `toPrecision` and `toExponential` on a number; `includes`, `indexOf`, `lastIndexOf`, `slice`, `at` and `concat` on either an array or a string. A value without the method throws Node.js's `TypeError` (`data.users.map is not a function`, `Cannot read properties of undefined (reading 'map')`). An object of the program held by the value stops the program (its class may have a method of that name).
+- Methods of a value typed `any`: the value is tested when the method is called. The array methods above (and `push`, `pop`, `shift`, `unshift`, `splice`, `fill`, `reverse`, `copyWithin`) run on an array; the string methods (`toUpperCase`, `split`, `startsWith`, `replace`, `padStart` and the rest) on a string; `toFixed`, `toPrecision` and `toExponential` on a number; `includes`, `indexOf`, `lastIndexOf`, `slice`, `at` and `concat` on either an array or a string. A value without the method throws Node.js's `TypeError` (`data.users.map is not a function`, `Cannot read properties of undefined (reading 'map')`). An object of a class that has a method of that name runs [its method](#calling-what-a-value-holds).
 - Arithmetic and comparisons with a value typed `any`: `+` (joining when either side converts to a string), `-`, `*`, `/`, `%`, `**`, unary `-` and `+`, `<`, `<=`, `>`, `>=`, and compound assignments of a number, string or `any` local. A `+=` that would leave a number variable holding a string stops the program. A bigint held by a dynamic value stops the program.
 - `Array.isArray(value)`, `value instanceof Array`, `Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger`, `Number.isNaN`.
 - `String(value)`, template literals and `+` with a string (ToString: arrays are joined with commas, objects are `[object Object]`), `Number(value)` (ToNumber), `Boolean(value)`.
 - `for (const item of value)` over an array, also `for (const [key, item] of Object.entries(value))`: the length is read again before every step, so items the body pushes are visited.
 - Object literals `{ key: value, [computed]: value, 7: value }` and array literals where a dynamic value is expected.
+
+## Calling what a value holds
+
+Older TypeScript keeps functions and services in `any` values. They are called as they are in JavaScript:
+
+```ts
+class Store {
+  private rows: Record<string, any> = {};
+  set(key: string, value: any): this { this.rows[key] = value; return this; }
+  get(key: string): any { return this.rows[key]; }
+}
+const store: any = new Store();
+store.set('a', 1).set('b', { n: 2 });
+const actions: any = { double: (n: number) => n * 2 };
+console.log(store.get('b').n, actions.double(4)); // 2 8
+```
+
+- A function held by an `any` value, one of its properties (`actions.double(4)`, `actions[name](4)`) and a method of an object of a class take the arguments as the types their parameters declare, missing ones as `undefined`, and a rest parameter takes those that are left. A value that is no function throws Node.js's `TypeError` (`store.close is not a function`).
+- An argument of another type than the parameter declares stops the program: the compiled function has no place for it.
+- A function passed where one of another type is expected (`emitter.on('open', (name: string) => ...)` of a method taking `(...args: any[]) => void`) is called with the values converted, and is still the same function to `===`, so that `off` finds it.
+- The library's type `Function` is `(...args: any[]) => any`.
+- These fail at conversion: generic methods, and a function whose last parameter is an array where another function of the same compiled type has a rest parameter.
 
 ## Static values in dynamic places
 

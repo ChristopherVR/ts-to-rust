@@ -3,28 +3,36 @@
 
 use super::paths::{part_of_name, runtime_module_end, skipped};
 
-/// Just after the bracket that closes the one at `open`.
-fn closed(source: &str, open: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let (mut at, mut depth) = (open, 0usize);
-    while at < bytes.len() {
-        if let Some(end) = skipped(source, at) {
-            at = end;
-            continue;
-        }
-        match bytes[at] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(at + 1);
-                }
+/// Just after the bracket that closes the one at each offset, found in one pass: a ladder of a
+/// thousand `if`s has a thousand blocks inside one another.
+struct Brackets(std::collections::HashMap<usize, usize>);
+
+impl Brackets {
+    fn of(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let (mut at, mut open, mut closed) = (0, Vec::new(), std::collections::HashMap::new());
+        while at < bytes.len() {
+            if let Some(end) = skipped(source, at) {
+                at = end;
+                continue;
             }
-            _ => {}
+            match bytes[at] {
+                b'(' | b'[' | b'{' => open.push(at),
+                b')' | b']' | b'}' => {
+                    if let Some(start) = open.pop() {
+                        closed.insert(start, at + 1);
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
         }
-        at += 1;
+        Self(closed)
     }
-    None
+
+    fn closed(&self, open: usize) -> Option<usize> {
+        self.0.get(&open).copied()
+    }
 }
 
 /// Where the next token starts.
@@ -42,7 +50,7 @@ fn is_word(source: &str, at: usize, word: &str) -> bool {
 }
 
 /// The end of the `if` at `at`, with each `else` it has.
-fn end_of_if(source: &str, mut at: usize) -> Option<usize> {
+fn end_of_if(source: &str, brackets: &Brackets, mut at: usize) -> Option<usize> {
     let bytes = source.as_bytes();
     loop {
         // The condition, up to the block. (One that has a block of its own is not followed by
@@ -50,12 +58,12 @@ fn end_of_if(source: &str, mut at: usize) -> Option<usize> {
         let mut open = at;
         while *bytes.get(open)? != b'{' {
             open = match bytes[open] {
-                b'(' | b'[' => closed(source, open)?,
+                b'(' | b'[' => brackets.closed(open)?,
                 b';' | b'}' | b')' | b']' => return None,
                 _ => skipped(source, open).unwrap_or(open + 1),
             };
         }
-        let end = closed(source, open)?;
+        let end = brackets.closed(open)?;
         let next = token(source, end);
         if !is_word(source, next, "else") {
             return Some(end);
@@ -63,7 +71,7 @@ fn end_of_if(source: &str, mut at: usize) -> Option<usize> {
         let after = token(source, next + "else".len());
         if !is_word(source, after, "if") {
             return (bytes.get(after) == Some(&b'{'))
-                .then(|| closed(source, after))
+                .then(|| brackets.closed(after))
                 .flatten();
         }
         at = after;
@@ -73,6 +81,7 @@ fn end_of_if(source: &str, mut at: usize) -> Option<usize> {
 /// `source` with `else if c { … }` for `else { if c { … } }`. The runtime's modules stay as they are.
 pub(super) fn with_else_ifs(source: &str) -> String {
     let bytes = source.as_bytes();
+    let brackets = Brackets::of(source);
     let mut dropped = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
@@ -89,7 +98,7 @@ pub(super) fn with_else_ifs(source: &str) -> String {
             let inner = token(source, open + 1);
             if bytes.get(open) == Some(&b'{')
                 && is_word(source, inner, "if")
-                && let Some(end) = end_of_if(source, inner)
+                && let Some(end) = end_of_if(source, &brackets, inner)
                 && bytes.get(token(source, end)) == Some(&b'}')
             {
                 dropped.push((open, inner));

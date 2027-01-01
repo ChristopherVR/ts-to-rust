@@ -196,6 +196,10 @@ pub(crate) struct Host {
     /// What `console.log` shows, where the program prints dynamic values.
     #[serde(default)]
     pub inspect: Option<InspectShape>,
+    /// The function that calls a held function with an array of dynamic arguments, where the
+    /// program calls dynamic values.
+    #[serde(default)]
+    pub call: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy)]
@@ -226,6 +230,16 @@ pub(crate) struct HostClass {
     pub to_string: Option<String>,
     #[serde(default, rename = "toJson")]
     pub to_json: Option<String>,
+    /// The methods the program calls dynamic values by.
+    #[serde(default)]
+    pub methods: Vec<HostMethod>,
+}
+
+/// A method and the function calling it with the object and a dynamic array of arguments.
+#[derive(Debug, Deserialize)]
+pub(crate) struct HostMethod {
+    pub key: String,
+    pub call: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -958,6 +972,12 @@ pub(crate) enum DynOp {
     /// `value[key]()` where the property is not a function (`[value, key]`, `name`: the
     /// callee as V8 prints it): the `TypeError` JavaScript throws.
     CallMissing,
+    /// `value.name` about to be called (`[value, key]`), where the library has methods of that
+    /// name too, which only a value of the program's own takes.
+    Method,
+    /// `value(...args)` (`[value, args]`, `name`: the callee as V8 prints it), calling the
+    /// function of the program the value holds.
+    Call,
     /// The receiver of a method call on an `any` value, tested for having the method (`name`:
     /// the method, then on a second line the callee as V8 prints it): an array, a string, a
     /// number, or an array or string.

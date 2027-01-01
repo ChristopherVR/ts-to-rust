@@ -4613,7 +4613,14 @@ export function createHost(ctx) {
           // An iterator result holding primitives: nothing changes it.
           || primitiveStep(value.type);
         const later = !fresh && inputs.slice(index + 1).find(next => ts.isSpreadElement(next) ? !ctx.isPure(strip(next.expression)) : !settled(next));
-        if (later) fail(later, `${what} output of an object followed by an argument that may change it is unsupported (the object is shown after every argument runs)`);
+        if (later) {
+          try {
+            fail(later, `${what} output of an object followed by an argument that may change it is unsupported (the object is shown after every argument runs)`);
+          } catch (error) {
+            // (Written with its arguments in locals, the call may be taken: see `shownArguments`.)
+            throw Object.assign(error, { shownArguments: true });
+          }
+        }
         // `%s` of an Error whose class converts itself prints what `String` gives.
         const text = converted[index] === 's' && ctx.errorString(strip(arg), value);
         if (text) {
@@ -4650,6 +4657,8 @@ export function createHost(ctx) {
   // Whether evaluating `node` runs no code of the program and changes nothing it can see:
   // names, literals and operators (`isPure`), array and object literals, functions, and
   // built-in constructors and conversions and `util.format`/`util.inspect` of such values.
+  const ELEMENT_CALLS = new Set(['map', 'filter', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex',
+    'flatMap', 'forEach', 'reduce', 'reduceRight']);
   const SETTLED_CALLS = new Set(['Map', 'Set', 'Date', 'Symbol', 'BigInt', 'String', 'Number', 'Boolean',
     ...TYPED.keys(), ...FLOAT_TYPED.keys()]);
   // A primitive (also optional): converting it to text runs no code of the program.
@@ -4666,14 +4675,29 @@ export function createHost(ctx) {
     return toJson ??= ctx.sourceFiles().some(scan);
   }
 
+  // Converting any value of the program to text runs none of its code.
+  const convertsPlainly = () => !ctx.declaresMember('toString', 'valueOf', 'Symbol.toPrimitive', 'join');
+  const anyTyped = node => Boolean(checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any);
+  // `row.name.toUpperCase()` of an `any` value: a method by this name is the one of strings, numbers
+  // or arrays, where the program has none of its own.
+  const ANY_READS = new Set(['at', 'charAt', 'charCodeAt', 'codePointAt', 'concat', 'endsWith', 'includes', 'indexOf', 'join',
+    'lastIndexOf', 'padEnd', 'padStart', 'repeat', 'slice', 'split', 'startsWith', 'substring', 'toFixed', 'toLowerCase',
+    'toString', 'toUpperCase', 'trim', 'trimEnd', 'trimStart']);
+
   // A call of a built-in method that only reads: of a string or number, `Object.keys` and its
-  // kin, `Math`, and the searches and copies of arrays, Maps and Sets. No argument is a function.
+  // kin, `Math`, and the searches and copies of arrays, Maps and Sets. A function is an argument only
+  // of the array methods that call it with each element, and changes nothing itself.
   function readingCall(node) {
     const callee = strip(node.expression);
+    if (ts.isPropertyAccessExpression(callee) && anyTyped(callee.expression)) {
+      return ANY_READS.has(callee.name.text) && settled(callee.expression) && node.arguments.every(argument => settled(argument) && scalar(argument))
+        && !ctx.declaresMember(callee.name.text) && convertsPlainly();
+    }
     if (!ts.isPropertyAccessExpression(callee) || !libraryDeclared(checker.getSymbolAtLocation(callee.name))) return false;
-    if (!node.arguments.every(argument => !ts.isSpreadElement(argument) && settled(argument)
-        && !checker.getTypeAtLocation(argument).getCallSignatures().length)) return false;
     const name = callee.name.text, receiver = strip(callee.expression);
+    const called = ELEMENT_CALLS.has(name) && node.arguments.length > 0 && ctx.changesNothing(node.arguments[0]);
+    if (!node.arguments.every((argument, index) => !ts.isSpreadElement(argument) && settled(argument)
+        && (called && index === 0 || !checker.getTypeAtLocation(argument).getCallSignatures().length))) return false;
     if (ts.isIdentifier(receiver) && libraryDeclared(checker.getSymbolAtLocation(receiver))) {
       if (receiver.text === 'Math') return node.arguments.every(scalar);
       if (receiver.text === 'Object') return ['keys', 'values', 'entries', 'hasOwn'].includes(name);
@@ -4692,7 +4716,7 @@ export function createHost(ctx) {
       // (`join` converts the elements, which runs an object's own `toString`.)
       const primitive = (element.isUnion() ? element.types : [element]).every(part => part.flags
         & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null));
-      return ['includes', 'indexOf', 'lastIndexOf', 'slice', 'at'].includes(name) || primitive && name === 'join';
+      return called || ['includes', 'indexOf', 'lastIndexOf', 'slice', 'at', 'concat'].includes(name) || primitive && name === 'join';
     }
     return ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet'].includes(type.symbol?.name) && ['get', 'has'].includes(name);
   }
@@ -4714,7 +4738,8 @@ export function createHost(ctx) {
         || ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && settled(property.initializer));
     }
     if (ts.isTemplateExpression(node)) {
-      return node.templateSpans.every(span => (scalar(span.expression) || builtinError(span.expression)) && settled(span.expression));
+      return node.templateSpans.every(span => (scalar(span.expression) || builtinError(span.expression)
+        || anyTyped(span.expression) && convertsPlainly()) && settled(span.expression));
     }
     if (ts.isConditionalExpression(node)) return [node.condition, node.whenTrue, node.whenFalse].every(settled);
     if (ts.isBinaryExpression(node)) return !ts.isAssignmentOperator(node.operatorToken.kind) && settled(node.left) && settled(node.right);

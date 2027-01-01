@@ -205,7 +205,6 @@ test('arrays fail closed where JavaScript reference identity would be observable
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['export function f(a: number[]): number { return a[0] + 1; }', /TS2532|TS18048|unsupported operand/u],
-    ['export function f(): number { const a = []; return a.length; }', /annotate it|implicitly has type|TS7034|TS7005/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

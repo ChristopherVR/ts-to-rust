@@ -23,6 +23,8 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::ConstructorIs
             | D::ConstructorName
             | D::CallMissing
+            | D::Call
+            | D::Method
             | D::Keys
             | D::Iterate
             | D::Destructure
@@ -151,6 +153,18 @@ impl Emitter<'_> {
         Ok(receiver)
     }
 
+    /// A reference to a dynamic value: a borrowed local is one already.
+    fn dyn_reference(&self, arg: &Expr, scope: &Scopes) -> Result<String> {
+        let receiver = self.dyn_receiver(arg, scope)?;
+        let lent = matches!(arg, Expr::Variable { name }
+            if scope.get(name).is_some_and(|local| local.borrowed && !local.mutable));
+        Ok(if lent {
+            receiver
+        } else {
+            format!("&{receiver}")
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dyn_expression(
         &self,
@@ -197,6 +211,8 @@ impl Emitter<'_> {
             | D::And
             | D::Done
             | D::CallMissing
+            | D::Call
+            | D::Method
             | D::Item => 2..=2,
             D::Set | D::SetAt | D::Reorder => 3..=3,
             _ => 1..=1,
@@ -299,8 +315,8 @@ impl Emitter<'_> {
             D::Truthy => (Scalar::Bool, format!("{}.truthy()", receiver()?)),
             D::Equals => {
                 let left = receiver()?;
-                let right = self.dyn_receiver(&args[1], scope)?;
-                (Scalar::Bool, format!("{left}.strict_equals(&{right})"))
+                let right = self.dyn_reference(&args[1], scope)?;
+                (Scalar::Bool, format!("{left}.strict_equals({right})"))
             }
             D::LooseEquals => {
                 let left = self.dyn_value(&args[0], scope)?;
@@ -392,6 +408,21 @@ impl Emitter<'_> {
                 value,
                 self.dyn_throwing(format!("{}.constructor_name()", receiver()?), propagate),
             ),
+            D::Method => {
+                let method = if name == Some("own") {
+                    "member"
+                } else {
+                    "method"
+                };
+                let call = format!("{}.{method}({})", receiver()?, text(1)?);
+                (value, self.dyn_throwing(call, propagate))
+            }
+            D::Call => {
+                let target = receiver()?;
+                let arguments = self.dyn_value(&args[1], scope)?;
+                let call = format!("{target}.call(&{arguments}, {})", Self::callee_text(name));
+                (value, self.dyn_throwing(call, propagate))
+            }
             D::CallMissing => (
                 value,
                 self.dyn_throwing(
@@ -431,14 +462,14 @@ impl Emitter<'_> {
             }
             D::IndexOf | D::LastIndexOf | D::Includes => {
                 let target = receiver()?;
-                let needle = self.dyn_receiver(&args[1], scope)?;
+                let needle = self.dyn_reference(&args[1], scope)?;
                 let from = self.dyn_position(args.get(2), scope)?;
                 let (method, ty) = match op {
                     D::IndexOf => ("index_of", Scalar::F64),
                     D::LastIndexOf => ("last_index_of", Scalar::F64),
                     _ => ("includes", Scalar::Bool),
                 };
-                (ty, format!("{target}.{method}(&{needle}, {from})"))
+                (ty, format!("{target}.{method}({needle}, {from})"))
             }
             D::Slice => {
                 let target = receiver()?;

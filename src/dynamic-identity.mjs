@@ -14,7 +14,7 @@ const COMPARISONS = new Set(['equals', 'looseequals', 'indexof', 'lastindexof', 
 // Operations that read a value, make a new one or convert it: none can tell a copy apart.
 const READS = new Set(['box', 'unbox', 'ishost', 'undefined', 'null', 'typeof', 'typeis', 'isarray', 'isnullish', 'truthy', 'get',
   'getat', 'has', 'hasown', 'keys', 'values', 'entries', 'hasownproperty', 'calltostring', 'constructoris', 'constructorname',
-  'callmissing', 'expectarray', 'expecttext', 'expectnumber', 'expectsequence', 'add', 'compare', 'numeric', 'snapshot', 'iterate',
+  'callmissing', 'method', 'expectarray', 'expecttext', 'expectnumber', 'expectsequence', 'add', 'compare', 'numeric', 'snapshot', 'iterate',
   'join', 'slice', 'at', 'concat', 'text', 'number', 'isfinite', 'isinteger', 'issafeinteger', 'isnan', 'array', 'object', 'hole',
   'spread', 'parse', 'coalesce', 'or', 'and', 'fromoptional', 'done', 'item']);
 // Collections keyed by dynamic values, which look an object up by its identity.

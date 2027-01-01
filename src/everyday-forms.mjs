@@ -35,6 +35,14 @@
 //   new Set(maybe)                          new Set((maybe) ?? [])
 //   typeof Intl.X === 'function' ? a : b  a
 //   const { a, b: c = d } = o ?? {};      const a = o?.a, c = o?.b ?? d;
+//   Object.assign({}, a, b)                 ({ ...a, ...b })
+//   callback: Function                      callback: (...args: any[]) => any
+//   row.when.getTime()                      (row.when as Date).getTime(), of an `any` value
+//   const limit: any = 5;                   const limit = 5;
+//   const sum: (...n: number[]) => number = (...n) => f(n);  const sum = (...n: number[]): number => f(n);
+//   const mix = []; mix.push(1, 'a');       const mix: (number | string)[] = []; mix.push(1, 'a');
+//   xs.map(this.show, this)                 xs.map((v) => this.show(v))
+//   xs.forEach(function (x) { this.f(x) }, this)  xs.forEach((x) => { this.f(x) })
 //   if (Array.isArray(xs)) xs.map(f)        if (Array.isArray(xs)) (xs as readonly T[]).map(f), which TypeScript types any[]
 //   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
@@ -61,8 +69,10 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
+// Those for a program refused because of an object the console shows.
+export const SHOWN_FORMS = [shownArguments];
 // Those that types written in place of a type parameter can call for (src/specialize.mjs).
 export const SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 
@@ -76,6 +86,20 @@ export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FOR
       && /\bcatch\b|\ballSettled\b|\.then\s*\(|\bPromise\.any\b|\buncaughtException\b|\bunhandledRejection\b/u.test(file.text));
     const context = { checker, catches, isLibrary: file => base.isSourceFileDefaultLibrary(file),
       exact: base.getCompilerOptions().exactOptionalPropertyTypes };
+    // Whether the program gives a member this name.
+    let members;
+    context.declares = name => {
+      if (!members) {
+        members = new Set();
+        const scan = node => {
+          if ((ts.isClassElement(node) || ts.isTypeElement(node) || ts.isObjectLiteralElement(node)) && node.name) members.add(node.name.text ?? node.name.getText());
+          if (ts.isBinaryExpression(node) && ts.isPropertyAccessExpression(node.left)) members.add(node.left.name.text);
+          ts.forEachChild(node, scan);
+        };
+        for (const file of base.getSourceFiles()) if (!file.isDeclarationFile) scan(file);
+      }
+      return members.has(name);
+    };
     // The edits of each expression.
     const places = [];
     for (const file of projectModules(base, checker, base.getSourceFile(entry.fileName))) {
@@ -1286,4 +1310,216 @@ function emptyArms(node, list, { checker }) {
   const other = checker.getNonNullableType(checker.getTypeAtLocation(parent.whenTrue === at ? parent.whenFalse : parent.whenTrue));
   if (!checker.isArrayType(other) || isEmptyArray(strip(parent.whenTrue === at ? parent.whenFalse : parent.whenTrue))) return;
   list.push({ start: node.getStart(), end: node.end, text: `([] as ${checker.typeToString(other, node, ts.TypeFormatFlags.NoTruncation)})` });
+}
+
+// `console.log(list, change())` shows the list after the change: the arguments are evaluated in
+// order into locals, then shown.
+//
+//   console.log('now', list, change());     { const a = list, b = change(); console.log('now', a, b); }
+function shownArguments(node, list, { checker }) {
+  if (!ts.isCallExpression(node) || !/^console\.\w+$/u.test(node.expression.getText()) || node.arguments.length < 2
+      || node.arguments.some(ts.isSpreadElement)) return;
+  const arrow = ts.isArrowFunction(node.parent) && node.parent.body === node;
+  if (!arrow && !ts.isExpressionStatement(node.parent)) return;
+  const primitive = argument => {
+    const type = checker.getTypeAtLocation(argument);
+    return (type.isUnion() ? type.types : [type]).every(part => !(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive
+      | ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)));
+  };
+  const runs = argument => {
+    let found = false;
+    (function visit(at) {
+      if (ts.isFunctionLike(at)) return;
+      if (ts.isCallExpression(at) || ts.isNewExpression(at) || ts.isTemplateExpression(at) || ts.isAwaitExpression(at) || ts.isDeleteExpression(at)
+        || ts.isBinaryExpression(at) && ts.isAssignmentOperator(at.operatorToken.kind)
+        || (ts.isPrefixUnaryExpression(at) || ts.isPostfixUnaryExpression(at)) && [K.PlusPlusToken, K.MinusMinusToken].includes(at.operator)) found = true;
+      ts.forEachChild(at, visit);
+    })(argument);
+    return found;
+  };
+  const args = [...node.arguments];
+  if (!args.some((argument, index) => !primitive(argument) && args.slice(index + 1).some(runs))) return;
+  const kept = argument => ts.isLiteralExpression(argument) || ts.isFunctionLike(argument)
+    || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(argument.kind) || argument.getText() === 'undefined';
+  const end = arrow ? node : node.parent;
+  const names = args.map((argument, index) => (kept(argument) ? argument.getText() : `__tsr_shown${index}`));
+  // (Each argument stays where it stands, so that an error in it names its place.)
+  const bound = args.map((argument, index) => ({ argument, index })).filter(({ argument }) => !kept(argument));
+  let from = node.getStart();
+  for (const { argument, index } of bound) {
+    list.push({ start: from, end: argument.getStart(), text: `${from === node.getStart() ? '{ ' : '; '}const __tsr_shown${index} = ` });
+    from = argument.end;
+  }
+  list.push({ start: from, end: end.end, text: `; ${node.expression.getText()}(${names.join(', ')}); }` });
+}
+
+// `Object.assign({}, a, b)`: the properties of both in a new object, and those a literal writes
+// (`Object.assign({ retries: 3 }, options)`).
+function assignedCopies(node, list, { checker, isLibrary }) {
+  if (!ts.isCallExpression(node) || node.expression.getText() !== 'Object.assign' || node.arguments.length < 2
+      || node.arguments.some(ts.isSpreadElement) || ts.isExpressionStatement(node.parent)) return;
+  const declarations = checker.getSymbolAtLocation(node.expression.name)?.declarations;
+  if (!declarations?.length || !declarations.every(declaration => isLibrary(declaration.getSourceFile()))) return;
+  const written = argument => {
+    const literal = strip(argument);
+    return ts.isObjectLiteralExpression(literal) && literal.properties.every(property => ts.isSpreadAssignment(property)
+      || (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) && !ts.isComputedPropertyName(property.name))
+      ? literal.properties : undefined;
+  };
+  if (!written(node.arguments[0])) return;
+  const names = argument => checker.getPropertiesOfType(checker.getTypeAtLocation(argument)).map(property => property.name);
+  const parts = node.arguments.flatMap((argument, index) => {
+    const properties = written(argument);
+    if (!properties) return [`...(${argument.getText()})`];
+    // (TypeScript refuses a property written out that what follows always replaces.)
+    const later = new Set(node.arguments.slice(index + 1).flatMap(names));
+    return properties.some(property => property.name && later.has(property.name.text)) ? [`...(${strip(argument).getText()})`]
+      : properties.map(property => property.getText());
+  });
+  list.push({ start: node.getStart(), end: node.end, text: `({ ${parts.join(', ')} })` });
+}
+
+// The library's `Function`, a function called with any arguments.
+function anyFunctions(node, list, { checker, isLibrary }) {
+  if (!ts.isTypeReferenceNode(node) || !ts.isIdentifier(node.typeName) || node.typeName.text !== 'Function') return;
+  const declarations = checker.getSymbolAtLocation(node.typeName)?.declarations;
+  if (!declarations?.length || !declarations.every(declaration => isLibrary(declaration.getSourceFile()))) return;
+  list.push({ start: node.getStart(), end: node.end, text: '((...args: any[]) => any)' });
+}
+
+// A method only Dates have, called on an `any` value: the value is one, or the call fails.
+const DATE_METHODS = new Set(Object.getOwnPropertyNames(Date.prototype).filter(name => /^(?:[gs]et|to(?:ISO|UTC|Date|Time|LocaleDate|LocaleTime)|toGMT)/u.test(name)));
+function anyDates(node, list, { checker, declares }) {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.questionDotToken
+      || !DATE_METHODS.has(node.expression.name.text) || declares(node.expression.name.text)) return;
+  const receiver = node.expression.expression;
+  if (!(checker.getTypeAtLocation(receiver).flags & ts.TypeFlags.Any) || strip(receiver) !== receiver) return;
+  list.push({ start: receiver.getStart(), end: receiver.getStart(), text: '(' }, { start: receiver.end, end: receiver.end, text: ' as Date)' });
+}
+
+// A constant of type `any` given a string, number or boolean is one.
+function plainConstants(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || node.type?.kind !== K.AnyKeyword || !ts.isIdentifier(node.name) || !node.initializer
+      || !(ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const)) return;
+  const type = checker.getTypeAtLocation(node.initializer);
+  if (!(type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike))) return;
+  const wide = checker.typeToString(checker.getBaseTypeOfLiteralType(type));
+  list.push({ start: node.type.getStart(), end: node.type.end, text: wide });
+}
+
+// A function constant of a module whose type ends with a rest parameter: its own parameters say
+// so, those it does not name included.
+function restConstants(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || !node.type || !ts.isIdentifier(node.name) || !node.initializer
+      || !ts.isVariableStatement(node.parent.parent) || !ts.isSourceFile(node.parent.parent.parent)
+      || !(ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const)) return;
+  const arrow = strip(node.initializer);
+  if (!ts.isArrowFunction(arrow) || arrow.typeParameters?.length || arrow.parameters.some(parameter => parameter.initializer || parameter.questionToken)) return;
+  const signatures = checker.getTypeFromTypeNode(node.type).getCallSignatures();
+  if (signatures.length !== 1 || signatures[0].typeParameters?.length) return;
+  const last = signatures[0].parameters.at(-1)?.valueDeclaration;
+  if (!last || !ts.isParameter(last) || !last.dotDotDotToken) return;
+  const fixed = signatures[0].parameters.length - 1;
+  const written = type => checker.typeToString(type, node, ts.TypeFormatFlags.NoTruncation);
+  const rest = checker.getTypeOfSymbol(signatures[0].parameters.at(-1));
+  if (!checker.isArrayType(rest)) return;
+  const typed = parameter => (parameter.type ? parameter.getText() : `${parameter.getText()}: ${written(checker.getTypeAtLocation(parameter))}`);
+  const parameters = arrow.parameters.slice(0, fixed).map(typed);
+  signatures[0].parameters.slice(parameters.length, fixed)
+    .forEach((parameter, index) => parameters.push(`_unused${index}: ${written(checker.getTypeOfSymbol(parameter))}`));
+  // The parameters in the place of the rest parameter: itself, or names for its first elements.
+  const named = arrow.parameters.slice(fixed);
+  if (arrow.parameters.slice(0, fixed).some(parameter => parameter.dotDotDotToken)) return;
+  const itself = named.length === 1 && named[0].dotDotDotToken;
+  if (!itself && named.some(parameter => !ts.isIdentifier(parameter.name))) return;
+  parameters.push(itself ? typed(named[0]) : `...${named.length ? '__tsr_rest' : '_rest'}: ${written(rest)}`);
+  const result = arrow.type?.getText() ?? written(checker.getReturnTypeOfSignature(signatures[0]));
+  const start = (arrow.getChildren().find(child => child.kind === K.OpenParenToken) ?? arrow.parameters[0]).getStart();
+  list.push({ start, end: arrow.equalsGreaterThanToken.getStart(), text: `(${parameters.join(', ')}): ${result} ` });
+  if (!itself && named.length) {
+    const reads = named.map((parameter, index) => (parameter.dotDotDotToken ? `const ${parameter.name.text} = __tsr_rest.slice(${index}); `
+      : `let ${parameter.name.text} = __tsr_rest[${index}]!; `)).join('');
+    if (ts.isBlock(arrow.body)) list.push({ start: arrow.body.getStart() + 1, end: arrow.body.getStart() + 1, text: ` ${reads}` });
+    else {
+      const gives = checker.getReturnTypeOfSignature(signatures[0]).flags & ts.TypeFlags.Void ? '' : 'return ';
+      list.push({ start: arrow.body.getStart(), end: arrow.body.getStart(), text: `{ ${reads}${gives}` }, { start: arrow.body.end, end: arrow.body.end, text: '; }' });
+    }
+  }
+  list.push({ start: node.name.end, end: node.type.end, text: '' });
+}
+
+// `const mix = []` that gets values of several types: TypeScript works the type of its elements out
+// from what is added, and gives it where the list is read.
+function mixedLists(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || node.type || !ts.isIdentifier(node.name) || !node.initializer
+      || !isEmptyArray(strip(node.initializer))) return;
+  const symbol = checker.getSymbolAtLocation(node.name);
+  const scope = ts.findAncestor(node, at => ts.isFunctionLike(at) || ts.isSourceFile(at));
+  const parts = new Map();
+  (function visit(at) {
+    if (ts.isIdentifier(at) && at !== node.name && at.text === node.name.text && checker.getSymbolAtLocation(at) === symbol) {
+      const type = checker.getTypeAtLocation(at);
+      const element = checker.isArrayType(type) && checker.getTypeArguments(type)[0];
+      if (element && !(element.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never))) {
+        for (const part of element.isUnion() && !(element.flags & ts.TypeFlags.Boolean) ? element.types : [element]) {
+          const text = checker.typeToString(checker.getBaseTypeOfLiteralType(part), node, ts.TypeFormatFlags.NoTruncation);
+          parts.set(text, /=>|^new /u.test(text) ? `(${text})` : text);
+        }
+      }
+    }
+    ts.forEachChild(at, visit);
+  })(scope);
+  if (parts.size === 1) return;
+  // (One nothing is added to, which is only looked at.)
+  const element = parts.size ? `(${[...parts.values()].join(' | ')})` : 'unknown';
+  list.push({ start: node.name.end, end: node.name.end, text: `: ${element}[]` });
+}
+
+// The `this` a callback of an array method is given: `xs.map(o.show, o)` calls the method on `o`,
+// and a function that reads `this` is an arrow function where the value is the `this` around it.
+const WITH_THIS = new Set(['map', 'filter', 'forEach', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flatMap']);
+function thisArguments(node, list, { checker, isLibrary }) {
+  if (!ts.isCallExpression(node) || node.arguments.length !== 2 || !ts.isPropertyAccessExpression(node.expression)
+      || !WITH_THIS.has(node.expression.name.text)) return;
+  const declarations = checker.getSymbolAtLocation(node.expression.name)?.declarations;
+  if (!declarations?.length || !declarations.every(declaration => isLibrary(declaration.getSourceFile()))) return;
+  const receiver = checker.getNonNullableType(checker.getTypeAtLocation(node.expression.expression));
+  if (!checker.isArrayType(receiver) && !checker.isTupleType(receiver)) return;
+  const given = strip(node.arguments[1]), callback = strip(node.arguments[0]);
+  // (A value that nothing evaluated in between changes: `this`, or a constant.)
+  const constant = ts.isIdentifier(given) && checker.getSymbolAtLocation(given)?.declarations?.every(declaration =>
+    ts.isVariableDeclaration(declaration) && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const);
+  if (given.kind !== K.ThisKeyword && !constant) return;
+  const rest = { start: node.arguments[0].end, end: node.arguments[1].end, text: '' };
+  if (ts.isArrowFunction(callback)) return void list.push(rest);
+  if (ts.isPropertyAccessExpression(callback) && callback.expression.getText() === given.getText()) {
+    const method = checker.getSymbolAtLocation(callback.name)?.valueDeclaration;
+    const signatures = checker.getSignaturesOfType(checker.getTypeAtLocation(callback), ts.SignatureKind.Call);
+    if (!method || !ts.isMethodDeclaration(method) || signatures.length !== 1) return;
+    const spread = signatures[0].parameters.some(parameter => parameter.valueDeclaration?.dotDotDotToken);
+    const names = ['__tsr_item', '__tsr_index', '__tsr_list'].slice(0, spread ? 3 : signatures[0].parameters.length).join(', ');
+    list.push({ start: callback.end, end: callback.end, text: `(${names})` },
+      { start: callback.getStart(), end: callback.getStart(), text: `(${names}) => ` }, rest);
+    return;
+  }
+  if (!ts.isFunctionExpression(callback) || callback.asteriskToken || callback.modifiers?.length || callback.name) return;
+  // Every `this` of its own (not of a function or class within it), and no `arguments`.
+  const reads = [];
+  let other = false;
+  (function visit(at) {
+    if (ts.isIdentifier(at) && (at.text === 'arguments' || at.text === given.text && given.kind !== K.ThisKeyword
+        && checker.getSymbolAtLocation(at) !== checker.getSymbolAtLocation(given))) other = true;
+    if (at.kind === K.ThisKeyword) reads.push(at);
+    if (ts.isClassLike(at) || ts.isFunctionDeclaration(at) || ts.isFunctionExpression(at) || ts.isMethodDeclaration(at) || ts.isAccessor(at)) return;
+    ts.forEachChild(at, visit);
+  })(callback.body);
+  if (other) return;
+  const [self, next] = callback.parameters;
+  if (self?.name.getText() === 'this') {
+    list.push({ start: self.getFullStart(), end: next ? next.getStart() : self.end, text: '' });
+  }
+  const open = callback.getChildren().find(child => child.kind === K.OpenParenToken);
+  list.push({ start: callback.getStart(), end: open.getStart(), text: '' },
+    { start: callback.body.getStart(), end: callback.body.getStart(), text: '=> ' },
+    ...given.kind === K.ThisKeyword ? [] : reads.map(at => ({ start: at.getStart(), end: at.end, text: given.text })), rest);
 }

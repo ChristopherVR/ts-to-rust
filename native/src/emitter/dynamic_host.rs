@@ -39,12 +39,39 @@ struct Parts {
     text: String,
     number: Option<String>,
     shown: Option<String>,
+    /// The bodies of `HostObject::takes` and `HostObject::invoke`.
+    invoked: Option<(String, String)>,
 }
 
 /// The classes holding a timer handle that the program keeps as a value of no known type
 /// (`src/timer-objects.mjs`).
 const OPAQUE_CLASSES: [&str; 2] = ["__TsrTimeout", "__TsrImmediate"];
 const OPAQUE_USE: &str = "::core::panic!(\"a timer object held by a value of no known type can only be kept, compared and cleared\")";
+
+/// The properties every function has, of its own or of `Function.prototype` and `Object.prototype`.
+const FUNCTION_MEMBERS: [&str; 21] = [
+    "name",
+    "length",
+    "prototype",
+    "arguments",
+    "caller",
+    "apply",
+    "bind",
+    "call",
+    "constructor",
+    "toString",
+    "toLocaleString",
+    "valueOf",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "__proto__",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "@@hasInstance",
+];
 
 impl Parts {
     /// An object standing for one of Node.js's own, which is only kept, compared and handed back:
@@ -134,6 +161,7 @@ impl Emitter<'_> {
             text,
             number,
             shown,
+            invoked,
         } = parts;
         let json = if json.is_empty() {
             "let _ = out; ::core::panic!(\"JSON.stringify of this object held by a dynamic value is unsupported\")".to_owned()
@@ -165,6 +193,17 @@ impl Emitter<'_> {
         if let Some(body) = number {
             methods.push_str(&format!("    fn number(&self) -> f64 {{ {body} }}\n"));
         }
+        if let Some(function) = &host.call {
+            let call = self.called_with_list(function, "::core::clone::Clone::clone(self)")?;
+            methods.push_str(&format!(
+                "    fn call(&self, arguments: &{DYN}::Value) -> ::core::option::Option<::core::result::Result<{DYN}::Value, self::__tsr_error::Error>> {{ ::core::option::Option::Some({call}) }}\n"
+            ));
+        }
+        if let Some((takes, invoke)) = invoked {
+            methods.push_str(&format!(
+                "    fn takes(&self, key: &[u16]) -> bool {{ {takes} }}\n    fn invoke(&self, key: &[u16], arguments: &{DYN}::Value) -> ::core::option::Option<::core::result::Result<{DYN}::Value, self::__tsr_error::Error>> {{ {invoke} }}\n"
+            ));
+        }
         if opaque {
             methods.push_str(&format!(
                 "    fn shown(&self, _path: &mut ::std::vec::Vec<usize>) -> ::core::option::Option<::std::boxed::Box<dyn ::core::any::Any>> {{ {OPAQUE_USE} }}\n"
@@ -194,6 +233,7 @@ impl Emitter<'_> {
                 || ty == Scalar::dynamic()
                 || ty == Scalar::date()
                 || ty == Scalar::symbol()
+                || ty.func_signature().is_some()
                 || ty.view_name().is_some()
                 || ty.class_name().is_some() && ty.record_name().is_none()
         }
@@ -265,6 +305,19 @@ impl Emitter<'_> {
         }
     }
 
+    /// The call of a function taking the object and a dynamic array of its arguments.
+    fn called_with_list(&self, function: &str, object: &str) -> Result<String> {
+        let Some(emitted) = self.emitted_globals.get(function) else {
+            return invalid(format!("missing function {function}"));
+        };
+        let call = format!("self::{emitted}({object}, arguments.clone())");
+        Ok(if self.fallible.contains(function) {
+            call
+        } else {
+            format!("::core::result::Result::Ok({call})")
+        })
+    }
+
     fn method(&self, function: &str) -> Result<(Scalar, String)> {
         let Some(Global::Function { result, .. }) = self.globals.get(function) else {
             return invalid(format!("missing method {function}"));
@@ -295,6 +348,8 @@ impl Emitter<'_> {
         let mut texts = Vec::new();
         let mut to_json = Vec::new();
         let mut readable = Vec::new();
+        let mut takes = Vec::new();
+        let mut invokes = Vec::new();
         for class in classes {
             let mut all = true;
             let owned: Vec<String> = class.keys.iter().map(|field| text(&field.key)).collect();
@@ -351,8 +406,31 @@ impl Emitter<'_> {
                 None => "::core::option::Option::None".to_owned(),
             });
             readable.push(all.to_string());
+            takes.push(name_test(
+                &class
+                    .methods
+                    .iter()
+                    .map(|method| method.key.clone())
+                    .collect::<Vec<_>>(),
+            ));
+            let mut calls = String::new();
+            for method in &class.methods {
+                calls.push_str(&format!(
+                    "if key == {}.as_slice() {{ return ::core::option::Option::Some({}); }} ",
+                    units(&method.key),
+                    self.called_with_list(&method.call, "self")?
+                ));
+            }
+            invokes.push(format!("{calls}::core::option::Option::None"));
         }
+        let called = classes.iter().any(|class| !class.methods.is_empty());
         Ok(Parts {
+            invoked: called.then(|| {
+                (
+                    self.by_class(&root, classes, &takes),
+                    self.by_class(&root, classes, &invokes),
+                )
+            }),
             constructor: self.by_class(&root, classes, &constructors),
             readable: Some(self.by_class(&root, classes, &readable)),
             keys: self.by_class(&root, classes, &keys),
@@ -475,7 +553,11 @@ impl Emitter<'_> {
             // (No class can be called this.)
             constructor: "\"function\"".to_owned(),
             keys: "::std::vec::Vec::new()".to_owned(),
-            property: "::core::panic!(\"reading the property {} of a function held by a dynamic value is unsupported\", ::std::string::String::from_utf16_lossy(key))".to_owned(),
+            // (Anything else is no property of a function.)
+            property: format!(
+                "if {} {{ ::core::panic!(\"reading the property {{}} of a function held by a dynamic value is unsupported\", ::std::string::String::from_utf16_lossy(key)) }} ::core::option::Option::None",
+                name_test(&FUNCTION_MEMBERS.map(str::to_owned))
+            ),
             inherits: "let _ = key; false".to_owned(),
             text: "::core::panic!(\"converting a function held by a dynamic value to a string is unsupported\")".to_owned(),
             ..Parts::default()

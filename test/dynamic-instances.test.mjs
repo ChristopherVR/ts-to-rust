@@ -151,8 +151,6 @@ export function printed() {
 test('objects a dynamic value could not stand for are refused', t => rejects(t, [
   ['valueOf', `class A { valueOf() { return 1; } }
 export function f(): string { const x: unknown = new A(); return String(x); }`, /valueOf/u],
-  ['method call on unknown', `class A { go() { return 'a'; } }
-export function f(): string { const x: unknown = new A(); return (x as any).go(); }`, /method|unsupported/u],
   ['a symbol-keyed field', `const key = Symbol('key');
 class A { [key] = 1; }
 export function f(): string { const x: unknown = new A(); return typeof x; }`, /symbol/u],
