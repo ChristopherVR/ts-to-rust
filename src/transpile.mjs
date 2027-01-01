@@ -10,7 +10,7 @@ import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, X
 import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
 import { findPackage } from './js-packages.mjs';
-import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { createCompilerHost, preEmitDiagnostics, programErrors } from './lib-cache.mjs';
 import { checkedWhole, filesToCheck, noteChecked, noteRewrite } from './rewrite-checks.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
@@ -669,7 +669,12 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     }
     noteChecked(checked, true);
   };
-  let diagnostics = errorsOf(program);
+  let diagnostics;
+  if (lowered || units || types.exhaustive) diagnostics = errorsOf(program);
+  else {
+    diagnostics = programErrors(program, source, counts);
+    if (!diagnostics.length) noteChecked(program, true);
+  }
   // `new Promise(resolve => rl.on('close', resolve))` (src/listener-promises.mjs).
   const settled = diagnostics.length && !dom && voidListenerPromises(program, host, errorsOf);
   if (settled) [program, diagnostics] = [settled, []];

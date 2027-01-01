@@ -24,7 +24,7 @@ let unchanged;
 // (Until the promise it returns settles.)
 export async function withFilesUnchanged(convert) {
   const outer = unchanged;
-  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set() };
+  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), checked: new Map() };
   try {
     return await convert();
   } finally {
@@ -82,6 +82,26 @@ export function preEmitDiagnostics(program) {
   if (!files.length) return ts.getPreEmitDiagnostics(program);
   // This also includes configuration, option, global and declaration errors.
   return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(program, file)));
+}
+
+// Whether a file can declare something for files that do not import it.
+const isAmbient = file => !ts.isExternalModule(file) || Boolean(file.moduleAugmentations?.length);
+
+// The errors `counts` keeps of a program of files as they are on disk. While those do not change, a
+// module found to have none has none in another program with the same options and the same ambient
+// declarations, and is not checked again.
+export function programErrors(program, entry, counts) {
+  const all = () => preEmitDiagnostics(program).filter(counts);
+  if (!unchanged) return all();
+  const files = program.getSourceFiles();
+  const key = JSON.stringify([program.getCompilerOptions(), files.filter(isAmbient).map(file => file.fileName).sort()]);
+  if (!unchanged.checked.has(key)) unchanged.checked.set(key, new Set());
+  const checked = unchanged.checked.get(key);
+  // (Errors of the configuration come with those of any file.)
+  const left = files.filter(file => file === entry || !checked.has(file.fileName));
+  if (left.some(file => ts.getPreEmitDiagnostics(program, file).some(counts))) return all();
+  for (const file of left) checked.add(file.fileName);
+  return [];
 }
 
 // `ts.createCompilerHost`, with lib files served from the process-wide cache.
