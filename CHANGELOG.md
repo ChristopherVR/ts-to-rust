@@ -3,6 +3,16 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.170
+
+- Keep package typings with what the browser build has (2fb5b98b)
+- Refuse at once what no other way to write a program changes (91be9405)
+- Keep what a package is typed as for the next run (e982bb10)
+- Regenerate the bundled front end (5c5677f2)
+- Set modules that only give types aside before the packages are typed (b320fb25)
+
+Built from main commit 2fb5b98bd68f3d0a1dccae29d7c242972b023d8d.
+
 ## Unreleased
 
 - JavaScript packages: members the package's declarations leave out can be read and called through a
