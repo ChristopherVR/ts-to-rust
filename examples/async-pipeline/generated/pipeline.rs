@@ -7,8 +7,11 @@
 // Shapes the TypeScript had, which Rust's tools would remark on.
 #![allow(
     clippy::duplicated_attributes,
+    clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::redundant_closure_call,
+    clippy::unnecessary_to_owned,
+    clippy::useless_vec,
     dead_code,
     unused_assignments,
     unused_mut,
@@ -133,7 +136,6 @@ fn event_log_new() -> EventLog {
     this
 }
 
-#[allow(clippy::ptr_arg)]
 fn event_log_add(this: &EventLog, event: &Vec<u16>) {
     { let arg0 = event.clone(); this.with_mut(|o| o.mut_events().push(arg0)) };
 }

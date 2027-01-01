@@ -15,12 +15,15 @@
     clippy::match_like_matches_macro,
     clippy::match_same_arms,
     clippy::match_single_binding,
+    clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::redundant_closure_call,
     clippy::redundant_pattern_matching,
     clippy::single_match,
     clippy::single_match_else,
+    clippy::unnecessary_to_owned,
     clippy::unnecessary_unwrap,
+    clippy::useless_vec,
     clippy::while_immutable_condition,
     dead_code,
     unreachable_patterns,
@@ -131,7 +134,6 @@ const CHART: &[u16] = js!("http://schemas.openxmlformats.org/drawingml/2006/char
 const DRAWING: &[u16] = js!("http://schemas.openxmlformats.org/drawingml/2006/main");
 
 // The text of every element `local` in namespace `ns` below `parent`.
-#[allow(clippy::ptr_arg)]
 fn texts(parent: __tsr_js::Object, ns: &Vec<u16>, local: &Vec<u16>) -> Result<Vec<Vec<u16>>, Error> {
     let found: __tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
     let mut out: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
