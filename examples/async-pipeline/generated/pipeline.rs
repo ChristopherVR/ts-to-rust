@@ -4021,6 +4021,10 @@ pub mod __tsr_async {
         result
     }
 
+    /// The code of a module an `import()` runs, and what running it gave.
+    pub type ImportRun = fn() -> Result<(), Error>;
+    pub type ImportRan = Mutex<Option<Result<(), Error>>>;
+
     /// `import(specifier)` of a module of the program: a promise of `value()` (what the program
     /// reads from the module namespace), settled when Node.js 24 settles the import's promise.
     /// Node's loader takes 8 jobs for a module already instantiated (`loaded`); the first import
@@ -4030,11 +4034,16 @@ pub mod __tsr_async {
     /// the module's instantiation, shared by every import of it, and `graph` those of the other
     /// modules it imports statically: they are instantiated with it, whether or not an import of
     /// their own is in flight (see docs/modules/resolution.md).
+    ///
+    /// `runs`: the modules of it whose code runs when it is loaded, each once, in order, `5 + 2 * height`
+    /// jobs from the call (2 where another import instantiated the module). The first that throws ends
+    /// that, and rejects this import and every later one.
     pub fn import<T: Clone + Send + 'static>(
         job: &'static Mutex<Option<Promise<()>>>,
         graph: Vec<&'static Mutex<Option<Promise<()>>>>,
         loaded: bool,
         height: usize,
+        runs: Vec<(&'static ImportRan, ImportRun)>,
         value: impl FnOnce() -> T + Send + 'static,
     ) -> Promise<T> {
         fn hops(count: usize) -> Promise<()> {
@@ -4044,7 +4053,33 @@ pub mod __tsr_async {
             }
             promise
         }
+        fn run(runs: &[(&'static ImportRan, ImportRun)]) -> Result<(), Error> {
+            for (ran, run) in runs {
+                let known = lock(ran).clone();
+                let outcome = known.unwrap_or_else(|| {
+                    let outcome = run();
+                    *lock(ran) = Some(outcome.clone());
+                    outcome
+                });
+                outcome?;
+            }
+            Ok(())
+        }
         let (promise, resolver) = Promise::with_resolvers();
+        if !runs.is_empty() {
+            let instantiated = lock(job)
+                .as_ref()
+                .is_some_and(|job| !matches!(lock(&job.0).state, State::Pending(_)));
+            let jobs = if instantiated { 2 } else { 5 + 2 * height };
+            let runs = runs.clone();
+            let _ = hops(jobs - 1).then(
+                move |()| {
+                    let _ = run(&runs);
+                    Ok(())
+                },
+                Err,
+            );
+        }
         hops(5).subscribe(Box::new(move |_| {
             // The loader looks for the instantiation here, six jobs after the call.
             let instantiated = if loaded {
@@ -4064,7 +4099,10 @@ pub mod __tsr_async {
                     })
                     .clone()
             };
-            instantiated.subscribe(Box::new(move |_| resolver.resolve(value())));
+            instantiated.subscribe(Box::new(move |_| match run(&runs) {
+                Ok(()) => resolver.resolve(value()),
+                Err(error) => resolver.reject(error),
+            }));
         }));
         promise
     }
