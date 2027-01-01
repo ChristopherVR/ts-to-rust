@@ -15,7 +15,7 @@ release workflow uses it as the GitHub release notes.
   - Each TypeScript file has its Rust file. `orders.rs` holds what the entry declares, `orders/stock/item.rs` what
     `stock/item.ts` does, and `orders/runtime/*.rs` what the program needs of JavaScript. `orders.rs` names the others, so a
     crate still declares `mod orders;` and nothing else. `--single-file` writes one file as before. A file there that no
-    conversion wrote is never replaced.
+    conversion wrote is never replaced. `ts-to-rust batch` always writes one file for each input.
   - Functions and constants keep their names (`total`, not `__tsr_m3_total`) where nothing else has the name, and locals the
     compiler adds are plain too (`item_3`). Rust code that used such a `__tsr_m` name, which was never documented, has to change.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), the runtime's common types are imported
