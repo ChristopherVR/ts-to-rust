@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.175
+
+- Delete from, write by key and spread objects of several types, and merge defined properties (0dbcd66f)
+
+Built from main commit 0dbcd66fb714967aed38eff094390940f46c902f.
+
 ## Unreleased
 
 - The generated Rust is easier to read and to go on working in:
