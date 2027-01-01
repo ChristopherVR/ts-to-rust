@@ -17,6 +17,9 @@ release workflow uses it as the GitHub release notes.
   parameter of a `then` handler.
 - A rewrite a large program turns out not to allow is given up sooner: the files it changed are checked
   before the rest of the program.
+- A program that is compiled only once it is written another way converts faster: each attempt starts with
+  what the last one found has to be shared, and looking up what a JavaScript package's functions are
+  called with no longer searches everything known of the package.
 - Converting a large program takes much less memory: each step that rewrites it kept the program before
   it, with all its types, until the end. One that ran out of memory at 12 GB now stays under 5 GB.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a

@@ -410,6 +410,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const facts = [];
   const labels = [];
   const slotOf = new Map();
+  // The slots of each declaration, in every copy of its function (`sym:<node>` and `sym:<node>@<copy>`).
+  const symbolSlots = new Map();
   function slot(key, label) {
     let id = slotOf.get(key);
     if (id === undefined) {
@@ -418,6 +420,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       facts[id] = new Set();
       labels[id] = label;
       slotOf.set(key, id);
+      const symbol = /^sym:\d+(?=@|$)/u.exec(key)?.[0];
+      if (symbol) symbolSlots.set(symbol, [...symbolSlots.get(symbol) ?? [], id]);
     }
     return id;
   }
@@ -7491,7 +7495,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     (function visit(node) {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && enclosingFunction(node)) {
         const symbol = checker.getSymbolAtLocation(node.name);
-        const ids = [...slotOf].filter(([key]) => key === 'sym:' + nodeId(node) || key.startsWith('sym:' + nodeId(node) + '@')).map(([, id]) => find(id));
+        const ids = (symbolSlots.get('sym:' + nodeId(node)) ?? []).map(find);
         const lists = ids.map(id => read(id));
         if (symbol && ids.length && lists.every(list => list.includes('false') && list.some(truthyOnly)
             && list.every(fact => fact === 'false' || isEmpty(fact) || truthyOnly(fact)))) {
@@ -7524,7 +7528,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             const into = ts.isBinaryExpression(outer.parent) && outer.parent.operatorToken.kind === K.EqualsToken && outer.parent.right === outer
               && ts.isIdentifier(strip(outer.parent.left)) ? checker.getSymbolAtLocation(strip(outer.parent.left))?.valueDeclaration : undefined;
             if (into && ts.isVariableDeclaration(into) && into !== node) {
-              const target = [...slotOf].filter(([key]) => key === 'sym:' + nodeId(into) || key.startsWith('sym:' + nodeId(into) + '@')).map(([, id]) => find(id));
+              const target = (symbolSlots.get('sym:' + nodeId(into)) ?? []).map(find);
               if (target.length && target.every(id => ids.includes(id))) continue;
             }
             ok = false;
@@ -7536,7 +7540,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             if (!(type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.BooleanLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown))) continue;
             if (ts.isIdentifier(strip(source)) && model.resolve(checker.getSymbolAtLocation(strip(source)))?.valueDeclaration) {
               const decl = model.resolve(checker.getSymbolAtLocation(strip(source))).valueDeclaration;
-              const other = [...slotOf].filter(([key]) => key === 'sym:' + nodeId(decl) || key.startsWith('sym:' + nodeId(decl) + '@')).map(([, id]) => find(id));
+              const other = (symbolSlots.get('sym:' + nodeId(decl)) ?? []).map(find);
               if (other.length && other.every(id => ids.includes(id))) continue;
             }
             ok = false;
@@ -7792,7 +7796,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   function argumentExpressions(parameter, callsOnly = false) {
     const prefix = 'sym:' + nodeId(parameter);
-    const ids = new Set([...slotOf].filter(([key]) => key === prefix || key.startsWith(prefix + '@')).map(([, id]) => find(id)));
+    const ids = new Set((symbolSlots.get(prefix) ?? []).map(find));
     const list = argumentSources.filter(([slotId, , annotation]) => ids.has(find(slotId)) && !(callsOnly && annotation))
       .map(([, node]) => node);
     return list.length && list.every(node => node !== undefined) ? [...new Set(list)] : undefined;
@@ -8147,7 +8151,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function neverCalled(fn) {
     return fn.parameters.length > 0 && fn.parameters.every(parameter => {
       const prefix = 'sym:' + nodeId(parameter);
-      const ids = new Set([...slotOf].filter(([key]) => key === prefix || key.startsWith(prefix + '@')).map(([, id]) => find(id)));
+      const ids = new Set((symbolSlots.get(prefix) ?? []).map(find));
       return [...ids].every(id => !read(id).length) && !argumentSources.some(([id, , , uncalled]) => !uncalled && ids.has(find(id)));
     });
   }

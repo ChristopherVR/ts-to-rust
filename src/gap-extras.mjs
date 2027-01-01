@@ -29,8 +29,11 @@ export const readsGaps = declaration => ts.isFunctionDeclaration(declaration)
 
 export function createGapExtras(ctx) {
   const { fail, failShared, expression, coerce, owned } = ctx;
-  let texts;
-  const written = text => (texts ??= ctx.sourceFiles().map(file => file.text)).some(file => file.includes(text));
+  const found = new Map();
+  const written = text => {
+    if (!found.has(text)) found.set(text, ctx.sourceFiles().some(file => file.text.includes(text)));
+    return found.get(text);
+  };
 
   // Whether the elements an array type gives by index may be gaps.
   function holdsGaps(type) {

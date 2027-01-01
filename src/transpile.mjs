@@ -782,7 +782,9 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
   let claims = false, stops = false;
   // Whether generic code compiled for one key reads by others the program claims to be that one.
   let narrowed = false;
-  const lower = (source, program, testedWrites, hold, opaqueNever) => analyzeSource(source, program, project, { testedWrites, hold, opaqueNever,
+  // What the last refused lowering found has to be shared (see `lowerToFixpoint`).
+  const learned = new Map();
+  const lower = (source, program, testedWrites, hold, opaqueNever) => analyzeSource(source, program, project, { testedWrites, hold, opaqueNever, learned,
     claimed: () => { claims = true; }, stopping: () => { stops = true; }, narrowing: () => { narrowed = true; }, unproven: () => { unproven = true; }, allowPackages, compilePackages, interopPackages,
     units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser', classNames });
   // Values of functions of a `never` parameter are opaque where the program calls such functions as
@@ -1008,8 +1010,27 @@ export function analyzeSource(source, program, project, options = {}) {
   }
 }
 
+// A program refused is written in other ways and lowered again, each time needing nearly the same
+// kinds shared: `options.learned` has those the lowerings so far found, which the next one starts with
+// instead of finding them one by one. Where that is refused for something none of them was, the
+// lowering starts from nothing, as sharing what need not be may be the reason.
 function lowerToFixpoint(source, program, project, options) {
-  const shared = new Map();
+  const mode = String(options.hold);
+  const last = options.learned?.get(mode);
+  if (last?.kinds.size) {
+    try {
+      return lowerFrom(last.kinds, source, program, project, options);
+    } catch (error) {
+      if (!(error instanceof Error) || last.refusals.has(firstLine(error))) throw error;
+      if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`from nothing: ${error.message}`);
+    }
+  }
+  return lowerFrom([], source, program, project, options);
+}
+const firstLine = error => error.message.split('\n')[0];
+
+function lowerFrom(kinds, source, program, project, options) {
+  const shared = new Map(kinds);
   // Record types compared by identity (see src/identity-keys.mjs).
   const identities = new Set();
   // Members of unions of object types whose values are objects of classes of their own (see
@@ -1181,6 +1202,13 @@ function lowerToFixpoint(source, program, project, options) {
         }
         const refusal = owned ?? (lowered && error !== lowered ? lowered : explain(error));
         if (held && refusal instanceof Error) refusal.heldTypes ??= held;
+        // (Kinds holding handles name them by their place in the list of this lowering.)
+        if (refusal instanceof Error) {
+          const last = options.learned?.get(String(options.hold));
+          const found = new Map([...shared].filter(([kind]) => !/\bShared(?:Array|Dict|Map|Set|Typed)\d/u.test(kind)));
+          options.learned?.set(String(options.hold), { refusals: new Set([...last?.refusals ?? [], firstLine(refusal)]),
+            kinds: last?.kinds.size > found.size ? last.kinds : found });
+        }
         throw refusal;
       }
       if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`sharing ${kind}: ${error.message}`);
