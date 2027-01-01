@@ -61,6 +61,14 @@ export function createCompilerHost(options, setParentNodes) {
       return seen.get(path);
     };
   }
+  // Resolution reads the same package.json for every import beneath it.
+  const readFile = host.readFile;
+  const manifests = new Map();
+  host.readFile = (path, encoding) => {
+    if (!/[\\/]package\.json$/u.test(path)) return readFile.call(host, path, encoding);
+    if (!manifests.has(path)) manifests.set(path, readFile.call(host, path, encoding));
+    return manifests.get(path);
+  };
   const getSourceFile = host.getSourceFile;
   host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
     if (shouldCreateNewSourceFile || !isLibFile(fileName)) {

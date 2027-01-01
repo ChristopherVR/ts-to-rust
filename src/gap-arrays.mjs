@@ -69,9 +69,7 @@ export function rewriteGapArrays(program, entry, host, errorsOf, only, learned =
     for (let attempt = 0; attempt < 16; attempt++) {
       try {
         const result = rewrite(program, entry, host, errorsOf, flags, only);
-        if (result === RESTART) continue;
-        learned.flags = flags;
-        return result;
+        if (result !== RESTART) return result;
       } catch (error) {
         if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('gaps: ' + (error instanceof GapProblem ? error.message : error.stack));
         if (!(error instanceof GapProblem)) throw error;
@@ -82,8 +80,11 @@ export function rewriteGapArrays(program, entry, host, errorsOf, only, learned =
     return undefined;
   };
   const before = learned.flags;
-  let result = write(new Map(before));
-  if (problem !== undefined && before.size && !learned.problems.has(problem)) result = write(new Map());
+  let flags = new Map(before);
+  let result = write(flags);
+  if (problem !== undefined && before.size && !learned.problems.has(problem)) result = write(flags = new Map());
+  // (A problem met again is met at once with what led to it.)
+  learned.flags = flags;
   if (problem !== undefined) learned.problems.add(problem);
   return result;
 }

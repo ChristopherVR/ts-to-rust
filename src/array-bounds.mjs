@@ -63,9 +63,14 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       || ts.isAsExpression(node.parent) || ts.isSatisfiesExpression?.(node.parent) || ts.isTypeAssertionExpression(node.parent))) node = node.parent;
     return node;
   };
+  // (Asked for the same names over and over: each is resolved once.)
+  const symbols = new Map();
   const symbolOf = node => {
+    if (symbols.has(node)) return symbols.get(node);
     const symbol = checker.getSymbolAtLocation(node);
-    return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    const named = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    symbols.set(node, named);
+    return named;
   };
   const isFunction = node => ts.isFunctionLike(node) && !ts.isFunctionTypeNode(node) && Boolean(node.body);
   const functionOf = node => {
@@ -406,20 +411,23 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   }
 
   // The references of a declared name anywhere in the program (but its declaration).
-  const references = new Map();
+  let references;
   function referencesOf(symbol, name) {
-    if (references.has(symbol)) return references.get(symbol);
-    const found = [];
-    for (const file of sourceFiles()) {
-      (function scan(node) {
-        if (node !== name && (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)
-          || ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node)
-          && symbolOf(node) === symbol) found.push(node);
-        ts.forEachChild(node, scan);
-      })(file);
+    if (!references) {
+      references = new Map();
+      for (const file of sourceFiles()) {
+        (function scan(node) {
+          if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)
+            || ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node) {
+            const named = symbolOf(node);
+            if (named && !references.has(named)) references.set(named, []);
+            if (named) references.get(named).push(node);
+          }
+          ts.forEachChild(node, scan);
+        })(file);
+      }
     }
-    references.set(symbol, found);
-    return found;
+    return (references.get(symbol) ?? []).filter(node => node !== name);
   }
   // The expression a reference stands for: the name, or the property access it names.
   const referenceSite = node => outermost(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
@@ -1313,16 +1321,19 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   }
   // A declaration and the constant aliases of it (`const b = a`), anywhere in the program.
   const groups = new Map();
+  let aliases;
   function group(root) {
     if (groups.has(root)) return groups.get(root);
     const members = new Set([root]);
     groups.set(root, members);
-    const aliases = [];
-    for (const file of sourceFiles()) {
-      (function scan(node) {
-        if (ts.isVariableDeclaration(node) && isConst(node) && ts.isIdentifier(node.name) && node.initializer && ts.isIdentifier(strip(node.initializer))) aliases.push(node);
-        ts.forEachChild(node, scan);
-      })(file);
+    if (!aliases) {
+      aliases = [];
+      for (const file of sourceFiles()) {
+        (function scan(node) {
+          if (ts.isVariableDeclaration(node) && isConst(node) && ts.isIdentifier(node.name) && node.initializer && ts.isIdentifier(strip(node.initializer))) aliases.push(node);
+          ts.forEachChild(node, scan);
+        })(file);
+      }
     }
     for (let size = 0; size !== members.size;) {
       size = members.size;
