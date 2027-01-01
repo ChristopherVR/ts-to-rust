@@ -36227,13 +36227,21 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   // `style?.[key]`, tested for `undefined` only: whether the property chosen is there, without the
   // union its value would be put in.
   function chosenPresence(ir) {
-    if (ir.kind === 'optionalchain') return given(chosenPresence(ir.then), then => ({ ...ir, then }));
-    if (ir.kind === 'conditional') {
-      return given(chosenPresence(ir.yes), yes => given(chosenPresence(ir.no), no => ({ ...ir, yes, no })));
+    // (Written so only for a union: anything else says what it is.)
+    let wrapped = false;
+    const made = presenceOf(ir);
+    return wrapped ? made : undefined;
+    function presenceOf(ir) {
+      if (ir.kind === 'optionalchain') return given(presenceOf(ir.then), then => ({ ...ir, then }));
+      if (ir.kind === 'conditional') {
+        return given(presenceOf(ir.yes), yes => given(presenceOf(ir.no), no => ({ ...ir, yes, no })));
+      }
+      if (ir.kind === 'undefined') return { kind: 'undefined', type: optionalOf('bool') };
+      if (ir.kind === 'some') return given(presenceOf(ir.value), value => ({ ...ir, value }));
+      if (ir.kind !== 'union' || ir.op !== 'wrap' || !isHeld(ir.value)) return undefined;
+      wrapped = true;
+      return TRUE;
     }
-    if (ir.kind === 'undefined') return { kind: 'undefined', type: optionalOf('bool') };
-    if (ir.kind === 'some') return given(chosenPresence(ir.value), value => ({ ...ir, value }));
-    return ir.kind === 'union' && ir.op === 'wrap' && isHeld(ir.value) ? TRUE : undefined;
     function given(part, build) { return part && build(part); }
     function isHeld(value) { return ['variable', 'move', 'copy'].includes(value.kind) || value.kind === 'field' && isHeld(value.input); }
   }

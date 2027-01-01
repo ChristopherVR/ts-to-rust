@@ -111146,13 +111146,20 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return flatCollection(value.type) && node && aliasesOf().copyExact(stripAssertions(node));
   }
   function chosenPresence(ir2) {
-    if (ir2.kind === "optionalchain") return given(chosenPresence(ir2.then), (then) => ({ ...ir2, then }));
-    if (ir2.kind === "conditional") {
-      return given(chosenPresence(ir2.yes), (yes) => given(chosenPresence(ir2.no), (no) => ({ ...ir2, yes, no })));
+    let wrapped2 = false;
+    const made2 = presenceOf(ir2);
+    return wrapped2 ? made2 : void 0;
+    function presenceOf(ir3) {
+      if (ir3.kind === "optionalchain") return given(presenceOf(ir3.then), (then) => ({ ...ir3, then }));
+      if (ir3.kind === "conditional") {
+        return given(presenceOf(ir3.yes), (yes) => given(presenceOf(ir3.no), (no) => ({ ...ir3, yes, no })));
+      }
+      if (ir3.kind === "undefined") return { kind: "undefined", type: optionalOf2("bool") };
+      if (ir3.kind === "some") return given(presenceOf(ir3.value), (value) => ({ ...ir3, value }));
+      if (ir3.kind !== "union" || ir3.op !== "wrap" || !isHeld(ir3.value)) return void 0;
+      wrapped2 = true;
+      return TRUE;
     }
-    if (ir2.kind === "undefined") return { kind: "undefined", type: optionalOf2("bool") };
-    if (ir2.kind === "some") return given(chosenPresence(ir2.value), (value) => ({ ...ir2, value }));
-    return ir2.kind === "union" && ir2.op === "wrap" && isHeld(ir2.value) ? TRUE : void 0;
     function given(part, build) {
       return part && build(part);
     }
