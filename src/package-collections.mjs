@@ -30,8 +30,10 @@ function originalEnd(file, end) {
 
 // `lowered.wrappers`: the handle classes, by module and name. `made`: source file -> the ends of
 // the expressions already read through their handle, which this adds to. Returns whether it added
-// any; once it adds none, `refused` receives a message for each handle that leaks.
-export function readPackageCollections(program, { files, sourceOf, consumerOf, lowered, made, refused }) {
+// any; once it adds none, `refused` receives a message for each handle that leaks. Only the `files` whose
+// types may be others than when they were last read need to be given: `leaks` keeps, by module, the
+// messages for the rest.
+export function readPackageCollections(program, { files, sourceOf, consumerOf, lowered, made, leaks, refused }) {
   if (!lowered.wrappers?.size) return false;
   const checker = program.getTypeChecker();
   const isHandle = type => {
@@ -50,7 +52,6 @@ export function readPackageCollections(program, { files, sourceOf, consumerOf, l
     const source = declaration?.getSourceFile();
     return Boolean(source?.isDeclarationFile);
   };
-  const problems = [];
   let changed = false;
 
   function visitFile(file) {
@@ -58,6 +59,8 @@ export function readPackageCollections(program, { files, sourceOf, consumerOf, l
     const consumer = consumerOf(file);
     if (!original) return;
     const own = made.get(original) ?? new Set();
+    const problems = [];
+    leaks.set(original, problems);
     const read = node => {
       const end = originalEnd(consumer, node.end);
       if (own.has(end)) return;
@@ -131,7 +134,7 @@ export function readPackageCollections(program, { files, sourceOf, consumerOf, l
   }
 
   for (const file of files) visitFile(file);
-  if (!changed) refused.push(...problems);
+  if (!changed) refused.push(...[...leaks.values()].flat());
   return changed;
 }
 

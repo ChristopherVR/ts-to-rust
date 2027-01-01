@@ -686,12 +686,15 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
   // shares are read through their handles (see src/package-collections.mjs).
   const promised = new Map();
   const collections = new Map();
+  const leaks = new Map();
+  // The modules the last round wrote another way, and those importing them (undefined: all).
+  let touched;
   for (let round = 0; lowered && round < 24; round++) {
     const refused = [];
     const sourceOf = file => lowered.consumers.get(resolve(file.fileName))?.source ?? written.getSourceFile(file.fileName);
     const own = program.getSourceFiles().filter(file => !file.isDeclarationFile && !lowered.virtual.has(resolve(file.fileName))
       && !file.fileName.split(/[\\/]/u).includes('node_modules') && sourceOf(file));
-    let changed = readPackageCollections(program, { files: own, sourceOf, consumerOf: file => lowered.consumers.get(resolve(file.fileName)),
+    let changed = readPackageCollections(program, { files: touched ? own.filter(file => touched.has(file.fileName)) : own, leaks, sourceOf, consumerOf: file => lowered.consumers.get(resolve(file.fileName)),
       lowered, made: collections, refused });
     if (refused.length) throw new Error(refused.join('\n'));
     const rewrittenFile = file => lowered.consumers.get(resolve(file.fileName))
@@ -718,10 +721,13 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     noteRewrite(last, program, [...lowered.consumers.keys(), ...before.keys()].filter(path => lowered.consumers.get(path) !== before.get(path)));
     const files = types.exhaustive ? undefined : filesToCheck(program);
     if (files) {
-      const again = new Set(files.map(file => file.fileName));
+      const again = touched = new Set(files.map(file => file.fileName));
       diagnostics = [...ts.sortAndDeduplicateDiagnostics([...diagnostics.filter(({ file }) => !again.has(file?.fileName)), ...files.flatMap(errorsIn(program))])];
       noteChecked(program, false);
-    } else diagnostics = errorsOf(program);
+    } else {
+      touched = undefined;
+      diagnostics = errorsOf(program);
+    }
   }
   onChecked?.(program, diagnostics.length);
   if (diagnostics.length) {

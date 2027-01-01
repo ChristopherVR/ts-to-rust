@@ -5,7 +5,7 @@
 import { isMainThread as isMainThread2 } from "node:worker_threads";
 
 // src/cli.mjs
-import { readFileSync as readFileSync10 } from "node:fs";
+import { readFileSync as readFileSync11 } from "node:fs";
 import { resolve as resolve24 } from "node:path";
 import { parseArgs as parseArgs2 } from "node:util";
 
@@ -86,6 +86,7 @@ import { basename as basename3, dirname as dirname21, resolve as resolve21 } fro
 import { fileURLToPath as fileURLToPath6 } from "node:url";
 
 // src/transpile.mjs
+import { readFileSync as readFileSync10 } from "node:fs";
 import { dirname as dirname20, resolve as resolve20 } from "node:path";
 import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 
@@ -1500,6 +1501,11 @@ function packageFile(found, name, subpath, esm = false) {
   if (main === void 0) main = subpath ? "./" + subpath : data.main ?? "index.js";
   if (!main.startsWith(".")) main = "./" + main;
   return resolveRelative(join4(folder, "package.json"), main, folder, name, data.exports !== void 0);
+}
+function findPackage(name, fromDirectory, projectRoot) {
+  if (!packageName2.test(name)) throw new Error("Expected an exact package name after --compile-package: " + name);
+  const root2 = locatePackage(name, fromDirectory, projectRoot, "package is not installed within the selected project");
+  return packageFile(root2, name, "");
 }
 function loadPackage(name, fromDirectory, projectRoot, { builtinPackages = builtinPackageMap() } = {}) {
   if (!packageName2.test(name)) throw new Error("Expected an exact package name after --compile-package: " + name);
@@ -48247,7 +48253,7 @@ var installedFiles = /* @__PURE__ */ new Map();
 var unchanged;
 async function withFilesUnchanged(convert2) {
   const outer4 = unchanged;
-  unchanged ??= { answers: /* @__PURE__ */ new Map(), manifests: /* @__PURE__ */ new Map(), declarations: /* @__PURE__ */ new Set() };
+  unchanged ??= { answers: /* @__PURE__ */ new Map(), manifests: /* @__PURE__ */ new Map(), declarations: /* @__PURE__ */ new Set(), checked: /* @__PURE__ */ new Map() };
   try {
     return await convert2();
   } finally {
@@ -48292,6 +48298,19 @@ function preEmitDiagnostics(program) {
   }
   if (!files.length) return typescript_default.getPreEmitDiagnostics(program);
   return typescript_default.sortAndDeduplicateDiagnostics(files.flatMap((file) => typescript_default.getPreEmitDiagnostics(program, file)));
+}
+var isAmbient = (file) => !typescript_default.isExternalModule(file) || Boolean(file.moduleAugmentations?.length);
+function programErrors(program, entry, counts) {
+  const all = () => preEmitDiagnostics(program).filter(counts);
+  if (!unchanged) return all();
+  const files = program.getSourceFiles();
+  const key = JSON.stringify([program.getCompilerOptions(), files.filter(isAmbient).map((file) => file.fileName).sort()]);
+  if (!unchanged.checked.has(key)) unchanged.checked.set(key, /* @__PURE__ */ new Set());
+  const checked2 = unchanged.checked.get(key);
+  const left = files.filter((file) => file === entry || !checked2.has(file.fileName));
+  if (left.some((file) => typescript_default.getPreEmitDiagnostics(program, file).some(counts))) return all();
+  for (const file of left) checked2.add(file.fileName);
+  return [];
 }
 function createCompilerHost(options, setParentNodes) {
   const host = typescript_default.createCompilerHost(options, setParentNodes);
@@ -55152,7 +55171,7 @@ function originalEnd(file, end) {
   const part = file.map[index];
   return part.mapped ? part.origin + at - part.at + 1 : part.origin;
 }
-function readPackageCollections(program, { files, sourceOf, consumerOf, lowered, made: made2, refused }) {
+function readPackageCollections(program, { files, sourceOf, consumerOf, lowered, made: made2, leaks, refused }) {
   if (!lowered.wrappers?.size) return false;
   const checker = program.getTypeChecker();
   const isHandle = (type) => {
@@ -55170,13 +55189,14 @@ function readPackageCollections(program, { files, sourceOf, consumerOf, lowered,
     const source = declaration?.getSourceFile();
     return Boolean(source?.isDeclarationFile);
   };
-  const problems = [];
   let changed = false;
   function visitFile(file) {
     const original = sourceOf(file);
     const consumer = consumerOf(file);
     if (!original) return;
     const own = made2.get(original) ?? /* @__PURE__ */ new Set();
+    const problems = [];
+    leaks.set(original, problems);
     const read4 = (node) => {
       const end = originalEnd(consumer, node.end);
       if (own.has(end)) return;
@@ -55237,7 +55257,7 @@ function readPackageCollections(program, { files, sourceOf, consumerOf, lowered,
     return !(parent.name === node && !typescript_default.isShorthandPropertyAssignment(parent));
   }
   for (const file of files) visitFile(file);
-  if (!changed) refused.push(...problems);
+  if (!changed) refused.push(...[...leaks.values()].flat());
   return changed;
 }
 var collectionEdits = (ends) => [...ends].map((end) => ({ start: end, end, text: ".items", order: 1 }));
@@ -77633,25 +77653,31 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
         ...packageSourceFiles(packageSources).map((file) => resolve20(file))
       ])];
       const projectRoot = project && workspaceRoot(dirname20(project));
-      const packages = loadPackages(input, projectRoot, compilePackages, builtinPackages);
-      const beyond = rewritePackageUses(callers, sources, packages);
+      const modules = callers.getSourceFiles().filter((file) => !file.isDeclarationFile).map((file) => file.text);
+      const texts = [...modules, ...packageSourceFiles(packageSources).map((file) => readFileSync10(file, "utf8"))];
+      const used3 = compilePackages.filter((name) => {
+        findPackage(name, dirname20(input), projectRoot);
+        return builtinPackages.length || texts.some((text2) => text2.includes(name)) || name === XMLDOM && domTypeEdits(callers, programFilesOf(callers)).edits.size;
+      });
+      const packages = loadPackages(input, projectRoot, used3, builtinPackages);
+      const beyond = used3.length ? rewritePackageUses(callers, sources, packages) : void 0;
       if (beyond) callers = beyond.program;
       written3 = callers;
       const programFiles = programFilesOf(callers);
-      dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : void 0;
+      dom = used3.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : void 0;
       if (dom && !dom.edits.size) dom = void 0;
-      lowered = lowerPackages(input, projectRoot, compilePackages, sources, {
+      lowered = used3.length ? lowerPackages(input, projectRoot, used3, sources, {
         callers,
         packages,
         programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
         programImports: dom && /* @__PURE__ */ new Map([[XMLDOM, /* @__PURE__ */ new Set([...dom.classes, "DOMImplementation", "DOMParser"])]])
-      });
+      }) : void 0;
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
     }
-    baseHost = (hostOptions) => packageHost(hostOptions, lowered);
+    if (lowered) baseHost = (hostOptions) => packageHost(hostOptions, lowered);
   }
   const units2 = packageSources.length ? loadUnits(packageSources, baseHost) : void 0;
   if (units2?.owner(resolve20(input))) throw new Error("Input belongs to a package compiled from source: " + input);
@@ -77683,19 +77709,27 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     }
     noteChecked(checked2, true);
   };
-  let diagnostics = errorsOf(program);
+  let diagnostics;
+  if (lowered || units2 || types.exhaustive) diagnostics = errorsOf(program);
+  else {
+    diagnostics = programErrors(program, source, counts);
+    if (!diagnostics.length) noteChecked(program, true);
+  }
   const settled = diagnostics.length && !dom && voidListenerPromises(program, host, errorsOf);
   if (settled) [program, diagnostics] = [settled, []];
   if (!diagnostics.length && !dom) program = preferOwnNodeDeclarations(program, input, options, host, errorsOf);
   source = program.getSourceFile(input);
   const promised = /* @__PURE__ */ new Map();
   const collections = /* @__PURE__ */ new Map();
+  const leaks = /* @__PURE__ */ new Map();
+  let touched;
   for (let round = 0; lowered && round < 24; round++) {
     const refused = [];
     const sourceOf = (file) => lowered.consumers.get(resolve20(file.fileName))?.source ?? written3.getSourceFile(file.fileName);
     const own = program.getSourceFiles().filter((file) => !file.isDeclarationFile && !lowered.virtual.has(resolve20(file.fileName)) && !file.fileName.split(/[\\/]/u).includes("node_modules") && sourceOf(file));
     let changed = readPackageCollections(program, {
-      files: own,
+      files: touched ? own.filter((file) => touched.has(file.fileName)) : own,
+      leaks,
       sourceOf,
       consumerOf: (file) => lowered.consumers.get(resolve20(file.fileName)),
       lowered,
@@ -77730,10 +77764,13 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
     noteRewrite(last, program, [...lowered.consumers.keys(), ...before.keys()].filter((path) => lowered.consumers.get(path) !== before.get(path)));
     const files = types.exhaustive ? void 0 : filesToCheck(program);
     if (files) {
-      const again2 = new Set(files.map((file) => file.fileName));
+      const again2 = touched = new Set(files.map((file) => file.fileName));
       diagnostics = [...typescript_default.sortAndDeduplicateDiagnostics([...diagnostics.filter(({ file }) => !again2.has(file?.fileName)), ...files.flatMap(errorsIn(program))])];
       noteChecked(program, false);
-    } else diagnostics = errorsOf(program);
+    } else {
+      touched = void 0;
+      diagnostics = errorsOf(program);
+    }
   }
   onChecked?.(program, diagnostics.length);
   if (diagnostics.length) {
@@ -111052,7 +111089,7 @@ function deepInput(args) {
   if (!input || !/\.(?:ts|mts|cts)$/u.test(input)) return false;
   let source;
   try {
-    source = typescript_default.createSourceFile(input, readFileSync10(resolve24(input), "utf8"), typescript_default.ScriptTarget.Latest, false);
+    source = typescript_default.createSourceFile(input, readFileSync11(resolve24(input), "utf8"), typescript_default.ScriptTarget.Latest, false);
   } catch (error) {
     return overflowed(error);
   }
@@ -111151,7 +111188,7 @@ function runHere(args) {
       else {
         if (!values.project?.length || !values.report?.endsWith(".json")) throw new Error(projectUsage);
         if (values.inventory && !values.root) throw new Error("--inventory requires --root.");
-        const inventory = values.inventory && JSON.parse(readFileSync10(resolve24(values.inventory), "utf8"));
+        const inventory = values.inventory && JSON.parse(readFileSync11(resolve24(values.inventory), "utf8"));
         const report = auditProjects(
           values.project,
           (ir) => emitNative(ir, values.emitter),
