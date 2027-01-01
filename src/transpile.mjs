@@ -12154,6 +12154,18 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
             return { type, ir: { kind: 'conditional', test: condition(leftPart.left, locals).ir, yes: set, no: otherwise } };
           }
         }
+        // `(test && items()) || others()` of calls that give arrays, maps, sets or objects, which are
+        // never falsy: the first call's when `test` holds, else the second's.
+        if (ts.isBinaryExpression(leftPart) && leftPart.operatorToken.kind === K.AmpersandAmpersandToken
+            && checker.getTypeAtLocation(leftPart.left).flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)
+            && [leftPart.right, node.right].every(arm => ts.isCallExpression(stripParens(arm)) || sharedCollectionOf(valueType(checker.getTypeAtLocation(arm))))) {
+          const type = valueType(checker.getTypeAtLocation(node));
+          const present = valueType(checker.getTypeAtLocation(leftPart.right));
+          if (type && type === present && (handleOf(type) || isCollection(type))) {
+            return { type, ir: { kind: 'conditional', test: condition(leftPart.left, locals).ir,
+              yes: coerce(expression(leftPart.right, locals), type, leftPart.right), no: coerce(expression(node.right, locals), type, node.right) } };
+          }
+        }
       }
       // `A === B` of two names of classes (two applications of a mixin in module-level consts):
       // each names one class for good, so the result is known and evaluating them has no effects.

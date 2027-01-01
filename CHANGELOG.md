@@ -1575,6 +1575,7 @@ Host APIs:
 - `new Set(items)`, `new Map(pairs)`, `[...(items ?? [])]` and `Array.from(items ?? [])` of a shared array
   convert in a statement that changes the array before or after them.
 - `(test && f()) || g()` called `f` twice where its result may be `undefined` or `null`. It runs once.
+- `(test && items()) || others()` converts where the calls give arrays, maps, sets or objects.
 
 ## 0.1.0
 
