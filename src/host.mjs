@@ -280,7 +280,12 @@ export function hostRoots(input, options, own = false) {
   return dom ? [...roots, NODE_DECLARATIONS] : [...roots, NODE_DECLARATIONS, URL_DECLARATIONS];
 }
 
-const normalized = path => path.replace(/\\/gu, '/');
+// (Asked of the file of every declaration looked at.)
+const normalizedPaths = new Map();
+const normalized = path => {
+  if (!normalizedPaths.has(path)) normalizedPaths.set(path, path.replace(/\\/gu, '/'));
+  return normalizedPaths.get(path);
+};
 const bundledDeclarations = new Set([DATE_DECLARATIONS, NODE_DECLARATIONS, URL_DECLARATIONS].map(normalized));
 export const isBundledDeclaration = file => bundledDeclarations.has(normalized(file.fileName));
 // A declaration of a Node.js built-in module: the layer's own, or `@types/node`'s.

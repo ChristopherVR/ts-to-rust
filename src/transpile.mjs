@@ -1464,7 +1464,14 @@ function rememberTypes(checker, stale) {
     : node ? typeOf(node) : typeAtLocation(node);
   // The checker as it is, but for these questions. Its methods do not use `this`; the
   // checker of package units (src/package-units.mjs) is a proxy too.
-  const answers = { getTypeAtLocation, getTypeArguments: type => {
+  // (Which symbol a name is of is asked of every name, several times in every lowering.)
+  const symbols = new WeakMap();
+  const getSymbolAtLocation = node => {
+    if (!node) return checker.getSymbolAtLocation(node);
+    if (!symbols.has(node)) symbols.set(node, checker.getSymbolAtLocation(node));
+    return symbols.get(node);
+  };
+  const answers = { getTypeAtLocation, getSymbolAtLocation, getTypeArguments: type => {
     const types = checker.getTypeArguments(type);
     return types?.some(part => withoutVoid(part) !== part) ? types.map(withoutVoid) : types;
   } };
@@ -23478,6 +23485,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   // `Timeout` object (`typeof` is 'object'), where compiled code (and the DOM's typing) has a
   // number. A variable or property counts when any assignment in its file stores a timer in it.
   const timerHolders = new Map();
+  const timersGiven = new Map();
   function timerHandle(node) {
     node = stripParens(node);
     const isTimerCall = value => {
@@ -23507,20 +23515,25 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const symbol = checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name);
     if (!symbol?.declarations?.length) return false;
     if (timerHolders.has(symbol)) return timerHolders.get(symbol);
-    let found = false;
-    const files = new Set(symbol.declarations.map(declaration => declaration.getSourceFile()));
-    const visit = child => {
-      if (found) return;
-      if ((ts.isVariableDeclaration(child) || ts.isPropertyDeclaration(child)) && isTimerCall(child.initializer)
-          && checker.getSymbolAtLocation(child.name) === symbol) found = true;
-      if (ts.isBinaryExpression(child) && child.operatorToken.kind === K.EqualsToken && isTimerCall(child.right)) {
-        const target = stripParens(child.left);
-        const named = ts.isPropertyAccessExpression(target) ? target.name : target;
-        if (checker.getSymbolAtLocation(named) === symbol) found = true;
-      }
-      ts.forEachChild(child, visit);
+    // (What each file gives a timer is looked for once.)
+    const given = file => {
+      if (timersGiven.has(file)) return timersGiven.get(file);
+      const symbols = new Set();
+      timersGiven.set(file, symbols);
+      (function visit(child) {
+        if ((ts.isVariableDeclaration(child) || ts.isPropertyDeclaration(child)) && isTimerCall(child.initializer)) {
+          symbols.add(checker.getSymbolAtLocation(child.name));
+        }
+        if (ts.isBinaryExpression(child) && child.operatorToken.kind === K.EqualsToken && isTimerCall(child.right)) {
+          const target = stripParens(child.left);
+          symbols.add(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(target) ? target.name : target));
+        }
+        ts.forEachChild(child, visit);
+      })(file);
+      return symbols;
     };
-    for (const file of files) if (!file.isDeclarationFile) visit(file);
+    const found = symbol.declarations.map(declaration => declaration.getSourceFile())
+      .some(file => !file.isDeclarationFile && given(file).has(symbol));
     timerHolders.set(symbol, found);
     return found;
   }
@@ -29288,7 +29301,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
         continue;
       }
-      const ir = statementsIr(statement, locals, result, inLoop);
+      let ir;
+      try {
+        ir = statementsIr(statement, locals, result, inLoop);
+      } catch (error) {
+        if (!noteNeed(error)) throw error;
+        continue;
+      }
       lowered.push(...ir);
       if (ir.some(divergesIr)) break;
     }
@@ -36538,17 +36557,24 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     emitted.push(item);
     if (readsCount(currentFunction)) countBodies.push(item);
   }
+  // Keeps what a statement or a body needs shared (see `needed`): whether that is why it failed.
+  function noteNeed(error) {
+    if (!error?.shareKind || sharedKinds.has(error.shareKind)) return false;
+    needed.push(error);
+    return true;
+  }
   function emitCallable({ binding: fn, implementation }) {
     if (fn.generic) return;
     const saved = typeSubst;
     const savedReasons = reasonParameters;
     typeSubst = fn.subst ?? new Map();
     reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === 'error'));
+    const before = needed.length;
     try {
       isolatedBody(() => emitCallableBody(fn, implementation));
     } catch (error) {
-      if (!error?.shareKind || sharedKinds.has(error.shareKind)) throw error;
-      needed.push(error);
+      // (What a body fails for after a statement was left may be for want of that.)
+      if (!noteNeed(error) && needed.length === before) throw error;
     } finally {
       typeSubst = saved;
       reasonParameters = savedReasons;

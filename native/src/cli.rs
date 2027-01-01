@@ -46,6 +46,7 @@ TypeScript 5.9 installed in the project; the generated code needs neither.
 
 Usage:
   ts-to-rust [--project tsconfig.json] --input file.ts --output file.rs [options]
+  ts-to-rust batch --output-dir dir [--project tsconfig.json] [options] file.ts|dir...
   ts-to-rust project --project tsconfig.json [--project ...] --report report.json [options]
   ts-to-rust infer --package name [--from dir] [--report report.json]
   ts-to-rust emit < module.ir.json > module.rs

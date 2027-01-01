@@ -15,6 +15,14 @@ release workflow uses it as the GitHub release notes.
 - Modules loaded together can be taken apart where they arrive:
   `const [{ check }, layout] = await Promise.all([import('./check'), import('./layout')])`, also in the
   parameter of a `then` handler.
+- `ts-to-rust batch --output-dir generated src` converts many files in one run, on several threads
+  ([configuration](docs/configuration.md#ts-to-rust-batch-convert-many-files)).
+- Files of a large project convert faster: reading its `tsconfig.json` listed every file the project
+  includes, only for the list not to be used.
+- Programs that share many collections convert in fewer steps: one lowering finds what all functions need
+  shared, where each found one thing. (The numbers in names such as `SharedArray3` may change.)
+- A program with an array method on a collection of another function could end in `Cannot access
+  'confinedHandles' before initialization`.
 - Large programs convert faster: a step that rewrites the program has only the files it changed checked
   again, and those importing them, where every step checked all. What is compiled is checked whole first.
 - A program that is compiled only once it is written another way converts faster: each attempt starts with

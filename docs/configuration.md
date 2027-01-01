@@ -39,6 +39,26 @@ Package names must be exact names (`name` or `@scope/name`), not import subpaths
 
 **Limits.** The IR passed to the emitter may be at most 16 MiB, and the emitter has 120 seconds.
 
+## `ts-to-rust batch` (convert many files)
+
+```text
+node bin/ts-to-rust.mjs batch --output-dir dir [--root dir] [--jobs n] [--report report.json]
+  [the options of a single conversion] file.ts|dir...
+```
+
+Converts each file as an entry of its own, on several threads, and writes what converting it alone would. Most of the time a small file takes alone goes to starting, reading the language's and packages' declarations and looking up files. A batch does that once per thread, so use it for more than a few files. Files are taken not to change while it runs.
+
+A directory stands for the sources under it, except `.d.ts` files, tests (`*.test.ts`, `*.spec.ts`), `node_modules` and directories whose names start with a dot.
+
+| Flag | Value | Repeatable | Meaning |
+|---|---|---|---|
+| `--output-dir` | directory | no | Required. `<root>/a/b.ts` is written to `<output-dir>/a/b.rs`. |
+| `--root` | directory | no | The directory output paths follow. Default: the deepest one that holds every file. |
+| `--jobs` | number | no | Threads. Default: one per processor, fewer where less than 1.5 GB of memory is free for each. |
+| `--report` | `.json` file | no | The files in order, each with `input`, `status` (`converted` or `refused`), `output` or `error`, and the milliseconds it took. |
+
+The options of a single conversion apply to every file. A file that is refused does not stop the others: its message goes to standard error, and the exit status is 1.
+
 ## `ts-to-rust project` (audit)
 
 ```text
@@ -85,6 +105,7 @@ The report lists slots the checker leaves `any` and how many inference resolves,
 
 ```text
 ts-to-rust [--project ...] --input file.ts --output file.rs [flags]   convert, as above
+ts-to-rust batch ...                                                    many files, as above
 ts-to-rust project ...                                                  audit, as above
 ts-to-rust infer ...                                                    inference coverage, as above
 ts-to-rust emit < module.ir.json > module.rs                            the native emitter alone
