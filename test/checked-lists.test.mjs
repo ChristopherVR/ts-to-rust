@@ -32,3 +32,9 @@ export function main(): string {
     (normalize([{ position: 1, color: { value: 'zz' } }, { position: 2, color: { value: '0' } }])?.length ?? 'none'), total([1, 5, 2]), total(null)].join('|');
 }
 `, ['main']));
+
+test('const { a, b = d } = o ?? {} of an object that may be missing', t => compareStrings(t, `
+interface Color { kind: string; value?: string; list: string[] }
+function f(color: Color | undefined): string { const { kind, value = '-', list } = color ?? {}; return String(kind) + value + String(list?.length) + (kind === undefined); }
+export function main(): string { return [f(undefined), f({ kind: 'a', list: ['x'] }), f({ kind: 'b', value: 'v', list: [] })].join('|'); }
+`, ['main']));

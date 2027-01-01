@@ -31,6 +31,7 @@
 //   f(++o[k])                               f((k === 'a' ? ++o.a : ++o.b))
 //   new Set(maybe)                          new Set((maybe) ?? [])
 //   typeof Intl.X === 'function' ? a : b  a
+//   const { a, b: c = d } = o ?? {};      const a = o?.a, c = o?.b ?? d;
 //   if (Array.isArray(xs)) xs.map(f)        if (Array.isArray(xs)) (xs as readonly T[]).map(f), which TypeScript types any[]
 //   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
@@ -57,7 +58,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, checkedLists, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 // Those that types written in place of a type parameter can call for (src/specialize.mjs).
 export const SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
@@ -118,6 +119,38 @@ function iterated(node) {
   if (ts.isSpreadElement(parent)) return true;
   if (ts.isNewExpression(parent)) return parent.arguments?.[0] === at && ts.isIdentifier(parent.expression) && ['Set', 'Map'].includes(parent.expression.text);
   return ts.isCallExpression(parent) && parent.arguments[0] === at && parent.expression.getText() === 'Array.from';
+}
+
+// `const { kind, value = '' } = color ?? {}`: each name is the property of an object that may be
+// missing. (A default replaces `undefined` only, so a property that may be `null` keeps the pattern.)
+function missingObjects(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || node.type || !ts.isObjectBindingPattern(node.name) || !node.initializer || !node.name.elements.length
+      || !(node.parent.flags & ts.NodeFlags.BlockScoped) || !ts.isVariableStatement(node.parent.parent)) return;
+  const value = strip(node.initializer);
+  if (!ts.isBinaryExpression(value) || value.operatorToken.kind !== K.QuestionQuestionToken || !ts.isIdentifier(strip(value.left))) return;
+  const empty = strip(value.right);
+  if (!ts.isObjectLiteralExpression(empty) || empty.properties.length) return;
+  const source = strip(value.left);
+  const symbol = checker.getSymbolAtLocation(source);
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(source));
+  if (!symbol || type.isUnion() || !(type.flags & ts.TypeFlags.Object) || checker.getIndexInfosOfType(type).length) return;
+  const names = [];
+  for (const element of node.name.elements) {
+    const key = element.propertyName ?? element.name;
+    if (element.dotDotDotToken || !ts.isIdentifier(element.name) || !ts.isIdentifier(key)) return;
+    const property = checker.getPropertyOfType(type, key.text);
+    if (!property) return;
+    // (A default that runs code could give the name of the object another one.)
+    if (element.initializer && (function runs(at) {
+      return ts.isCallExpression(at) || ts.isNewExpression(at) || ts.isAwaitExpression(at) || ts.isYieldExpression(at) || ts.isTaggedTemplateExpression(at)
+        || ts.isBinaryExpression(at) && ts.isAssignmentOperator(at.operatorToken.kind) || ts.forEachChild(at, runs) || false;
+    })(element.initializer)) return;
+    const held = checker.getTypeOfSymbol(property);
+    const parts = held.isUnion() ? held.types : [held];
+    if (element.initializer && parts.some(part => part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Any | ts.TypeFlags.Unknown))) return;
+    names.push(`${element.name.text} = ${source.text}?.${key.text}${element.initializer ? ` ?? (${element.initializer.getText()})` : ''}`);
+  }
+  list.push({ start: node.getStart(), end: node.end, text: names.join(', ') });
 }
 
 // `if (Array.isArray(items)) items.map(item => f(item))` of `items: readonly T[] | undefined`: TypeScript

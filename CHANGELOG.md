@@ -1585,6 +1585,7 @@ Host APIs:
   uses properties of `source`: the first use of a missing one throws the `TypeError` JavaScript throws.
 - A `readonly T[] | undefined` tested with `Array.isArray`, which TypeScript narrows to `any[]`, keeps its
   element type in array methods and `for...of`.
+- `const { kind, value = '' } = color ?? {}` of an object that may be `undefined` or `null` converts.
 
 ## 0.1.0
 
