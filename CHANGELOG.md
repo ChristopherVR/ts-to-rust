@@ -3,6 +3,13 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.168
+
+- Do not expect two compressions on threads to end in a fixed order (ce19fe2d)
+- Type a package only for programs that can reach it, and once for those that use it alike (5a4424bf)
+
+Built from main commit ce19fe2dd89b99071cdaa9c141f9c46420ae458f.
+
 ## Unreleased
 
 - JavaScript packages: members the package's declarations leave out can be read and called through a
