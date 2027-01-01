@@ -557,6 +557,9 @@ export function analyzeFile(input, project, options = {}) {
   }
 }
 
+// TypeScript's "No inputs were found in config file".
+const NO_INPUTS = 18003;
+
 // The program as written, checked, with the packages compiled from source as typed modules.
 // `onChecked(program, errors)`, if given, is called once TypeScript has checked it, before any
 // rewriting or lowering (the playground times the stages with it).
@@ -569,8 +572,11 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
   if (project) {
     const config = ts.readConfigFile(project, ts.sys.readFile);
     if (config.error) throw new Error(formatDiagnostic(config.error));
-    const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, dirname(project), {}, project);
-    if (parsed.errors.length) throw new Error(parsed.errors.map(formatDiagnostic).join('\n'));
+    // (Only the options are read. Listing the files the project includes takes longer than converting
+    // one, so none are listed, and that there are none is no error.)
+    const parsed = ts.parseJsonConfigFileContent(config.config, { ...ts.sys, readDirectory: () => [] }, dirname(project), {}, project);
+    const errors = parsed.errors.filter(({ code }) => code !== NO_INPUTS);
+    if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
     configured = parsed.options;
   }
   // Never load project plugins or emit JavaScript. Ignore unrelated program roots.
@@ -1171,10 +1177,15 @@ function lowerFrom(kinds, source, program, project, options) {
     // The typed array kinds in unions of ArrayBuffers and views (`Uint8Array | ArrayBuffer`): the
     // owned model follows few uses of one, and a program it refuses is tried with views.
     const bufferUnions = new Set();
+    // What the bodies lowered so far need shared, in order: a body that needs it is left, and the
+    // others are still lowered, so that one lowering finds what all of them need.
+    const needed = [];
     try {
-      return analyzeSharing(source, program, project, { ...options, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
+      return analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
-    } catch (error) {
+    } catch (thrown) {
+      // (What fails after the first need may do so for that.)
+      const error = needed[0] ?? thrown;
       if (error?.lowered) lowered ??= error;
       // (Identity may only move the refusal on: the types it began with are still what to hold.)
       if (error?.heldTypes) held ??= error.heldTypes;
@@ -1286,8 +1297,13 @@ function lowerFrom(kinds, source, program, project, options) {
         }
         throw refusal;
       }
-      if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`sharing ${kind}: ${error.message}`);
-      shared.set(kind, error.message);
+      // (Sharing a kind renames those that hold it: they are left for the next lowering to ask for.)
+      for (const need of needed.length ? needed : [error]) {
+        if (shared.has(need.shareKind) || shared.size >= MAX_SHARED_KINDS
+          || needed.some(other => other.shareKind !== need.shareKind && need.shareKind.includes(other.shareKind))) continue;
+        if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`sharing ${need.shareKind}: ${need.message}`);
+        shared.set(need.shareKind, need.message);
+      }
     }
   }
 }
@@ -1463,8 +1479,10 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), bufferUnions = new Set() } = {},
+function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
+  // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
+  const confinedHandles = new Map();
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
   let primitiveSeen = primitiveReasons;
@@ -36357,8 +36375,6 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // Const locals holding a copy of a collection field of an object whose fields change (see
   // `stableFieldCopy`): JavaScript would share the field's collection, so they cannot be kept.
   const fieldCopies = new Set();
-  // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
-  const confinedHandles = new Map();
   function emitConstant(name, binding, exported) {
     if (binding.type === 'unit' || binding.type === 'nullunit') return;
     if (exported) exposed.add(name);
@@ -36530,6 +36546,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === 'error'));
     try {
       isolatedBody(() => emitCallableBody(fn, implementation));
+    } catch (error) {
+      if (!error?.shareKind || sharedKinds.has(error.shareKind)) throw error;
+      needed.push(error);
     } finally {
       typeSubst = saved;
       reasonParameters = savedReasons;
@@ -36770,6 +36789,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return any;
   };
   emitPending();
+  if (needed.length) throw needed[0];
   const moduleSymbol = checker.getSymbolAtLocation(source);
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {

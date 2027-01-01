@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
 import { MessageChannel, Worker, isMainThread, receiveMessageOnPort, workerData } from 'node:worker_threads';
+import { BATCH, batchWorker, runBatch } from './batch.mjs';
 import { convert, emitNative, writeAtomically } from './convert.mjs';
 import { packageCoverage } from './js-lane.mjs';
 import { resetUnitCache } from './package-units.mjs';
@@ -183,4 +184,8 @@ function runHere(args) {
   return { status, stdout, stderr: '' };
 }
 
+// `ts-to-rust batch` (src/batch.mjs): its threads load this module too.
+export const runBatchCli = args => runBatch(args, import.meta.url);
+
 if (!isMainThread && workerData?.[DEEP]) deepWorker(workerData[DEEP]);
+if (!isMainThread && workerData?.[BATCH]) batchWorker(workerData[BATCH]);

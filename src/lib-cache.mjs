@@ -4,16 +4,53 @@
 // a megabyte of declarations), so a process that converts many programs (the test helpers run
 // the command line in-process, see src/cli.mjs) saves that parse each time.
 //
-// Only lib files are cached: they never change while the process runs. Project and package
-// files are read afresh, since tests write different sources at the same paths. Binding a shared
-// lib file once is safe: declaration files bind the same under every option, and each checker
-// keeps its own node and symbol links.
+// Lib files never change while the process runs. The declaration files of installed packages
+// (`@types/node` is as large as lib.dom) are read each time, and parsed again only where their text
+// is another. Project files are read and parsed afresh, since tests write different sources at the
+// same paths. Binding a shared declaration file once is safe: it binds the same under every option,
+// and each checker keeps its own node and symbol links.
 import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
 import { isBundledDeclaration } from './host.mjs';
 
 const libDirectory = resolve(dirname(ts.getDefaultLibFilePath({})));
 const libFiles = new Map();
+// By the same keys: the last parse of each installed declaration file, with the text it is of.
+const installedFiles = new Map();
+// What the disk answered, for every host made while `withFilesUnchanged` runs.
+let unchanged;
+// Runs `convert`, in which many programs may be converted, taking the files on disk as they are when
+// first asked for.
+// (Until the promise it returns settles.)
+export async function withFilesUnchanged(convert) {
+  const outer = unchanged;
+  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set() };
+  try {
+    return await convert();
+  } finally {
+    unchanged = outer;
+  }
+}
+const answersOf = method => {
+  if (!unchanged) return new Map();
+  if (!unchanged.answers.has(method)) unchanged.answers.set(method, new Map());
+  return unchanged.answers.get(method);
+};
+// `system` answering each question about which files exist once.
+export function rememberingFiles(system) {
+  const remembering = { ...system };
+  for (const method of ['fileExists', 'directoryExists', ...unchanged ? ['realpath'] : []]) {
+    const check = system[method];
+    if (!check) continue;
+    const seen = answersOf(method);
+    remembering[method] = path => {
+      if (!seen.has(path)) seen.set(path, check.call(system, path));
+      return seen.get(path);
+    };
+  }
+  return remembering;
+}
+const isInstalledDeclaration = fileName => /[\\/]node_modules[\\/].*\.d\.[cm]?ts$/u.test(fileName);
 
 const isLibFile = fileName => {
   const path = resolve(fileName);
@@ -53,17 +90,10 @@ export function createCompilerHost(options, setParentNodes) {
   // Resolving each import probes the same parent directories and package
   // candidates. Only reuse existence checks within this compiler host. A new
   // conversion must see newly added, removed or renamed project files.
-  for (const method of ['fileExists', 'directoryExists']) {
-    const check = host[method];
-    const seen = new Map();
-    host[method] = path => {
-      if (!seen.has(path)) seen.set(path, check.call(host, path));
-      return seen.get(path);
-    };
-  }
+  Object.assign(host, rememberingFiles(host));
   // Resolution reads the same package.json for every import beneath it.
   const readFile = host.readFile;
-  const manifests = new Map();
+  const manifests = unchanged?.manifests ?? new Map();
   host.readFile = (path, encoding) => {
     if (!/[\\/]package\.json$/u.test(path)) return readFile.call(host, path, encoding);
     if (!manifests.has(path)) manifests.set(path, readFile.call(host, path, encoding));
@@ -71,7 +101,8 @@ export function createCompilerHost(options, setParentNodes) {
   };
   const getSourceFile = host.getSourceFile;
   host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
-    if (shouldCreateNewSourceFile || !isLibFile(fileName)) {
+    const installed = isInstalledDeclaration(fileName) && !isLibFile(fileName);
+    if (shouldCreateNewSourceFile || !installed && !isLibFile(fileName)) {
       return getSourceFile.call(host, fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
     }
     // What changes the parse: the language version, the module format and JSDoc parsing (an
@@ -81,6 +112,16 @@ export function createCompilerHost(options, setParentNodes) {
       : [languageVersionOrOptions];
     // The name as given: a program records it on the file (`fileName`, `path`).
     const key = JSON.stringify([fileName, ...parse, Boolean(setParentNodes)]);
+    if (installed) {
+      const last = installedFiles.get(key);
+      if (last && unchanged?.declarations.has(key)) return last.file;
+      unchanged?.declarations.add(key);
+      const text = host.readFile(fileName);
+      if (last && last.text === text) return last.file;
+      const file = getSourceFile.call(host, fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+      if (file) installedFiles.set(key, { text, file });
+      return file;
+    }
     let file = libFiles.get(key);
     if (!file) {
       file = getSourceFile.call(host, fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
