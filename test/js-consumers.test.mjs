@@ -1,7 +1,11 @@
 // What a program may do with the objects of a JavaScript package compiled from source beyond what
 // the package's declarations say, and how it may load the package. (jszip: test/jszip.test.mjs.)
 import test from 'node:test';
-import { matchesNode, refuses } from './support/packages.mjs';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { analyzeFile } from '../src/transpile.mjs';
+import { withFilesUnchanged } from '../src/lib-cache.mjs';
+import { matchesNode, refuses, workspace } from './support/packages.mjs';
 
 // A CommonJS package: a class with a table of functions, module data its code changes while
 // loading, and a static whose value cannot be a constant.
@@ -249,7 +253,7 @@ export async function read(): Promise<string> {
 }
 `, ['--compile-package', 'spool']));
 
-test('a method replaced on one object runs for it alone, also when the package calls it', t => matchesNode(t, [SPOOL], `
+const REPLACED = `
 import Spool from 'spool';
 function guard(entry: Spool.Entry, seen: string[]): void {
   const original = entry.read.bind(entry) as (kind: string, note?: unknown) => Promise<unknown>;
@@ -271,7 +275,23 @@ export async function read(): Promise<string> {
   out.push((await spool.get('b')!.read('bytes')).join('+'));
   return out.concat(seen).join();
 }
-`, ['--compile-package', 'spool']));
+`;
+test('a method replaced on one object runs for it alone, also when the package calls it', t => matchesNode(t, [SPOOL], REPLACED, ['--compile-package', 'spool']));
+
+// (The package's own text is changed for the one that replaces it.)
+test('a program that replaces a method shares no typing with one that does not', async t => {
+  const { root, write } = workspace(t, [SPOOL]);
+  write('replaced.ts', REPLACED);
+  // (The same calls, with nothing replaced.)
+  write('plain.ts', REPLACED.replace(/function guard[^]*?\n\}\n/u, '').replace(/^ *guard\(.*\n/gmu, ''));
+  const convert = name => JSON.stringify(analyzeFile(join(root, name), undefined, { compilePackages: ['spool'] }));
+  const alone = new Map(['plain.ts', 'replaced.ts'].map(name => [name, convert(name)]));
+  for (const order of [['plain.ts', 'replaced.ts'], ['replaced.ts', 'plain.ts']]) {
+    await withFilesUnchanged(async () => {
+      for (const name of order) assert.equal(convert(name), alone.get(name), order.join());
+    });
+  }
+});
 
 test('a program that loads the package on demand replaces methods and copies the object', t => matchesNode(t, [SPOOL], `
 import type Spool from 'spool';
