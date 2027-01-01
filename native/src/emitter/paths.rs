@@ -633,6 +633,8 @@ pub(super) fn hoist_allows(source: &str) -> String {
             "clippy::useless_vec",
             "dead_code",
             "unused_assignments",
+            // (A type that only code for another target names.)
+            "unused_imports",
             "unused_mut",
             "unused_variables",
         ] {

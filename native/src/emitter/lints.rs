@@ -427,8 +427,8 @@ fn repeated_comparison(line: &str) -> bool {
         for (at, _) in line.match_indices(op) {
             let before = &line[..at];
             let start = before
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-                .map_or(0, |index| index + 1);
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                .len();
             if start == at {
                 continue;
             }
@@ -485,8 +485,8 @@ fn has_eq_op(item: &str) -> bool {
     fn token_left(s: &str) -> &str {
         let s = s.trim_end();
         let start = s
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-            .map_or(0, |i| i + 1);
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            .len();
         &s[start..]
     }
     fn token_right(s: &str) -> &str {
@@ -726,8 +726,8 @@ fn assigns_local(item: &str) -> bool {
     item.match_indices(" = ").any(|(at, _)| {
         let before = &item[..at];
         let start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |index| index + 1);
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .len();
         let target = before[..start].trim_end_matches([' ', '*']);
         start < at && (target.is_empty() || target.ends_with(['{', ';', '\n']))
     })
