@@ -174,7 +174,7 @@ fn event_log_format(this: &EventLog) -> Vec<u16> {
             let value_1: Vec<u16> = {
                 join_text!(
                     (__tsr_text_ops::pad(
-                        (__tsr_int_ops::number_text(index + 1_f64)).as_slice(),
+                        (__tsr_int_ops::number_text(index + 1.0)).as_slice(),
                         2.0,
                         &[32],
                         true
@@ -355,11 +355,11 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
             )),
         );
         let winner: Vec<u16> = __tsr_async::wait(__tsr_async::race(vec![
-            sleep(30_f64).then(
+            sleep(30.0).then(
                 move |_: ()| -> Result<Vec<u16>, Error> { Ok(js!("slow mirror").to_vec()) },
                 Err,
             ),
-            sleep(5_f64).then(
+            sleep(5.0).then(
                 move |_: ()| -> Result<Vec<u16>, Error> { Ok(js!("fast mirror").to_vec()) },
                 Err,
             ),

@@ -221,7 +221,7 @@ pub fn text_stats_new() -> TextStats {
 pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     this.with_mut(|o| {
         {
-            let value = (*o.ref_lines()) + 1_f64;
+            let value = (*o.ref_lines()) + 1.0;
             *o.mut_lines() = value;
         }
         {
@@ -231,7 +231,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     });
     if __tsr_text_ops::trimmed(line.as_slice(), true, true) == [].as_slice() {
         this.with_mut(|o| {
-            let value = (*o.ref_blank_lines()) + 1_f64;
+            let value = (*o.ref_blank_lines()) + 1.0;
             *o.mut_blank_lines() = value;
         });
         return;
@@ -251,7 +251,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
         };
         this.with_mut(|o| {
             {
-                let value = (*o.ref_words()) + 1_f64;
+                let value = (*o.ref_words()) + 1.0;
                 *o.mut_words() = value;
             }
             o.mut_counts().update_ref(word.as_slice(), |__tsr_entry| {
@@ -363,7 +363,7 @@ pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
             js!("words per line: "),
             __tsr_int_ops::number_text(
                 ({
-                    let round_number = average * 100_f64;
+                    let round_number = average * 100.0;
                     if !round_number.is_finite() || round_number == 0.0 {
                         round_number
                     } else if (-0.5..0.0).contains(&round_number) {
@@ -448,7 +448,7 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
             let value_5: Vec<u16> = {
                 join_text!(
                     (__tsr_text_ops::pad(
-                        (__tsr_int_ops::number_text(index + 1_f64)).as_slice(),
+                        (__tsr_int_ops::number_text(index + 1.0)).as_slice(),
                         2.0,
                         &[32],
                         true

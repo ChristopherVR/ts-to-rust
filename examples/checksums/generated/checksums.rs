@@ -264,7 +264,7 @@ pub fn base64(data: &[u8]) -> Vec<u16> {
 
 pub fn hex32(value: f64) -> Vec<u16> {
     __tsr_text_ops::pad(
-        (__tsr_text_ops::radix_text(value, 16_f64)).as_slice(),
+        (__tsr_text_ops::radix_text(value, 16.0)).as_slice(),
         8.0,
         js!("0"),
         true,

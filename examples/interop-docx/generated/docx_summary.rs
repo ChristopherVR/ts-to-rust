@@ -246,7 +246,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                         CHART.to_vec(),
                         js!("barDir").to_vec(),
                     )?,
-                    0_f64,
+                    0.0,
                 )?;
                 match chain_input {
                     Some(chain0) => {
@@ -408,7 +408,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                           ___tsr_arg1: __tsr_js::Object|
                           -> Result<(), Error> {
                         {
-                            let __tsr_value = count.get() + 1_f64;
+                            let __tsr_value = count.get() + 1.0;
                             count.set(__tsr_value)
                         };
                         Ok(())

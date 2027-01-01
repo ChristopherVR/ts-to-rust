@@ -251,10 +251,9 @@ pub fn content_types(parts: &[Part]) -> Result<Vec<u16>, Error> {
         vec![js!("xml").to_vec(), js!("application/xml").to_vec()],
     ];
     for entry0 in defaults.as_slice().iter() {
-        let extension: Vec<u16> =
-            __tsr_array_ops::at(entry0, 0_f64).expect("value is not undefined");
+        let extension: Vec<u16> = __tsr_array_ops::at(entry0, 0.0).expect("value is not undefined");
         let content_type: Vec<u16> =
-            __tsr_array_ops::at(entry0, 1_f64).expect("value is not undefined");
+            __tsr_array_ops::at(entry0, 1.0).expect("value is not undefined");
         let entry: Node = document_create_element_ns(
             &doc,
             &(Some(CONTENT_TYPES_NS.to_vec())),
@@ -305,10 +304,8 @@ pub fn package_relationships(main_part: Vec<u16>, title: Vec<u16>) -> Result<Vec
         let entry = item_0;
         let index: f64 = index_0 as f64;
         {
-            let type_: Vec<u16> =
-                __tsr_array_ops::at(entry, 0_f64).expect("value is not undefined");
-            let target: Vec<u16> =
-                __tsr_array_ops::at(entry, 1_f64).expect("value is not undefined");
+            let type_: Vec<u16> = __tsr_array_ops::at(entry, 0.0).expect("value is not undefined");
+            let target: Vec<u16> = __tsr_array_ops::at(entry, 1.0).expect("value is not undefined");
             let relationship: Node = document_create_element_ns(
                 &doc,
                 &(Some(RELATIONSHIPS_NS.to_vec())),

@@ -343,21 +343,21 @@ const DAY_MS: f64 = 86400000.0;
 pub fn inventory_error_new(message: Vec<u16>) -> JsError {
     let mut field_name: Vec<u16>;
     let mut field_message: Vec<u16>;
-    let mut field_tsru_ownu_message: bool;
+    let mut field_own_message: bool;
     #[allow(unused_assignments)]
-    let mut field_tsru_cause: Option<Error> = None;
+    let mut field_cause: Option<Error> = None;
     field_name = js!("Error").to_vec();
     field_message = vec![];
-    field_tsru_ownu_message = false;
-    field_tsru_cause.take();
+    field_own_message = false;
+    field_cause.take();
     field_message = message.clone();
-    field_tsru_ownu_message = true;
+    field_own_message = true;
     field_name = js!("InventoryError").to_vec();
     let this: JsError = Handle::new(JsErrorTsrObject::InventoryError {
         name: field_name,
         message: field_message,
-        tsr_own_message: field_tsru_ownu_message,
-        tsr_cause: field_tsru_cause,
+        tsr_own_message: field_own_message,
+        tsr_cause: field_cause,
     });
     this
 }
@@ -365,9 +365,9 @@ pub fn inventory_error_new(message: Vec<u16>) -> JsError {
 pub fn out_of_stock_error_new(sku: Vec<u16>, requested: f64, available: f64) -> JsError {
     let mut field_name: Vec<u16>;
     let mut field_message: Vec<u16>;
-    let mut field_tsru_ownu_message: bool;
+    let mut field_own_message: bool;
     #[allow(unused_assignments)]
-    let mut field_tsru_cause: Option<Error> = None;
+    let mut field_cause: Option<Error> = None;
     let message_1: Vec<u16> = join_text!(
         sku.as_slice(),
         js!(": requested "),
@@ -378,17 +378,17 @@ pub fn out_of_stock_error_new(sku: Vec<u16>, requested: f64, available: f64) -> 
     );
     field_name = js!("Error").to_vec();
     field_message = vec![];
-    field_tsru_ownu_message = false;
-    field_tsru_cause.take();
+    field_own_message = false;
+    field_cause.take();
     field_message = message_1.clone();
-    field_tsru_ownu_message = true;
+    field_own_message = true;
     field_name = js!("InventoryError").to_vec();
     field_name = js!("OutOfStockError").to_vec();
     let this: JsError = Handle::new(JsErrorTsrObject::OutOfStockError {
         name: field_name,
         message: field_message,
-        tsr_own_message: field_tsru_ownu_message,
-        tsr_cause: field_tsru_cause,
+        tsr_own_message: field_own_message,
+        tsr_cause: field_cause,
     });
     this
 }
@@ -483,7 +483,7 @@ pub fn perishable_price_on(this: &Item, day: Date) -> f64 {
     }
     if days_left <= 3.0 {
         return {
-            let round_number = this.with(|o| *o.ref_unit_cents()) / 2_f64;
+            let round_number = this.with(|o| *o.ref_unit_cents()) / 2.0;
             if !round_number.is_finite() || round_number == 0.0 {
                 round_number
             } else if (-0.5..0.0).contains(&round_number) {
@@ -710,12 +710,12 @@ pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> 
 }
 
 pub fn format_cents(cents: f64) -> Vec<u16> {
-    let whole: f64 = (cents / 100_f64).floor();
+    let whole: f64 = (cents / 100.0).floor();
     join_text!(
         (__tsr_int_ops::number_text(whole)).as_slice(),
         js!("."),
         __tsr_text_ops::pad(
-            (__tsr_int_ops::number_text(cents % 100_f64)).as_slice(),
+            (__tsr_int_ops::number_text(cents % 100.0)).as_slice(),
             2.0,
             js!("0"),
             true
@@ -879,7 +879,7 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
     Ok(join_text!(
         (log.as_slice().join(js!("\n"))).as_slice(),
         js!("\n"),
-        inventory_report(&inventory, utc(2026_f64, 3_f64, 2_f64, Some(18_f64)))?
+        inventory_report(&inventory, utc(2026.0, 3.0, 2.0, Some(18.0)))?
     ))
 }
 

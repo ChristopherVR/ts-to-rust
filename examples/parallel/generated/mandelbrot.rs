@@ -125,7 +125,7 @@ pub fn render_row(view: &View, row: f64) -> Vec<u8> {
                 let __tsr_value = if n == view.max_iterations {
                     255_f64
                 } else {
-                    ((n * 254_f64) / view.max_iterations).floor()
+                    ((n * 254.0) / view.max_iterations).floor()
                 };
                 __tsr_typed_ops::set(&mut pixels[..], index, __tsr_typed_ops::to_u8(__tsr_value));
             }
@@ -173,7 +173,7 @@ pub fn ascii_art(view: &View) -> Vec<u16> {
         let mut row: f64 = 0.0;
         while row < view.height {
             let mut line: Vec<u16> = vec![];
-            for value in render_row(&cells, (row * 2.0) + 1_f64)
+            for value in render_row(&cells, (row * 2.0) + 1.0)
                 .as_slice()
                 .iter()
                 .copied()
@@ -182,7 +182,7 @@ pub fn ascii_art(view: &View) -> Vec<u16> {
                 line.extend(
                     __tsr_text_ops::index_at(
                         SHADES,
-                        ((value * ((SHADES.len() as f64) - 1.0)) / 255_f64).floor(),
+                        ((value * ((SHADES.len() as f64) - 1.0)) / 255.0).floor(),
                     )
                     .expect("value is not undefined"),
                 );

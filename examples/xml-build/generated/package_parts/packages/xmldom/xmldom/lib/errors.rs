@@ -84,16 +84,16 @@ pub(super) fn dom_exception_new(
 ) -> JsError {
     let mut field_name: Vec<u16>;
     let mut field_message: Vec<u16>;
-    let mut field_tsru_ownu_message: bool;
+    let mut field_own_message: bool;
     #[allow(unused_assignments)]
-    let mut field_tsru_stack: Option<Vec<u16>> = None;
+    let mut field_stack: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field_tsru_cause: Option<Error> = None;
+    let mut field_cause: Option<Error> = None;
     field_name = js!("Error").to_vec();
     field_message = vec![];
-    field_tsru_ownu_message = false;
-    field_tsru_stack.take();
-    field_tsru_cause.take();
+    field_own_message = false;
+    field_stack.take();
+    field_cause.take();
     field_name = js!("DOMException").to_vec();
     // support old way of passing arguments: first argument is a valid number
     if is_valid_dom_exception_code(message_or_code.clone()) {
@@ -123,9 +123,9 @@ pub(super) fn dom_exception_new(
     let this: JsError = Handle::new(JsErrorTsrObject::DOMException {
         name: field_name,
         message: field_message,
-        tsr_own_message: field_tsru_ownu_message,
-        tsr_stack: field_tsru_stack,
-        tsr_cause: field_tsru_cause,
+        tsr_own_message: field_own_message,
+        tsr_stack: field_stack,
+        tsr_cause: field_cause,
     });
     this
 }
