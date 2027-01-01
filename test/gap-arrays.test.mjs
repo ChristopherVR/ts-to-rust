@@ -704,3 +704,54 @@ export async function main(): Promise<string> {
   return out.join('\\n');
 }
 `, ['main']));
+
+// (What is read off an element, `run.image`, has no type until the reads are written.)
+test('objects made from what the elements of an array with gaps hold match Node', t => compareStrings(t, `
+interface Text { text: string; image?: Image }
+interface Image { name: string; size?: number; content?: { blocks: Block[]; wrap?: string }; shape?: Shape }
+interface Shape { kind: string; text?: string[]; children?: { shape?: Shape; content?: { blocks: Block[] } }[] }
+interface Block { id: number; runs: Text[] }
+type Story = (blocks: Block[]) => Block[];
+const lines = (blocks: Block[]): string[] => blocks.flatMap((block) => [block.runs.map((run) => run.text).join('')]);
+function members(shape: Shape, map: Story): Shape {
+  if (!shape.children) return shape;
+  let changed = false;
+  const children = shape.children.map((member) => {
+    if (!member.shape) return member;
+    const next = members(member.shape, map);
+    const content = member.content;
+    const blocks = content?.blocks.length ? map(content.blocks) : undefined;
+    if (content && blocks && blocks !== content.blocks) { changed = true; return { ...member, shape: { ...next, ...(next.text && { text: lines(blocks) }) }, content: { ...content, blocks } }; }
+    if (next === member.shape) return member;
+    changed = true;
+    return { ...member, shape: next };
+  });
+  return changed ? { ...shape, children } : shape;
+}
+function boxes(p: Block, map: Story): Block {
+  let changed = false;
+  const runs = p.runs.map((run) => {
+    const image = run.image;
+    if (!image) return run;
+    const shape = image.shape && members(image.shape, map);
+    const content = image.content;
+    const blocks = content?.blocks.length ? map(content.blocks) : undefined;
+    if (content && blocks && blocks !== content.blocks) { changed = true; return { ...run, image: { ...image, ...(shape && { shape }), content: { ...content, blocks } } }; }
+    if (!shape || shape === image.shape) return run;
+    changed = true;
+    return { ...run, image: { ...image, shape } };
+  });
+  return changed ? { ...p, runs } : p;
+}
+function put(p: Block, at: number, text: string): void { p.runs[at] = { text }; }
+export function main(): string {
+  const inner: Block = { id: 2, runs: [{ text: 'x' }] };
+  const p: Block = { id: 1, runs: [{ text: 'a' }, { text: 'b', image: { name: 'i', content: { blocks: [inner], wrap: 'w' } } },
+    { text: 'c', image: { name: 'j', shape: { kind: 'group', children: [{ shape: { kind: 's', text: ['old'] }, content: { blocks: [inner] } }, {}] } } }] };
+  put(p, 5, 'far'); put(inner, 2, 'deep');
+  const same = boxes(p, (blocks) => blocks);
+  const next = boxes(p, (blocks) => blocks.map((b) => ({ ...b, id: b.id + 10 })));
+  let seen = 0; next.runs.forEach(() => { seen++; });
+  return [same === p, JSON.stringify(same), JSON.stringify(next), next.runs.length, seen, 3 in next.runs].join('\\n');
+}
+`, ['main']));

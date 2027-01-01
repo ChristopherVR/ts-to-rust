@@ -422,6 +422,9 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   function flow(from, type, widen) {
     const have = typeAt(from);
     for (const place of types.missing(have, type)) {
+      // (Before the element reads are written, what is read off one, `runs.map(run => run.image)`, has no
+      // type yet: `types` decides.)
+      if (place.dynamic && arraysOnly) continue;
       if (place.dynamic) stop(from, 'an array that may have gaps used as a dynamic value');
       // (An element read: narrowed yet by what is written for the uses.)
       if (arraysOnly && !place.base && !place.path.length) continue;
@@ -565,7 +568,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
         return void change(node, [{ start: receiver.getStart(), end: receiver.end, text: call(kind, 'Widen', node, receiver.getText()) }]);
       }
       if (steps) flow(value, type, path => widener.expression(receiver, [...steps, ...path]));
-      else if (places.some(place => place.dynamic)) stop(argument, 'an array that may have gaps used as a dynamic value');
+      else if (places.some(place => place.dynamic)) arraysOnly || stop(argument, 'an array that may have gaps used as a dynamic value');
       else if (types.missing(have, type).some(place => place.base || place.path.length)) {
         if (!(spread && method && libraryName(callee.expression, 'Math'))) stop(argument, 'an array that may have gaps given to a library function');
       }
