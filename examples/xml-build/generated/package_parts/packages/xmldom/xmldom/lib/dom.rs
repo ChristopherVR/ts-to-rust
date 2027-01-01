@@ -2904,13 +2904,13 @@ pub(super) fn validate_and_extract(
 }
 
 pub(super) fn node_list_new() -> NodeList {
-    let mut field__tsr_index: Dict<Option<Node>>;
-    let mut field__tsr_length: i32;
-    field__tsr_index = Dict::<Option<Node>>::from_entries(Vec::new());
-    field__tsr_length = 0_i32;
+    let mut field_index: Dict<Option<Node>>;
+    let mut field_length: i32;
+    field_index = Dict::<Option<Node>>::from_entries(Vec::new());
+    field_length = 0_i32;
     let this: NodeList = Handle::new(NodeListTsrObject::NodeList {
-        tsr_index: field__tsr_index,
-        tsr_length: f64::from(field__tsr_length),
+        tsr_index: field_index,
+        tsr_length: f64::from(field_length),
     });
     this
 }
@@ -2950,24 +2950,24 @@ pub(super) fn node_list_index_of(this: &NodeList, item: Option<Node>) -> f64 {
 }
 
 pub(super) fn named_node_map_new() -> NamedNodeMap {
-    let mut field__tsr_index: Dict<Option<Node>>;
-    let mut field__ns_index: Dict<Option<SharedDict1>>;
-    let mut field__no_ns_index: SharedDict1;
+    let mut field_index: Dict<Option<Node>>;
+    let mut field_ns_index: Dict<Option<SharedDict1>>;
+    let mut field_no_ns_index: SharedDict1;
     #[allow(unused_assignments)]
-    let mut field__owner_element: Option<Node> = None;
+    let mut field_owner_element: Option<Node> = None;
     let mut field_length: i32;
-    field__tsr_index = Dict::<Option<Node>>::from_entries(Vec::new());
-    field__owner_element.take();
+    field_index = Dict::<Option<Node>>::from_entries(Vec::new());
+    field_owner_element.take();
     field_length = 0_i32;
     // namespaceURI (non-empty string) -> (localName -> Attr)
-    field__ns_index = Dict::<Option<SharedDict1>>::from_entries(Vec::new());
+    field_ns_index = Dict::<Option<SharedDict1>>::from_entries(Vec::new());
     // localName -> Attr, for the null / empty-string namespace
-    field__no_ns_index = shared_dict1_new(&Dict::<Option<Node>>::from_entries(Vec::new()));
+    field_no_ns_index = shared_dict1_new(&Dict::<Option<Node>>::from_entries(Vec::new()));
     let this: NamedNodeMap = Handle::new(NamedNodeMapTsrObject::NamedNodeMap {
-        tsr_index: field__tsr_index,
-        ns_index: field__ns_index,
-        no_ns_index: field__no_ns_index,
-        owner_element: field__owner_element,
+        tsr_index: field_index,
+        ns_index: field_ns_index,
+        no_ns_index: field_no_ns_index,
+        owner_element: field_owner_element,
         length: f64::from(field_length),
     });
     this
@@ -3336,7 +3336,7 @@ pub(super) fn dom_implementation_create_document(
 
 pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -3346,9 +3346,9 @@ pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -3382,7 +3382,7 @@ pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -3397,13 +3397,13 @@ pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     let mut field_document_node: i32;
     let mut field_document_type_node: i32;
     let mut field_document_fragment_node: i32;
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -3420,7 +3420,7 @@ pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -3436,13 +3436,13 @@ pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
         check_symbol(symbol)?;
     }
     let this: Node = Handle::new(NodeTsrObject::Node {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -3459,7 +3459,7 @@ pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -3630,7 +3630,7 @@ pub(super) fn walk_dom(
                 context: child_context.clone(),
                 phase: 1.0,
             });
-            if child_context.is_none() || false {
+            if child_context.is_none() {
                 // skip children
                 continue;
             }
@@ -3670,7 +3670,7 @@ pub(super) fn walk_dom(
 
 pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -3680,9 +3680,9 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -3716,7 +3716,7 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -3738,13 +3738,13 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     let mut field_doctype: Option<Node> = None;
     let symbol_1: Option<Symbol> = None;
     let skip_body_1: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -3761,7 +3761,7 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -3781,7 +3781,7 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     field_node_name = Some(js!("#document").to_vec());
     field_node_type = Some(9.0);
     field_document_element = Some(None);
-    field__inc = Some(1.0);
+    field_inc = Some(1.0);
     check_symbol(Some(symbol))?;
     let opt: Record3 = {
         let byte_optional = options.clone();
@@ -3792,13 +3792,13 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     };
     field_content_type = vec![];
     let this: Node = Handle::new(NodeTsrObject::Document {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -3815,7 +3815,7 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -4744,7 +4744,7 @@ pub(super) fn u_insert_before(
 
 pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -4754,9 +4754,9 @@ pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -4790,7 +4790,7 @@ pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -4807,13 +4807,13 @@ pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
     let mut field_document_fragment_node: i32;
     let symbol_2: Option<Symbol> = None;
     let skip_body_2: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -4830,7 +4830,7 @@ pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -4848,17 +4848,17 @@ pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
     field_node_type = Some(1.0);
     field_attributes = Some(None);
     check_symbol(Some(symbol))?;
-    field__ns_map = Some(shared_dict2_new(
+    field_ns_map = Some(shared_dict2_new(
         &Dict::<Option<Option<Vec<u16>>>>::from_entries(Vec::new()),
     ));
     let this: Node = Handle::new(NodeTsrObject::Element {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -4875,7 +4875,7 @@ pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -5009,7 +5009,7 @@ pub(super) fn element_set_attribute_node(
 
 pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -5019,9 +5019,9 @@ pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5055,7 +5055,7 @@ pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5074,13 +5074,13 @@ pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
     let mut field_specified: Option<bool> = None;
     let symbol_3: Option<Symbol> = None;
     let skip_body_3: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -5097,7 +5097,7 @@ pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -5119,13 +5119,13 @@ pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
     field_prefix = Some(None);
     field_owner_element = Some(None);
     let this: Node = Handle::new(NodeTsrObject::Attr {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -5142,7 +5142,7 @@ pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -5164,7 +5164,7 @@ pub(super) fn character_data_new(
     skip_body: Option<bool>,
 ) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -5174,9 +5174,9 @@ pub(super) fn character_data_new(
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5210,7 +5210,7 @@ pub(super) fn character_data_new(
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5226,18 +5226,18 @@ pub(super) fn character_data_new(
     let mut field_document_type_node: i32;
     let mut field_document_fragment_node: i32;
     #[allow(unused_assignments)]
-    let mut field__data: Option<Option<Vec<u16>>> = None;
+    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_length: Option<f64> = None;
     let symbol_4: Option<Symbol> = None;
     let skip_body_4: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -5254,7 +5254,7 @@ pub(super) fn character_data_new(
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -5269,19 +5269,19 @@ pub(super) fn character_data_new(
     if skip_body_4.is_none() {
         check_symbol(symbol_4)?;
     }
-    field__data.take();
+    field_data_v2.take();
     field_length = None;
     if skip_body.is_none() {
         check_symbol(symbol)?;
     }
     let this: Node = Handle::new(NodeTsrObject::CharacterData {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -5298,7 +5298,7 @@ pub(super) fn character_data_new(
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -5310,7 +5310,7 @@ pub(super) fn character_data_new(
         document_node: f64::from(field_document_node),
         document_type_node: f64::from(field_document_type_node),
         document_fragment_node: f64::from(field_document_fragment_node),
-        data: field__data,
+        data: field_data_v2,
         length: field_length,
     });
     Ok(this)
@@ -5435,7 +5435,7 @@ pub(super) fn character_data_set_node_value(this: &Node, v: &Option<Vec<u16>>) {
 
 pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -5445,9 +5445,9 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5481,7 +5481,7 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5497,20 +5497,20 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     let mut field_document_type_node: i32;
     let mut field_document_fragment_node: i32;
     #[allow(unused_assignments)]
-    let mut field__data: Option<Option<Vec<u16>>> = None;
+    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_length: Option<f64> = None;
     let symbol_5: Option<Symbol> = None;
     let skip_body_5: Option<bool> = Some(true);
     let symbol_6: Option<Symbol> = None;
     let skip_body_6: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -5527,7 +5527,7 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -5542,7 +5542,7 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
     if skip_body_6.is_none() {
         check_symbol(symbol_6)?;
     }
-    field__data.take();
+    field_data_v2.take();
     field_length = None;
     if skip_body_5.is_none() {
         check_symbol(symbol_5)?;
@@ -5553,13 +5553,13 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
         check_symbol(symbol)?;
     }
     let this: Node = Handle::new(NodeTsrObject::Text {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -5576,7 +5576,7 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -5588,7 +5588,7 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
         document_node: f64::from(field_document_node),
         document_type_node: f64::from(field_document_type_node),
         document_fragment_node: f64::from(field_document_fragment_node),
-        data: field__data,
+        data: field_data_v2,
         length: field_length,
     });
     Ok(this)
@@ -5596,7 +5596,7 @@ pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Resul
 
 pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -5606,9 +5606,9 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5642,7 +5642,7 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5658,20 +5658,20 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     let mut field_document_type_node: i32;
     let mut field_document_fragment_node: i32;
     #[allow(unused_assignments)]
-    let mut field__data: Option<Option<Vec<u16>>> = None;
+    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_length: Option<f64> = None;
     let symbol_7: Option<Symbol> = None;
     let skip_body_7: Option<bool> = Some(true);
     let symbol_8: Option<Symbol> = None;
     let skip_body_8: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -5688,7 +5688,7 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -5703,7 +5703,7 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     if skip_body_8.is_none() {
         check_symbol(symbol_8)?;
     }
-    field__data.take();
+    field_data_v2.take();
     field_length = None;
     if skip_body_7.is_none() {
         check_symbol(symbol_7)?;
@@ -5712,13 +5712,13 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
     field_node_type = Some(8.0);
     check_symbol(Some(symbol))?;
     let this: Node = Handle::new(NodeTsrObject::Comment {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -5735,7 +5735,7 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -5747,7 +5747,7 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
         document_node: f64::from(field_document_node),
         document_type_node: f64::from(field_document_type_node),
         document_fragment_node: f64::from(field_document_fragment_node),
-        data: field__data,
+        data: field_data_v2,
         length: field_length,
     });
     Ok(this)
@@ -5755,7 +5755,7 @@ pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
 
 pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -5765,9 +5765,9 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5801,7 +5801,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5817,7 +5817,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     let mut field_document_type_node: i32;
     let mut field_document_fragment_node: i32;
     #[allow(unused_assignments)]
-    let mut field__data: Option<Option<Vec<u16>>> = None;
+    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_length: Option<f64> = None;
     let symbol_9: Option<Symbol> = None;
@@ -5826,13 +5826,13 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     let skip_body_10: Option<bool> = Some(true);
     let symbol_11: Option<Symbol> = None;
     let skip_body_11: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -5849,7 +5849,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -5864,7 +5864,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     if skip_body_11.is_none() {
         check_symbol(symbol_11)?;
     }
-    field__data.take();
+    field_data_v2.take();
     field_length = None;
     if skip_body_10.is_none() {
         check_symbol(symbol_10)?;
@@ -5878,13 +5878,13 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     field_node_type = Some(4.0);
     check_symbol(Some(symbol))?;
     let this: Node = Handle::new(NodeTsrObject::CDATASection {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -5901,7 +5901,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -5913,7 +5913,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
         document_node: f64::from(field_document_node),
         document_type_node: f64::from(field_document_type_node),
         document_fragment_node: f64::from(field_document_fragment_node),
-        data: field__data,
+        data: field_data_v2,
         length: field_length,
     });
     Ok(this)
@@ -5921,7 +5921,7 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
 
 pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -5931,9 +5931,9 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5967,7 +5967,7 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -5984,13 +5984,13 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
     let mut field_document_fragment_node: i32;
     let symbol_12: Option<Symbol> = None;
     let skip_body_12: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -6007,7 +6007,7 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -6025,13 +6025,13 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
     field_node_type = Some(10.0);
     check_symbol(Some(symbol))?;
     let this: Node = Handle::new(NodeTsrObject::DocumentType {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -6048,7 +6048,7 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -6066,7 +6066,7 @@ pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
 
 pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -6076,9 +6076,9 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -6112,7 +6112,7 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -6129,13 +6129,13 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
     let mut field_document_fragment_node: i32;
     let symbol_13: Option<Symbol> = None;
     let skip_body_13: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -6152,7 +6152,7 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -6171,13 +6171,13 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
     field_node_type = Some(11.0);
     check_symbol(Some(symbol))?;
     let this: Node = Handle::new(NodeTsrObject::DocumentFragment {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -6194,7 +6194,7 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -6212,7 +6212,7 @@ pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
 
 pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> {
     #[allow(unused_assignments)]
-    let mut field__tsr_data: Option<Option<Vec<u16>>> = None;
+    let mut field_data: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_value: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
@@ -6222,9 +6222,9 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
     #[allow(unused_assignments)]
     let mut field_node_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
-    let mut field__inc: Option<f64> = None;
+    let mut field_inc: Option<f64> = None;
     #[allow(unused_assignments)]
-    let mut field__ns_map: Option<SharedDict2> = None;
+    let mut field_ns_map: Option<SharedDict2> = None;
     #[allow(unused_assignments)]
     let mut field_name: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -6258,7 +6258,7 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
     #[allow(unused_assignments)]
     let mut field_owner_document: Option<Node> = None;
     #[allow(unused_assignments)]
-    let mut field__tsr_node_value: Option<Vec<u16>> = None;
+    let mut field_node_value: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
     let mut field_namespace_uri: Option<Vec<u16>> = None;
     #[allow(unused_assignments)]
@@ -6274,20 +6274,20 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
     let mut field_document_type_node: i32;
     let mut field_document_fragment_node: i32;
     #[allow(unused_assignments)]
-    let mut field__data: Option<Option<Vec<u16>>> = None;
+    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
     #[allow(unused_assignments)]
     let mut field_length: Option<f64> = None;
     let symbol_14: Option<Symbol> = None;
     let skip_body_14: Option<bool> = Some(true);
     let symbol_15: Option<Symbol> = None;
     let skip_body_15: Option<bool> = Some(true);
-    field__tsr_data.take();
+    field_data.take();
     field_value.take();
     field_node_type.take();
     field_attributes.take();
     field_node_name.take();
-    field__inc.take();
-    field__ns_map.take();
+    field_inc.take();
+    field_ns_map.take();
     field_name.take();
     field_field_type.take();
     field_document_element.take();
@@ -6304,7 +6304,7 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
     field_parent_node.take();
     field_child_nodes.take();
     field_owner_document.take();
-    field__tsr_node_value.take();
+    field_node_value.take();
     field_namespace_uri.take();
     field_prefix = Some(None);
     field_local_name = Some(None);
@@ -6319,7 +6319,7 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
     if skip_body_15.is_none() {
         check_symbol(symbol_15)?;
     }
-    field__data.take();
+    field_data_v2.take();
     field_length = None;
     if skip_body_14.is_none() {
         check_symbol(symbol_14)?;
@@ -6327,13 +6327,13 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
     field_node_type = Some(7.0);
     check_symbol(Some(symbol))?;
     let this: Node = Handle::new(NodeTsrObject::ProcessingInstruction {
-        tsr_data: field__tsr_data,
+        tsr_data: field_data,
         value: field_value,
         node_type: field_node_type,
         attributes: field_attributes,
         node_name: field_node_name,
-        inc: field__inc,
-        ns_map: field__ns_map,
+        inc: field_inc,
+        ns_map: field_ns_map,
         name: field_name,
         field_type: field_field_type,
         document_element: field_document_element,
@@ -6350,7 +6350,7 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
         parent_node: field_parent_node,
         child_nodes: field_child_nodes,
         owner_document: field_owner_document,
-        tsr_node_value: field__tsr_node_value,
+        tsr_node_value: field_node_value,
         namespace_uri: field_namespace_uri,
         prefix: field_prefix,
         local_name: field_local_name,
@@ -6362,7 +6362,7 @@ pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> 
         document_node: f64::from(field_document_node),
         document_type_node: f64::from(field_document_type_node),
         document_fragment_node: f64::from(field_document_fragment_node),
-        data: field__data,
+        data: field_data_v2,
         length: field_length,
     });
     Ok(this)
