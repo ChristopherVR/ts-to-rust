@@ -147,8 +147,7 @@ impl Comments {
                     output.push('\n');
                 }
             }
-            // (`////` says which source file the lines are made of: `Emitter::in_file`.)
-            if line.starts_with("#[") || line.starts_with("///") && !line.starts_with("////") {
+            if line.starts_with("#[") || line.starts_with("///") {
                 head.get_or_insert(output.len());
                 output.push_str(line);
                 continue;

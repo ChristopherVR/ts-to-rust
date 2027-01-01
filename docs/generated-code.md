@@ -8,7 +8,17 @@ title: Generated code and embedding
 
 One call produces one Rust module (`entry.rs`): the entry's exports as public items, everything it imports (from relative modules and compiled packages) as private items, and the runtime submodules it needs (`__tsr_object`, `__tsr_error`, `__tsr_async`, ...; see [How it works](how-it-works.md#embedded-runtimes)). It starts with `// Converted from TypeScript by ts-to-rust.` and depends only on `std`, except for the crates its [host APIs or interop mode](#cargo-dependencies) need. The code uses no `unsafe`, and the test suite builds every generated module with `clippy-driver --edition=2024 -Dwarnings`.
 
-The program is in `entry.rs`, and the runtime submodules are in files of their own beside it, `entry/runtime/*.rs`, which `entry.rs` names with `#[path]`. Keep the two together. Converting again replaces the runtime files and removes those no longer used, and refuses to write over a file it did not write. `--single-file` puts everything into `entry.rs`.
+The module is written as files that mirror the TypeScript:
+
+| File | What is in it |
+|---|---|
+| `orders.rs` | What `orders.ts`, the entry, declares, and types that belong to no one file (`[string, number]`) |
+| `orders/stock/item.rs` | What `stock/item.ts` declares. A compiled package's files are below `orders/packages/` |
+| `orders/runtime/*.rs` | What the program needs of JavaScript: text, numbers, dates, objects, promises |
+
+`orders.rs` names the others with `#[path]`, so a crate declares one module, `mod orders;`. Keep the files together. Each source file sees what the others declare (`use super::*`), and the crate sees the same public items as with one file. Converting again replaces these files and removes those no longer needed; it refuses to write over a file it did not write. `--single-file` puts everything into `orders.rs`.
+
+Nothing in the files is tied to ts-to-rust: when you go on in Rust, they are yours to change, and `cargo fmt` sets the lines of all of them.
 
 The code keeps the shape of its source (a dead store, `x !== x`, an `if` that only returns a boolean), which some lints report although the program behaves as it does under Node.js; a function with such a shape allows those lints.
 
@@ -17,7 +27,8 @@ The code keeps the shape of its source (a dead store, `x !== x`, an `if` that on
 - **Comments** come along. `/** */` documentation of a function, class, type or field becomes `///` documentation, with `@param` and `@returns` as a list. Other comments stand before the statement they stood at or in, and what opens the TypeScript file opens the Rust one. Comments for JavaScript tools, such as `eslint-disable`, are left out.
 - **Text** is `js!("unknown SKU ")`: the UTF-16 units of the literal as a `&'static [u16]`, worked out when the program is compiled. `.to_vec()` makes a string (`Vec<u16>`) of it. A literal with half of a surrogate pair, which is no Rust text, is a list of numbers.
 - **Joined text**, a template or a `+` of strings, is `join_text!(first, second, third)`.
-- **Names** are short where every Rust module knows them (`Vec`, `Option`, `Some`, `Ok`, `u16`). A program with a type of its own called `Option` has the full path for Rust's.
+- **Names** are those of the program where they can be. A function `total` of `prices.ts` is `total`, or `prices_total` where something else is called `total` too, and `__tsr_m2_total` if that is taken as well. A name with `__tsr_` is the compiler's. Names every Rust module knows are short (`Vec`, `Option`, `Ok`), and so are the runtime's common types (`Error`, `Date`, `Map`), unless the program has a type of that name.
+- **Numbers** are `3.0`. `3_f64` stands where Rust could not tell the type otherwise.
 
 The compiler does not generate a crate or `Cargo.toml`: add the module to a crate of your own.
 

@@ -59,7 +59,7 @@ Conversion options:
   --compile-package name    compile an untyped CommonJS package from its JavaScript
   --interop-package name    keep a package as JavaScript, run by embedded QuickJS
   --emitter path            use another native emitter
-  --single-file             write the runtime into the output, not into files beside it
+  --single-file             write everything into the output, not into files beside it
   --virtual-clock           run timers on a virtual clock (deterministic tests)
 
 Environment: TS_TO_RUST_NODE (Node.js executable), TS_TO_RUST_TYPESCRIPT (typescript

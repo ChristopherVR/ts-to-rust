@@ -27,6 +27,9 @@ pub(crate) struct Module {
     /// The source files of what is not made of the entry (see `Emitter::in_file`).
     #[serde(default)]
     pub files: Vec<SourceFile>,
+    /// Each of them gets a file of its own.
+    #[serde(default)]
+    pub sourcefiles: bool,
     /// The comments of its declarations.
     #[serde(default)]
     pub docs: Vec<crate::comments::Docs>,

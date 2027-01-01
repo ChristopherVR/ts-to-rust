@@ -38027,7 +38027,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
   }
   optimizeNumericLoops(ir);
-  if (sourceFiles) attachFiles(ir, source);
+  attachFiles(ir, source);
+  if (sourceFiles) ir.sourcefiles = true;
   attachComments(ir, source);
   if (!sharedRecords.size) return ir;
   // Values of shared records are objects of their synthetic classes.

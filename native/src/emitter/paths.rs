@@ -2,7 +2,7 @@
 //! which holds whatever the program calls its own types; where the program has no `Vec` of its
 //! own, this pass writes `Vec<u16>`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Paths to names that every Rust module has in scope, and those names. (Longer paths first.)
 const PRELUDE: &[(&str, &str)] = &[
@@ -383,6 +383,224 @@ pub(super) fn readable(source: &str) -> String {
     output
 }
 
+/// Words that are no names.
+const KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "main", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+/// The name after `__tsr_m3_` (`__TSR_M3_`), which tells the declarations of modules apart.
+fn in_module(name: &str) -> Option<&str> {
+    let rest = name
+        .strip_prefix("__tsr_m")
+        .or_else(|| name.strip_prefix("__TSR_M"))?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0)
+        .then(|| rest[digits..].strip_prefix('_'))
+        .flatten()
+}
+
+/// `source` with the names the compiler made written plainly where nothing else there has the
+/// plain name: `total` for `__tsr_m3_total`, or `prices_total` with the name `file` gives for its
+/// module, and `item_3` for the local `__tsr_item_3`.
+pub(super) fn plain_names<'a>(source: &str, file: impl Fn(&str) -> Option<&'a str>) -> String {
+    // Every name, with whether it can be written otherwise: locals, labels and private items can.
+    let mut names = BTreeMap::<&str, bool>::new();
+    let mut before = "";
+    walk(source, |at, end| {
+        let name = &source[at..end];
+        let next = source[end..].trim_start();
+        let item = matches!(
+            before,
+            "fn" | "const"
+                | "static"
+                | "struct"
+                | "enum"
+                | "type"
+                | "mod"
+                | "trait"
+                | "use"
+                | "macro_rules"
+        );
+        let fixed = next.starts_with("::")
+            || next.starts_with('!') && !next.starts_with("!=")
+            || source[..at].ends_with("self::") && in_module(name).is_none()
+            || source[..at].trim_end().ends_with("macro_rules!")
+            || item && in_module(name).is_none();
+        // (A field or method is no name that could be confused with another.)
+        if !source[..at].ends_with('.') || source[..at].ends_with("..") || name.starts_with("__") {
+            *names.entry(name).or_insert(true) &= !fixed;
+        }
+        before = name;
+        end
+    });
+    let runtime = runtime_names(source);
+    let free = |name: &str, taken: &HashMap<String, &str>| {
+        name.starts_with(|first: char| first.is_ascii_alphabetic())
+            && !KEYWORDS.contains(&name)
+            && !names.contains_key(name)
+            && !taken.contains_key(name)
+    };
+    let mut wanted = BTreeMap::<&str, usize>::new();
+    for name in names.keys() {
+        if let Some(rest) = in_module(name) {
+            *wanted.entry(rest).or_default() += 1;
+        }
+    }
+    let mut taken = HashMap::<String, &str>::new();
+    for (&name, &can) in &names {
+        if !can || runtime.contains(name) {
+            continue;
+        }
+        let plain = if let Some(rest) = in_module(name) {
+            let constant = name.starts_with("__TSR");
+            let with_file = file(name).map(|file| {
+                let whole = format!("{file}_{rest}");
+                if constant {
+                    whole.to_ascii_uppercase()
+                } else {
+                    whole
+                }
+            });
+            Some(rest.to_owned())
+                .filter(|rest| wanted[rest.as_str()] == 1 && free(rest, &taken))
+                .or_else(|| with_file.filter(|whole| free(whole, &taken)))
+        } else {
+            name.strip_prefix("__tsr_")
+                .filter(|rest| free(rest, &taken))
+                .map(str::to_owned)
+        };
+        if let Some(plain) = plain {
+            taken.insert(plain, name);
+        }
+    }
+    let plain: HashMap<&str, &str> = taken
+        .iter()
+        .map(|(plain, name)| (*name, plain.as_str()))
+        .collect();
+    let mut output = String::with_capacity(source.len());
+    let mut copied = 0;
+    walk(source, |at, end| {
+        if let Some(plain) = plain.get(&source[at..end]) {
+            output.push_str(&source[copied..at]);
+            output.push_str(plain);
+            copied = end;
+        }
+        end
+    });
+    output.push_str(&source[copied..]);
+    output
+}
+
+/// The compiler's names in the runtime's modules, which `walk` passes over.
+fn runtime_names(source: &str) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    let mut walked = 0;
+    let mut add = |text: &'_ str, from: usize| {
+        for (at, _) in text.match_indices("__") {
+            let rest = &source[from + at..];
+            let len = rest.bytes().take_while(|byte| part_of_name(*byte)).count();
+            names.insert(&rest[..len]);
+        }
+    };
+    walk(source, |at, end| {
+        // Between two names walk visits there is nothing but marks, unless it passed a module over.
+        if at - walked > 0 && source[walked..at].contains("__") {
+            add(&source[walked..at], walked);
+        }
+        walked = end;
+        end
+    });
+    add(&source[walked..], walked);
+    names
+}
+
+/// `source` with its lines indented by the blocks they are in, one blank line at most in a row, and
+/// one after each item with a body. The runtime's modules stay as they are.
+pub(super) fn laid_out(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut output = String::with_capacity(source.len());
+    // The line each open bracket is on.
+    let mut open = Vec::<usize>::new();
+    let (mut at, mut line) = (0, 0usize);
+    let (mut runtime, mut blank, mut ended) = (false, true, false);
+    while at < bytes.len() {
+        let start = at
+            + bytes[at..]
+                .iter()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count();
+        let outside = open.is_empty();
+        runtime = runtime && !outside
+            || outside
+                && source[start..]
+                    .trim_start_matches("pub ")
+                    .starts_with("mod __tsr_");
+        let closing = bytes[start..]
+            .iter()
+            .take_while(|byte| matches!(byte, b'}' | b')' | b']'))
+            .count();
+        // (A closing bracket stands below the line its opening one is on.)
+        let within = open.len().saturating_sub(closing);
+        let closed = open.get(within).copied().unwrap_or(usize::MAX);
+        let mut around: Vec<usize> = open[..within]
+            .iter()
+            .copied()
+            .filter(|on| *on < closed)
+            .collect();
+        around.dedup();
+        // To the line break that is in no text or comment.
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            if let Some(after) = skipped(source, end) {
+                end = after;
+                continue;
+            }
+            match bytes[end] {
+                b'{' | b'(' | b'[' => open.push(line),
+                b'}' | b')' | b']' => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let text = source[start..end].trim_end_matches([' ', '\t']);
+        if runtime {
+            output.push_str(&source[at..end]);
+            output.push('\n');
+            blank = false;
+        } else if text.is_empty() {
+            if !blank {
+                output.push('\n');
+            }
+            blank = true;
+        } else {
+            if ended && !blank {
+                output.push('\n');
+            }
+            // (The rest of an expression begun on the line before.)
+            let goes_on = text.starts_with(['.', '?', '|', '=']) || text.starts_with("&& ");
+            for _ in 0..around.len() + usize::from(goes_on && !around.is_empty()) {
+                output.push_str("    ");
+            }
+            output.push_str(text);
+            output.push('\n');
+            blank = false;
+        }
+        ended = open.is_empty() && text.starts_with('}');
+        line += 1;
+        at = end + 1;
+    }
+    if !source.ends_with('\n') {
+        output.pop();
+    }
+    output
+}
+
 /// Where the first item can stand: after the line saying what the file is and the crates it needs.
 fn after_header(source: &str) -> usize {
     let mut at = 0;
@@ -402,9 +620,20 @@ pub(super) fn hoist_allows(source: &str) -> String {
             .and_then(|rest| rest.trim_end().strip_suffix(")]"))
             .map(|lints| lints.split(", ").map(str::to_owned).collect::<Vec<_>>())
     };
-    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut counts = BTreeMap::<String, usize>::new();
     for lint in source.lines().filter_map(lints).flatten() {
         *counts.entry(lint).or_default() += 1;
+    }
+    // (rustc says nothing of names that start with `_`, as the compiler's do until `plain_names`.)
+    if source.contains("__tsr_") || source.contains("__TSR_") {
+        for lint in [
+            "dead_code",
+            "unused_assignments",
+            "unused_mut",
+            "unused_variables",
+        ] {
+            *counts.entry(lint.to_owned()).or_default() += 2;
+        }
     }
     let mut shared: Vec<&str> = counts
         .iter()
@@ -438,7 +667,7 @@ pub(super) fn hoist_allows(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{hoist_allows, readable, shorten};
+    use super::{hoist_allows, laid_out, plain_names, readable, shorten};
 
     #[test]
     fn the_runtime_types_are_imported() {
@@ -472,6 +701,27 @@ mod tests {
                 "let index: f64 = 0_f64; if let Some(a) = b { f(&[1_f64, 2_f64]) } vec![1_f64, 2_f64].len()"
             ),
             "let index: f64 = 0.0; if let Some(a) = b { f(&[1.0, 2.0]) } vec![1_f64, 2.0].len()"
+        );
+    }
+
+    #[test]
+    fn made_names_are_written_plainly() {
+        assert_eq!(
+            plain_names(
+                "fn __tsr_m1_total(__tsr_item: u8) { let used = 1; '__tsr_try_1: { __tsr_m2_used(__tsr_item, __TSR_M1_LIMIT); break '__tsr_try_1 } }\nfn __tsr_m2_used() { __tsr_catch!(__tsr_error_of(__tsr_match)); __tsr_text::go(x.total) }\nfn __tsr_m1_both() {} fn __tsr_m2_both() {} fn __tsr_error_of() {} static __TSR_M1_LIMIT: u8 = 1;\nmod __tsr_text { fn a() { super::__tsr_kept } }\nfn b() { let __tsr_kept = 1; }",
+                |name| Some(if name.contains('1') { "one" } else { "two" })
+            ),
+            "fn total(item: u8) { let used = 1; 'try_1: { two_used(item, LIMIT); break 'try_1 } }\nfn two_used() { __tsr_catch!(__tsr_error_of(__tsr_match)); __tsr_text::go(x.total) }\nfn one_both() {} fn two_both() {} fn __tsr_error_of() {} static LIMIT: u8 = 1;\nmod __tsr_text { fn a() { super::__tsr_kept } }\nfn b() { let __tsr_kept = 1; }"
+        );
+    }
+
+    #[test]
+    fn lines_are_indented_by_their_blocks() {
+        assert_eq!(
+            laid_out(
+                "\n\nfn a() {\n  let x = {\n  // {\n    let y = f(|| {\n g(\"\n  }\")\n        });\n    y\n};\n\n\n\n    x\n}\nfn b() {}\npub mod __tsr_x {\n  a\n      .b()\n\n\n}\nfn c() {\n    a\n    .b()\n}"
+            ),
+            "fn a() {\n    let x = {\n        // {\n        let y = f(|| {\n            g(\"\n  }\")\n        });\n        y\n    };\n\n    x\n}\n\nfn b() {}\npub mod __tsr_x {\n  a\n      .b()\n\n\n}\n\nfn c() {\n    a\n        .b()\n}"
         );
     }
 

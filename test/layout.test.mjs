@@ -69,8 +69,8 @@ test('a file of the user\'s where the runtime goes is never written over', t => 
 test('text, comments and braces of a module move as they are', () => {
   const rust = `// @generated\nfn a() {\n}\n\n/// Docs.\npub mod __tsr_x {\n    const A: &str = "{\n    kept \\" }";\n    const B: &str = r#"}\n    kept"#; // }\n    /* } /* } */ } */\n    fn f<'a>(x: &'a str) -> char { '{' }\n\n    fn g() {\n        b'}';\n    }\n}\nfn b() {\n}\n`;
   const { code, files } = splitRuntime(rust, 'm');
-  assert.equal(code, '// @generated\nfn a() {\n}\n\n/// Docs.\n#[path = "m/runtime/x.rs"]\npub mod __tsr_x;\nfn b() {\n}\n');
-  assert.equal(files.get('runtime/x.rs').split('\n\n').slice(1).join('\n\n'), `const A: &str = "{\n    kept \\" }";\nconst B: &str = r#"}\n    kept"#; // }\n/* } /* } */ } */\nfn f<'a>(x: &'a str) -> char { '{' }\n\nfn g() {\n    b'}';\n}\n`);
+  assert.equal(code, '// @generated\nfn a() {\n}\n\n#[path = "m/runtime/x.rs"]\npub mod __tsr_x;\nfn b() {\n}\n');
+  assert.equal(files.get('runtime/x.rs').split('\n\n').slice(1).join('\n\n'), `//! Docs.\n\nconst A: &str = "{\n    kept \\" }";\nconst B: &str = r#"}\n    kept"#; // }\n/* } /* } */ } */\nfn f<'a>(x: &'a str) -> char { '{' }\n\nfn g() {\n    b'}';\n}\n`);
 });
 
 // Private names, fields and statics used across files, a cycle of imports, a file where the runtime's
@@ -168,7 +168,7 @@ test('each source file has its Rust file, and the program runs as it does in Nod
   assert.match(item, /\npub\(super\) fn item_restock\(/u);
   assert.match(read('orders/stock/names.rs'), /\n\/\/ Names are shown in capitals\.\npub\(super\) fn /u);
   assert.match(read('orders.rs'), /^\/\/ [^\n]*\n\n\/\/ The orders of a shop\.\n/u);
-  for (const text of [item, read('orders.rs')]) assert.doesNotMatch(text, /^\/\/\/\//mu);
+  for (const text of [item, read('orders.rs')]) assert.doesNotMatch(text, /^\/\/@/mu);
   write('rust/Cargo.toml', '[package]\nname = "layout"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "layout"\npath = "main.rs"\n\n[workspace]\n');
   write('rust/main.rs', `#[allow(unused_imports)]
 mod orders;
@@ -199,7 +199,7 @@ test('what source files share can be used from each of them', () => {
   const { code, files } = splitSources(`// head
 macro_rules! m { () => {} }
 
-//// a/match
+//@ a/match
 #[derive(Clone)]
 struct Pair(f64, Vec<(u8, u8)>);
 struct Inner {
@@ -214,15 +214,15 @@ impl Inner {
 impl ::core::fmt::Display for Inner {
     fn fmt(&self) {}
 }
-////
+//@
 
-//// match
+//@ match
 pub use self::Inner as Other;
 ::std::thread_local! {
     static LOCAL: u8 = 1;
 }
 pub fn given() {}
-////
+//@
 fn stays() {}
 `, 'p');
   assert.match(code, /^\/\/ head\nmacro_rules! m \{ \(\) => \{\} \}\n\nfn stays\(\) \{\}\n\npub use self::Inner as Other;\n/u);

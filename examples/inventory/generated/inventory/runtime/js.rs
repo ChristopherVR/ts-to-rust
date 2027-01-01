@@ -1,5 +1,11 @@
 // Part of the ts-to-rust runtime that inventory.rs uses; converting the program again replaces it.
 
+//! The JavaScript host a program compiled to `wasm32` runs in (a browser, a worker or Node.js
+//! through wasm-bindgen): the clock, `Math.random`'s seed, the console and timers, which
+//! `wasm32-unknown-unknown`'s `std` does not provide (its clocks panic and its stdout is
+//! discarded). Every item is for `wasm32` only, so on other targets this module is empty and
+//! needs no crate. Embedded with the runtimes that use it (see docs/language/host-apis.md).
+
 #![allow(dead_code)]
 
 #[cfg(target_arch = "wasm32")]

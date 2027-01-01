@@ -1,5 +1,19 @@
 // Part of the ts-to-rust runtime that docx_summary.rs uses; converting the program again replaces it.
 
+//! The interop runtime: JavaScript packages kept as JavaScript run in an embedded QuickJS
+//! engine (`rquickjs`) on a dedicated thread. Every call is a message to that thread; the
+//! calling thread waits for the reply and meanwhile runs what JavaScript asks of it (the Rust
+//! callbacks it calls, the promise jobs of the Rust event loop, timers to set), so Rust ->
+//! JavaScript -> Rust -> JavaScript re-entrancy never deadlocks. Objects stay in the engine:
+//! Rust holds `Object` handles (ids into a table on the JavaScript thread, released when the last
+//! Rust copy is dropped). Values are converted at the boundary against the types the package
+//! declares; a value that does not match is an error, never coerced.
+//!
+//! While the program runs its event loop (`__tsr_async::run`), the loop shares one job queue
+//! with the engine: Rust promise jobs are queued in QuickJS's job queue as tokens, so the jobs of
+//! both run in one order, the one Node.js gives them. JavaScript timers, immediates and
+//! `process.nextTick` callbacks run on the same loop.
+
 #![allow(dead_code, clippy::all)]
 
 use ::std::boxed::Box;

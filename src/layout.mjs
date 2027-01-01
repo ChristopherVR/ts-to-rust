@@ -69,6 +69,8 @@ export function splitRuntime(rust, name) {
   let copied = 0;
   for (let match; (match = head.exec(rust));) {
     const [line, declaration, module] = match;
+    // (Its documentation goes with it.)
+    const docs = /(?:^\/\/\/.*\n)+$/mu.exec(rust.slice(copied, match.index))?.[0] ?? '';
     const open = match.index + line.length - 2;
     const { end, inText } = blockEnd(rust, open);
     let body = '';
@@ -79,8 +81,8 @@ export function splitRuntime(rust, name) {
       at = next;
     }
     const path = `runtime/${module}.rs`;
-    files.set(path, `${RUNTIME}${name}.rs uses; converting the program again replaces it.\n\n${body.trim()}\n`);
-    code += `${rust.slice(copied, match.index)}#[path = "${name}/${path}"]\n${declaration};`;
+    files.set(path, `${RUNTIME}${name}.rs uses; converting the program again replaces it.\n\n${docs ? `${docs.replace(/^\/\/\//gmu, '//!')}\n` : ''}${body.trim()}\n`);
+    code += `${rust.slice(copied, match.index - docs.length)}#[path = "${name}/${path}"]\n${declaration};`;
     copied = end + 1;
     head.lastIndex = copied;
   }
@@ -192,24 +194,25 @@ function fields(text) {
   return parts.map(part => part.trim()).filter(Boolean).map(part => /^(?:#|pub\b)/u.test(part) ? part : `pub(super) ${part}`).join(', ');
 }
 
-// `rust` with what the emitter says is made of another source file (the lines from `//// path` to
-// `////`) in files of their own: `{ code, files }` as `splitRuntime` gives.
+// `rust` with what the emitter says is made of another source file (the lines from `//@ path` to
+// `//@`) in files of their own: `{ code, files }` as `splitRuntime` gives.
 export function splitSources(rust, name) {
   const sources = new Map();
   let code = '';
   let copied = 0;
-  const mark = /^\/\/\/\/ (.+)\n/gmu;
+  const mark = /^\/\/@ (.+)\n/gmu;
   for (let match; (match = mark.exec(rust));) {
     const from = match.index + match[0].length;
-    const end = rust.indexOf('\n////\n', from - 1);
+    const end = rust.indexOf('\n//@\n', from - 1);
     if (end < 0) throw new Error('The generated Rust has an unfinished source file.');
-    code += rust.slice(copied, match.index).replace(/\n\n$/u, '\n');
+    const before = rust.slice(copied, match.index).trim();
+    if (before) code += `${before}\n\n`;
     sources.set(match[1], (sources.get(match[1]) ?? '') + rust.slice(from, end + 1));
-    copied = mark.lastIndex = end + 6;
+    copied = mark.lastIndex = end + 5;
   }
   const files = new Map();
   if (!sources.size) return { code: rust, files };
-  code += rust.slice(copied);
+  code += rust.slice(copied).trimStart();
   const placed = places(rust, sources.keys());
   let modules = '';
   let uses = '';

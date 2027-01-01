@@ -590,9 +590,9 @@ test('reference cycles through suspended generators and pending reactions are re
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // The values the suspended computations captured are in frames their holders trace.
   assert.match(generated, /impl __tsr_object::Object for HolderTsrObject \{\n {4}const CYCLIC: bool = true;/u);
-  assert.match(generated, /__tsr_gen::Gen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
-  assert.match(generated, /__tsr_agen::AsyncGen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
-  assert.match(generated, /__tsr_async::spawn_traced\(__tsr_frame\.share\(\), async move/u);
+  assert.match(generated, /__tsr_gen::Gen<.*?>>::new_traced\((?:__tsr_)?frame\.share\(\), move \|(?:__tsr_)?co\|/u);
+  assert.match(generated, /__tsr_agen::AsyncGen<.*?>>::new_traced\((?:__tsr_)?frame\.share\(\), move \|(?:__tsr_)?co\|/u);
+  assert.match(generated, /__tsr_async::spawn_traced\((?:__tsr_)?frame\.share\(\), async move/u);
   assert.match(generated, /\.then_traced\(/u);
   writeFileSync(join(root, 'main.rs'), SUSPENDED_MAIN);
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
@@ -857,8 +857,8 @@ test('reference cycles through suspended locals and combinators are reclaimed', 
     ...(emitter ? ['--emitter', emitter] : [])]);
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // The loop iterates a copy the body moves into its frame with the element while it waits.
-  assert.match(generated, /__tsr_frame\.spill\(\(__tsr_items,c,\), /u);
-  assert.match(generated, /__tsr_frame\.spill\(\(kid,\), /u);
+  assert.match(generated, /(?:__tsr_)?frame\.spill\(\((?:__tsr_)?items,c,\), /u);
+  assert.match(generated, /(?:__tsr_)?frame\.spill\(\(kid,\), /u);
   // A body that captured nothing traced gets a frame for its locals.
   assert.match(generated, /Frame::new\(\(\), \|_, _\| \{\}\)/u);
   writeFileSync(join(root, 'main.rs'), SPILLED_MAIN);
@@ -1171,8 +1171,8 @@ test('reference cycles through captured locals, delegates, gathered values and e
     ...(emitter ? ['--emitter', emitter] : [])]);
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // A captured local lives in a cell its frame traces; a delegate moves into the frame.
-  assert.match(generated, /= __tsr_frame\.local\(/u);
-  assert.match(generated, /__tsr_frame\.spill\(\(__tsr_inner,/u);
+  assert.match(generated, /= (?:__tsr_)?frame\.local\(/u);
+  assert.match(generated, /(?:__tsr_)?frame\.spill\(\((?:__tsr_)?inner,/u);
   // Gathered values and thrown objects are traced.
   assert.match(generated, /__tsr_async::all_erased_traced\(/u);
   assert.match(generated, /__tsr_async::all_traced\(/u);

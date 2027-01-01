@@ -42,6 +42,6 @@ test('only independent arithmetic callbacks run as a single loop', t => {
   write('entry.ts', source);
   success(compile());
   const rust = read('generated.rs');
-  assert.equal(rust.match(/let mut __tsr_total\b/gu)?.length, 3);
+  assert.equal(rust.match(/let mut (?:__tsr_)?total\b/gu)?.length, 3);
   assert.match(rust, /\.sum::<u32>\(\)/u);
 });

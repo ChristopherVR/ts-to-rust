@@ -1,5 +1,13 @@
 // Part of the ts-to-rust runtime that docx_summary.rs uses; converting the program again replaces it.
 
+//! `node:fs` and `node:fs/promises` (reading and writing whole files, listing and making
+//! directories), embedded in generated code that uses them (see docs/language/host-apis.md).
+//!
+//! Errors are Node.js's: `<CODE>: <description>, <syscall> '<path>'`, where on Windows the path
+//! is the absolute one Node.js reports. An operating-system error that has no libuv code here
+//! panics rather than throw a different error. The promise functions run their work on a
+//! thread of their own and settle in a host task of the event loop. Std only.
+
 #![allow(dead_code)]
 
 use super::__tsr_error::Error;

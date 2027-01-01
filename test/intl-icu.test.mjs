@@ -102,7 +102,7 @@ export function long(): string {
   return total + ' ' + texts(segmenter.segment('xyz')).join('-') + ' ' + found?.index + ' ' + found?.segment;
 }
 `);
-  assert.doesNotMatch(space.read('generated.rs'), /input: __tsr_segment_input/u);
+  assert.doesNotMatch(space.read('generated.rs'), /input: (?:__tsr_)?segment_input/u);
 });
 
 test('a numeric collator stops on digits other than ASCII, a collator on unpaired surrogates, and a word segmenter on history-dependent text', async t => {

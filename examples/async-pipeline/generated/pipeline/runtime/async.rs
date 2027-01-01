@@ -1,5 +1,17 @@
 // Part of the ts-to-rust runtime that pipeline.rs uses; converting the program again replaces it.
 
+//! JavaScript promises, async functions and the event loop, embedded in generated code that
+//! uses them (see docs/language/async.md).
+//!
+//! One event loop per thread, driven by `run`: a microtask queue (promise reaction jobs and
+//! `queueMicrotask`), timers (`setTimeout`, `setInterval`) on the wall clock, or on a virtual
+//! clock when the program was compiled with `--virtual-clock`, and host tasks (the completions
+//! of host operations such as `crypto.subtle.digest`, possibly from other threads). Promise
+//! jobs are queued and run exactly as ECMAScript specifies them, and timers are kept in
+//! Node.js's lists (lib/internal/timers.js), so the order of `await`, `.then` callbacks,
+//! `queueMicrotask` and timers is the one Node.js produces. Promises are `Send + Sync` handles
+//! (`Arc<Mutex<..>>`), like class instances.
+
 #![allow(dead_code)]
 
 use super::__tsr_error::Error;

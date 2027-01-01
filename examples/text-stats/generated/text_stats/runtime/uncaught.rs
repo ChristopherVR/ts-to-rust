@@ -1,5 +1,7 @@
 // Part of the ts-to-rust runtime that text_stats.rs uses; converting the program again replaces it.
 
+//! Uncaught built-in errors, embedded in generated code whose runtimes raise them.
+
 /// A built-in error (such as the `RangeError` of `repeat` with a negative count) where no
 /// `catch` can observe it: the program has no `try` statement and no async code. It ends
 /// the program as Node.js reports an uncaught error: the error's `name: message` line on

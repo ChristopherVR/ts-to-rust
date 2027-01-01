@@ -1123,9 +1123,9 @@ export function main(): string {
   return run();
 }
 `, ['--compile-package', 'poly']);
-  assert.match(generated, /fn __tsr_m\d+_show_2\(/u);
-  assert.match(generated, /fn __tsr_m\d+_show_3\(/u);
-  assert.match(generated, /fn __tsr_m\d+_repeat_2\(/u);
+  assert.match(generated, /fn (?:__tsr_m\d+_)?show_2\(/u);
+  assert.match(generated, /fn (?:__tsr_m\d+_)?show_3\(/u);
+  assert.match(generated, /fn (?:__tsr_m\d+_)?repeat_2\(/u);
 });
 
 // A top-level function shared with a prototype and called as `f.call(object, ...)`.
@@ -1198,7 +1198,7 @@ export function receivers(): string {
 }
 `, ['--compile-package', 'receivers']);
   // The copy given a Box takes it as an explicit receiver; the one given `undefined` does not.
-  assert.match(generated, /fn __tsr_m\d+_tag_2\(/u);
+  assert.match(generated, /fn (?:__tsr_m\d+_)?tag_2\(/u);
 });
 
 test('this of a function no prototype holds fails closed where its receiver is unknown or unsupported', t => {
@@ -1775,7 +1775,7 @@ test('shared arrays and dictionaries are handles and match JavaScript', async t 
   // The pushed buffer, the buckets and the field's array are handles; `squares`' array is not.
   assert.match(rust, /SharedArray1TsrObject/u);
   assert.match(rust, /SharedDict1TsrObject/u);
-  assert.match(rust, /fn __tsr_m\d+_squares\(n: f64\) -> Vec<f64>/u);
+  assert.match(rust, /fn (?:__tsr_m\d+_)?squares\(n: f64\) -> Vec<f64>/u);
 });
 
 // A record of callbacks (`walk(list, { enter: ..., exit: ... })`) read only through calls and

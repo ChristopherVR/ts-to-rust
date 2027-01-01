@@ -196,6 +196,7 @@ pub(crate) struct Emitter<'m> {
     /// The program's comments before its statements.
     /// The source file of each item, record and class not made of the entry.
     files: HashMap<&'m str, &'m str>,
+    source_files: bool,
     comments: &'m crate::comments::Comments,
     /// `__tsr_error_of`, once something throws an instance of an error class.
     error_maker: RefCell<Option<String>>,
@@ -614,6 +615,7 @@ impl<'m> Emitter<'m> {
             inspect_functions: RefCell::default(),
             error_text: module.error_text.as_deref(),
             error_maker: RefCell::default(),
+            source_files: module.sourcefiles,
             files: module
                 .files
                 .iter()
@@ -1424,19 +1426,33 @@ impl<'m> Emitter<'m> {
             output.insert_str(header, &line);
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
+        // (By the names as emitted.)
+        let stems: HashMap<&str, String> = emitter
+            .files
+            .iter()
+            .filter_map(|(name, path)| {
+                let emitted = emitter.emitted_globals.get(name)?;
+                let stem = path.rsplit('/').find(|part| *part != "index")?;
+                let stem = stem.replace(|char: char| !char.is_ascii_alphanumeric(), "_");
+                Some((emitted.as_str(), standardized_name(&stem, false)))
+            })
+            .collect();
+        let placed = module.comments.place(
+            &paths::hoist_allows(&paths::readable(&paths::shorten(
+                &lints::allow_source_shapes(&output),
+            ))),
+            &module.docs,
+            |name| {
+                emitter
+                    .emitted_globals
+                    .get(name)
+                    .map_or(name, String::as_str)
+            },
+        );
         Ok((
-            module.comments.place(
-                &paths::hoist_allows(&paths::readable(&paths::shorten(
-                    &lints::allow_source_shapes(&output),
-                ))),
-                &module.docs,
-                |name| {
-                    emitter
-                        .emitted_globals
-                        .get(name)
-                        .map_or(name, String::as_str)
-                },
-            ),
+            paths::laid_out(&paths::plain_names(&placed, |name| {
+                stems.get(name).map(String::as_str)
+            })),
             loops,
         ))
     }
@@ -1577,16 +1593,17 @@ impl<'m> Emitter<'m> {
     }
 
     /// Notes that what `text` has from `start` on is made of the source file of `name`: it stands
-    /// between `//// path` and `////`, which src/layout.mjs reads (no comment of a program starts so).
+    /// between `//@ path` and `//@`, which src/layout.mjs reads (no comment of a program starts so).
     fn in_file(&self, name: &str, text: &mut String, start: usize) {
-        if let Some(path) = self.files.get(name)
+        if self.source_files
+            && let Some(path) = self.files.get(name)
             && !text[start..].trim().is_empty()
         {
-            text.insert_str(start, &format!("\n//// {path}"));
+            text.insert_str(start, &format!("\n//@ {path}"));
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str("////\n");
+            text.push_str("//@\n");
         }
     }
 

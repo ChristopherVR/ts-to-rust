@@ -1,5 +1,17 @@
 // Part of the ts-to-rust runtime that docx_summary.rs uses; converting the program again replaces it.
 
+//! Console output and `node:util`'s `format` and `inspect`, embedded in generated code that
+//! uses them (see docs/language/host-apis.md).
+//!
+//! The line is Node.js's `util.format` of the arguments: with more than one argument, the
+//! `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` specifiers of a first string take
+//! the next arguments, and the rest follow, separated by spaces (other values shown by
+//! `util.inspect`). Values are `Value` trees the generated code builds from compiled values;
+//! `inspect` is a port of Node.js's `lib/internal/util/inspect.js` (MIT) for them: line
+//! breaking, `compact` grouping (entries measured in columns as ICU measures them), depth,
+//! circular references, holes, `sorted` and `showHidden`. Std only; the number and JSON
+//! conversions (and NFC, when text is measured) are the compiled program's own.
+
 #![allow(dead_code)]
 
 #[cfg(not(target_arch = "wasm32"))]

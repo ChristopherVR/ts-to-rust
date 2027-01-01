@@ -1,5 +1,32 @@
 // Part of the ts-to-rust runtime that package_parts.rs uses; converting the program again replaces it.
 
+//! Class instances, embedded in generated code that uses them (see docs/language/classes.md).
+//!
+//! An object has JavaScript reference identity behind an `Arc<RwLock<..>>` handle. Copies of a
+//! handle alias one object. A lock is held only inside `with` / `with_mut`, for a field read,
+//! write or in-place change, never across a call.
+//!
+//! Reference counting frees an object when its last handle goes away. Objects that can be part
+//! of a reference cycle (their hierarchy's fields can lead back to the hierarchy: `CYCLIC`) are
+//! also reclaimed by a synchronous trial-deletion collector in the style of Bacon and Rajan:
+//!
+//! - Dropping a handle that is not the object's last makes the object a candidate root of a
+//!   garbage cycle; it is buffered once (a weak reference in a buffer of the current thread).
+//! - Creating an object of a cyclic class runs a collection once the buffer holds `threshold`
+//!   candidates (at least `MIN_THRESHOLD`, otherwise the previous visit count plus its
+//!   survivors, to avoid repeatedly scanning a growing live graph). One collection runs
+//!   at a time across threads.
+//! - A collection numbers and write-locks objects as it reaches them through traced fields,
+//!   counting the references among them. An object already locked by anyone is treated as
+//!   alive and its references are external. An object is alive when its handle count exceeds
+//!   the internal count (a local, a static or an untraced value holds a handle) or an alive object
+//!   reaches it. The rest is garbage: nothing outside reaches it, and while its locks are held
+//!   nothing can obtain a handle to it. Its values are dropped under the locks, which drops the
+//!   handles among them, and the objects are freed when the collection lets go of them.
+//!
+//! JavaScript has no finalizers here, so when a cycle is reclaimed is unobservable; a
+//! collection only frees objects the program can no longer reach.
+
 #![allow(dead_code)]
 
 use ::std::cell::{Cell, OnceCell, RefCell};
