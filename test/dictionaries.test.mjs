@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { compareStrings } from './support/compare.mjs';
 import { frontEnd } from './support/front-end.mjs';
 
 const require = createRequire(import.meta.url);
@@ -166,3 +167,35 @@ test('dictionaries fail closed on prototype and sharing hazards', t => {
     assert.match(result.stderr, message, source);
   }
 });
+
+// `undefined` and `null` have no entries to copy.
+test('spreads of dictionaries that may be missing match Node.js', t => compareStrings(t, `
+type Side = 'mine' | 'theirs';
+interface Holder { own?: Record<string, number>; maybe: Record<string, number> | null | undefined }
+function widen(own: Readonly<Record<string, Side>> | undefined, add: string): Record<string, Side> { const out = { ...own }; out[add] = 'mine'; return out; }
+function nul(own: Record<string, number> | null): Record<string, number> { const out: Record<string, number> = { first: 1, ...own, last: 2 }; return out; }
+function both(own: Record<string, number> | null | undefined, h: Holder): Record<string, number> {
+  const out: Record<string, number> = { ...own, ...h.own, ...h.maybe }; out['z'] = 26; return out; }
+function frozen(a: Readonly<Record<string, number>> | undefined): Readonly<Record<string, number>> { return { ...a }; }
+const calls: string[] = [];
+function made(n: number): Record<string, number> | undefined { calls.push('m' + n); return n ? { [String(n)]: n, k: n } : undefined; }
+function order(): Record<string, number> { const o: Record<string, number> = { ...made(0), ...made(3), b: calls.length, ...made(1) }; return o; }
+export function main(): string {
+  const c: Record<string, Side> = { b: 'theirs', a: 'mine' };
+  const h: Holder = { own: { x: 1, a: 5 }, maybe: null };
+  const got = both({ a: 1, '10': 2, '2': 3 }, h);
+  const kept: Record<string, number> = { q: 1 };
+  const copy = nul(kept); kept['q'] = 9; copy['first'] = 7;
+  const f = frozen(kept);
+  const sides = [widen(undefined, 'x'), widen(c, 'x'), widen(c, 'b'), c];
+  const counts = [got, both(null, { maybe: { m: 1 } }), both(undefined, { maybe: undefined }), nul(null), copy, kept, f, frozen(undefined), order()];
+  return JSON.stringify(sides) + JSON.stringify(counts) + (f === kept) + calls.join();
+}
+`, ['main']));
+test('the same with dictionaries nothing shares', t => compareStrings(t, `
+function size(own: Readonly<Record<string, number>> | undefined, more: Readonly<Record<string, number>> | null): string {
+  const all = { ...own, ...more };
+  return Object.entries(all).map(([key, value]) => key + value).join();
+}
+export function main(): string { return [size(undefined, null), size({ b: 1, a: 2 }, null), size({ b: 1, a: 2 }, { c: 3, b: 4 }), size(undefined, { '2': 1, '1': 0 })].join(';'); }
+`, ['main']));

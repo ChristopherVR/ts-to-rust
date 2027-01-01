@@ -28,6 +28,7 @@ release workflow uses it as the GitHub release notes.
 - A `WeakMap` may hold WeakMaps whose values are changeable collections
   (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`).
 - The module of a class that only code that never runs takes (`import type { Allocator }`) is left out with that code.
+- A dictionary that may be missing can be spread: `{ ...choices }` of `Record<string, Side> | undefined`.
 - `{ ...rest, lock }` is accepted where a test before it took a value off the type of `lock`.
 - A parameter or field given to an async call is copied where nothing in the program changes such an
   object, and shared with the caller where something does; conversion stopped there.

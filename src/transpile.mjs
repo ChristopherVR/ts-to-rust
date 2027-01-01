@@ -10871,7 +10871,19 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
                 })),
               };
             }
-            const input = readShared(expression(inner, locals), inner);
+            const spread = expression(inner, locals);
+            // `{ ...choices }` of a dictionary that may be missing: undefined and null have no entries.
+            const present = definedOf(spread.type) ?? nullishOf(spread.type);
+            if (present && dictOf(unshared(present)) === valType) {
+              const name = '__tsr_spread' + chainCount++;
+              const variable = { kind: 'variable', name };
+              const unwrapped = { kind: 'unwrap', value: variable };
+              const empty = definedOf(spread.type) ? { kind: 'isundefined', value: variable, negate: false } : { kind: 'nullish', op: 'isempty', value: variable };
+              const held = { type: present, ir: definedOf(spread.type) ? unwrapped : { kind: 'unwrap', value: unwrapped } };
+              return { kind: 'bind', name, value: owned(spread, inner).ir, then: { kind: 'conditional', test: empty,
+                yes: { kind: 'dictliteral', type: targetType, entries: [] }, no: readShared(held, inner).ir } };
+            }
+            const input = readShared(spread, inner);
             if (dictOf(input.type) === valType) {
               if (!sharedRead(input)) return input.ir?.kind === 'dictliteral' ? input.ir : owned(input, inner).ir;
               // `from_dicts` copies what it merges, so a dictionary a field holds is copied too.
