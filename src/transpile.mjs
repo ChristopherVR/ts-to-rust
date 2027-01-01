@@ -1202,8 +1202,11 @@ function lowerFrom(kinds, source, program, project, options) {
     // others are still lowered, so that one lowering finds what all of them need.
     const needed = [];
     try {
-      return analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
+      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
+      // (Without the bodies that were left, what was lowered is not the program.)
+      if (needed.length) throw needed[0];
+      return result;
     } catch (thrown) {
       // (What fails after the first need may do so for that.)
       const error = needed[0] ?? thrown;
@@ -29322,13 +29325,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
         continue;
       }
-      let ir;
-      try {
-        ir = statementsIr(statement, locals, result, inLoop);
-      } catch (error) {
-        if (!noteNeed(error)) throw error;
-        continue;
-      }
+      const ir = statementsIr(statement, locals, result, inLoop);
       lowered.push(...ir);
       if (ir.some(divergesIr)) break;
     }
@@ -36578,24 +36575,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     emitted.push(item);
     if (readsCount(currentFunction)) countBodies.push(item);
   }
-  // Keeps what a statement or a body needs shared (see `needed`): whether that is why it failed.
-  function noteNeed(error) {
-    if (!error?.shareKind || sharedKinds.has(error.shareKind)) return false;
-    needed.push(error);
-    return true;
-  }
   function emitCallable({ binding: fn, implementation }) {
     if (fn.generic) return;
     const saved = typeSubst;
     const savedReasons = reasonParameters;
     typeSubst = fn.subst ?? new Map();
     reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === 'error'));
-    const before = needed.length;
     try {
       isolatedBody(() => emitCallableBody(fn, implementation));
     } catch (error) {
-      // (What a body fails for after a statement was left may be for want of that.)
-      if (!noteNeed(error) && needed.length === before) throw error;
+      if (!error?.shareKind || sharedKinds.has(error.shareKind)) throw error;
+      needed.push(error);
     } finally {
       typeSubst = saved;
       reasonParameters = savedReasons;

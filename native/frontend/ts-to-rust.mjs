@@ -78123,7 +78123,7 @@ function lowerFrom(kinds, source, program, project, options) {
     const bufferUnions = /* @__PURE__ */ new Set();
     const needed = [];
     try {
-      return analyzeSharing(
+      const result = analyzeSharing(
         source,
         program,
         project,
@@ -78136,6 +78136,8 @@ function lowerFrom(kinds, source, program, project, options) {
         primitiveReasons,
         viewKinds
       );
+      if (needed.length) throw needed[0];
+      return result;
     } catch (thrown) {
       const error = needed[0] ?? thrown;
       if (error?.lowered) lowered ??= error;
@@ -103071,13 +103073,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
         continue;
       }
-      let ir2;
-      try {
-        ir2 = statementsIr(statement, locals, result, inLoop);
-      } catch (error) {
-        if (!noteNeed(error)) throw error;
-        continue;
-      }
+      const ir2 = statementsIr(statement, locals, result, inLoop);
       lowered.push(...ir2);
       if (ir2.some(divergesIr)) break;
     }
@@ -109629,22 +109625,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     emitted.push(item);
     if (readsCount(currentFunction)) countBodies.push(item);
   }
-  function noteNeed(error) {
-    if (!error?.shareKind || sharedKinds.has(error.shareKind)) return false;
-    needed.push(error);
-    return true;
-  }
   function emitCallable({ binding: fn, implementation }) {
     if (fn.generic) return;
     const saved = typeSubst;
     const savedReasons = reasonParameters;
     typeSubst = fn.subst ?? /* @__PURE__ */ new Map();
     reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === "error"));
-    const before = needed.length;
     try {
       isolatedBody(() => emitCallableBody(fn, implementation));
     } catch (error) {
-      if (!noteNeed(error) && needed.length === before) throw error;
+      if (!error?.shareKind || sharedKinds.has(error.shareKind)) throw error;
+      needed.push(error);
     } finally {
       typeSubst = saved;
       reasonParameters = savedReasons;
