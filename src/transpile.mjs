@@ -98,6 +98,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN, readsMissing } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { createTupleArrays } from './tuple-arrays.mjs';
+import { attachComments, markSource, sameSource } from './comments.mjs';
 import { rewriteTupleForms } from './tuple-forms.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
 import { createStepRanks, keySteps } from './key-order.mjs';
@@ -2938,6 +2939,12 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       ts.isMethodSignature(decl) || ts.isPropertySignature(decl) || ts.isFunctionDeclaration(decl)
         || ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent)));
   }
+  // Marks a record and its fields as made of the declaration of `type`, whose comments they keep.
+  function markDeclared(record, type) {
+    const own = symbol => symbol?.declarations?.find(decl => !isDefaultLibrary(decl.getSourceFile()));
+    markSource(record, own(type.aliasSymbol) ?? own(type.symbol));
+    for (const field of record.fields) markSource(field, own(checker.getPropertyOfType(type, field.name)));
+  }
   function buildRecord(type, pending, properties, index) {
     const fields = [];
     const indexValue = index && ownedType(index.type);
@@ -3006,11 +3013,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (!record && own) {
       record = { name: pending.name, fields };
       recordsByShape.set(own, record);
+      markDeclared(record, type);
       recordList.push(record);
     }
     if (!record) {
       record = { name: pending.name ?? recordName(type), fields };
       recordsByShape.set(shape, record);
+      markDeclared(record, type);
       recordList.push(record);
     }
     if (table) indexedRecords.set(record.name, table);
@@ -29854,6 +29863,12 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   }
 
   function statementsIr(node, locals, result, inLoop = false) {
+    const made = loweredStatement(node, locals, result, inLoop);
+    markSource(made[0], node);
+    return made;
+  }
+
+  function loweredStatement(node, locals, result, inLoop) {
     const block = (child, nestedInLoop = inLoop) => {
       const nested = new Map(locals);
       const statements = ts.isBlock(child) ? child.statements : [child];
@@ -31827,10 +31842,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const { name: key, type } = property;
       const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info };
       if (receiverHooks.has(property)) field.receiverHook = true;
-      info.fields.push(field);
+      info.fields.push(sameSource(field, property));
       info.members.set(key, field);
     }
-    sharedRecords.set(name, info);
+    sharedRecords.set(name, sameSource(info, record));
   }
 
   // An optional object the checker proves present at `node` (`if (previous) previous.n++`).
@@ -31852,10 +31867,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const collections = [...sharedCollections.values()].filter(({ items }) =>
       [...items.type.matchAll(/record<([\w$]+)>/gu)].every(([, name]) => recordList.some(record => record.name === name))
       && [...items.type.matchAll(/class<([\w$]+)>/gu)].every(([, name]) => roots.has(name)));
-    return tables.concat([...sharedRecords.values(), ...collections].map(info => ({ name: info.name,
+    return tables.concat([...sharedRecords.values(), ...collections].map(info => sameSource({ name: info.name,
       ...(info.unionBase ? { base: info.unionBase.name } : {}),
-      abstract: false, error: false, fields: info.fields.map(field => ({ name: field.ir, type: field.type,
-        ...(field.presence ? { presence: field.presence } : {}) })) })));
+      abstract: false, error: false, fields: info.fields.map(field => sameSource({ name: field.ir, type: field.type,
+        ...(field.presence ? { presence: field.presence } : {}) }, field)) }, info)));
   }
 
   // The field of a shared record that a property access reads, if it is one.
@@ -36092,6 +36107,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       currentThis = savedThis;
     }
     emitFunction(binding.name, params, binding.result, body, Boolean(info.exported));
+    markSource(emitted.at(-1), info.ctor);
   }
 
   // One class's part of a construction. `args` are the lowered `super(...)` arguments, or
@@ -36617,6 +36633,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       load.defer(field.decl, { irName: field.irName, type: field.type });
       emitted.push({ kind: 'static', name: field.irName, type: field.type, exported: Boolean(field.class.exported),
         deferred: true, value: { kind: 'undefined', type: field.type } });
+      markSource(emitted.at(-1), field.decl);
       return;
     }
     let value;
@@ -36670,6 +36687,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
     }
     emitted.push({ kind: 'static', name: field.irName, type: field.type, exported: Boolean(field.class.exported), value });
+    markSource(emitted.at(-1), field.decl);
   }
 
   function emitClass(info) {
@@ -36930,6 +36948,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
       value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
         : numberIr(binding.type, binding.value) });
+    markSource(emitted.at(-1), binding.declaration);
   }
   // The public name of the function running the load: `init`, unless the program uses it.
   function loadName() {
@@ -37098,8 +37117,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const savedReasons = reasonParameters;
     typeSubst = fn.subst ?? new Map();
     reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === 'error'));
+    const first = emitted.length;
     try {
       isolatedBody(() => emitCallableBody(fn, implementation));
+      markSource(emitted.slice(first).find(item => item.name === fn.name), implementation);
     } catch (error) {
       if (!error?.shareKind || sharedKinds.has(error.shareKind)) throw error;
       needed.push(error);
@@ -37777,6 +37798,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (binding.exported) exposed.add(binding.irName);
         emitted.push({ kind: binding.state ? 'static' : 'constant', name: binding.irName, type: binding.type,
           exported: Boolean(binding.exported), deferred: true, value: { kind: 'undefined', type: binding.type } });
+        markSource(emitted.at(-1), binding.declaration);
         continue;
       }
       if (binding.state) {
@@ -37784,12 +37806,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           ? dataValue(binding) : { kind: 'undefined', type: binding.type };
         if (binding.exported) exposed.add(binding.irName);
         emitted.push({ kind: 'static', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
+        markSource(emitted.at(-1), binding.declaration);
         continue;
       }
       const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
       if (load ? patternDefaults(binding) : !freshWhenFirstUsed(binding)) sharedAtLoad.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
+      markSource(emitted.at(-1), binding.declaration);
     }
     if (instanceViews.emit()) changed = true;
     if (emitPending()) changed = true;
@@ -37910,12 +37934,16 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
   finalizeProperties();
-  const classIr = [...(errorRoot ? [errorRoot] : []), ...errorSubclasses.classes(), ...unionRoots, ...classList].map(info => ({ name: info.name,
+  const declared = (ir, node) => {
+    markSource(ir, node);
+    return ir;
+  };
+  const classIr = [...(errorRoot ? [errorRoot] : []), ...errorSubclasses.classes(), ...unionRoots, ...classList].map(info => declared({ name: info.name,
     ...info.builtinError ? { builtin: info.builtinError } : {},
     ...(info.base ?? info.unionBase ? { base: (info.base ?? info.unionBase).name } : {}), abstract: Boolean(info.abstract),
     error: Boolean(info.error),
     ...ownMembers(info) ? { members: true } : {},
-    fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
+    fields: info.fields.map(field => declared({ name: field.ir, type: field.type }, field.decl)) }, info.node));
   // Only symbols throw during implicit primitive string conversion. Keep
   // infallible exports infallible when no such reason can enter the program.
   if (!interopIr && !promises.hasSymbolReason() && !dataReasons) {
@@ -37933,7 +37961,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
   }
   const records = recordList.filter(record => reachable.has(record.name) && !sharedRecords.has(record.name))
-    .map(({ name, fields }) => ({ name, fields }));
+    .map(record => sameSource({ name: record.name, fields: record.fields }, record));
   // The hidden statics of objects made while the modules load that emitted code reads.
   for (let added = true; added;) {
     added = false;
@@ -37999,6 +38027,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
   }
   optimizeNumericLoops(ir);
+  attachComments(ir, source);
   if (!sharedRecords.size) return ir;
   // Values of shared records are objects of their synthetic classes.
   if (interopIr && sharedRecords.size && [...JSON.stringify(interopIr).matchAll(/record<([A-Za-z0-9]+)>|"name":"([A-Za-z0-9]+)"/gu)]

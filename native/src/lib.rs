@@ -100,6 +100,7 @@
     html_favicon_url = "https://christophervr.github.io/ts-to-rust/crab.svg"
 )]
 
+mod comments;
 mod effects;
 mod emitter;
 mod ir;
@@ -249,8 +250,9 @@ fn compile_at_depth(input: &[u8], nested: bool) -> Result<String, CompileError> 
         // The depth is bounded above instead.
         deserializer.disable_recursion_limit();
     }
-    let module: ir::Module =
+    let mut module: ir::Module =
         serde::Deserialize::deserialize(&mut deserializer).map_err(CompileError::InvalidInput)?;
+    module.comments = comments::take();
     deserializer.end().map_err(CompileError::InvalidInput)?;
     if module.version != IR_VERSION {
         return Err(CompileError::UnsupportedVersion(module.version));

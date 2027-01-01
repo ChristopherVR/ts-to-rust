@@ -584,7 +584,7 @@ impl Emitter<'_> {
                 self.statements(&handler.body, scope, result, depth + 1, in_loop)?;
                 // A handler that only passes the error on is `?`.
                 if let (Some(caught), false) = (&caught, leaves)
-                    && self.output.borrow()[written..].trim()
+                    && crate::comments::without_marks(&self.output.borrow()[written..]).trim()
                         == format!("return ::core::result::Result::Err({caught});")
                 {
                     self.output.borrow_mut().truncate(handled);

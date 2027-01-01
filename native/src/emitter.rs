@@ -193,6 +193,8 @@ pub(crate) struct Emitter<'m> {
     inspect_functions: RefCell<std::collections::BTreeMap<usize, String>>,
     /// See `ir::Module::error_text`.
     error_text: Option<&'m str>,
+    /// The program's comments before its statements.
+    comments: &'m crate::comments::Comments,
     /// `__tsr_error_of`, once something throws an instance of an error class.
     error_maker: RefCell<Option<String>>,
     /// The output shows properties the program added to errors (`error_inspect`).
@@ -610,6 +612,7 @@ impl<'m> Emitter<'m> {
             inspect_functions: RefCell::default(),
             error_text: module.error_text.as_deref(),
             error_maker: RefCell::default(),
+            comments: &module.comments,
             shows_added: std::cell::Cell::default(),
             globals,
             emitted_globals,
@@ -1404,7 +1407,19 @@ impl<'m> Emitter<'m> {
             output.insert_str(header, &line);
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
-        Ok((paths::shorten(&lints::allow_source_shapes(&output)), loops))
+        Ok((
+            module.comments.place(
+                &paths::shorten(&lints::allow_source_shapes(&output)),
+                &module.docs,
+                |name| {
+                    emitter
+                        .emitted_globals
+                        .get(name)
+                        .map_or(name, String::as_str)
+                },
+            ),
+            loops,
+        ))
     }
 
     /// The aliases of the owned function value types the output names (`__TsrFnN`), and the
@@ -2287,7 +2302,15 @@ impl<'m> Emitter<'m> {
         in_loop: Loop,
     ) -> Result<()> {
         let mut index = 0;
+        let mut commented = 0;
         while index < items.len() {
+            // (A statement written together with the one before it has its comments here.)
+            for item in &items[commented..=index] {
+                if let Some(mark) = self.comments.mark(item) {
+                    self.line(depth, &mark);
+                }
+            }
+            commented = index + 1;
             if match &items[index] {
                 stmt @ Stmt::For { .. } => {
                     self.prefix_sums(stmt, scope, depth)?
@@ -2448,6 +2471,12 @@ impl<'m> Emitter<'m> {
             Loop::Outside,
         )?;
         let in_callback = !self.callbacks.borrow().is_empty();
+        // (A diverging expression is written by `statements`, with its comments.)
+        if !matches!(last, Stmt::Expr { .. })
+            && let Some(mark) = self.comments.mark(last)
+        {
+            self.line(depth, &mark);
+        }
         match last {
             Stmt::Return { value } => {
                 let tail = if in_callback {
@@ -2625,6 +2654,7 @@ impl<'m> Emitter<'m> {
         in_loop: Loop,
     ) -> Result<()> {
         match node {
+            Stmt::Comment { .. } => unreachable!("reading the IR takes comments out"),
             Stmt::Let {
                 name,
                 ty,

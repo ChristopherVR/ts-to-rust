@@ -413,6 +413,7 @@ impl<'a> Effects<'a> {
     fn statements(&mut self, statements: &'a [Stmt]) {
         for statement in statements {
             match statement {
+                Stmt::Comment { .. } => unreachable!("reading the IR takes comments out"),
                 Stmt::Try {
                     body,
                     handler,

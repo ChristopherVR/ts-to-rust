@@ -16,6 +16,12 @@ pub(crate) struct Module {
     #[serde(default)]
     pub classes: Vec<Class>,
     pub items: Vec<Item>,
+    /// The comments of its declarations.
+    #[serde(default)]
+    pub docs: Vec<crate::comments::Docs>,
+    /// The comments of its statements.
+    #[serde(skip)]
+    pub comments: crate::comments::Comments,
     /// Packages kept as JavaScript (interop mode).
     #[serde(default)]
     pub interop: Option<crate::emitter::interop::Interop>,
@@ -863,6 +869,7 @@ pub(crate) struct Callback {
     pub present: bool,
     #[serde(rename = "type")]
     pub result: Scalar,
+    #[serde(deserialize_with = "crate::comments::statements")]
     pub body: Vec<Stmt>,
 }
 
@@ -1472,6 +1479,7 @@ pub(crate) enum Item {
         exported: bool,
         params: Vec<Parameter>,
         result: Scalar,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
     },
     /// A static class field: a lazily initialized, shared cell.
@@ -2282,6 +2290,7 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         params: Vec<ClosureParam>,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
     },
     /// A module function used as a value.
@@ -2423,6 +2432,7 @@ pub(crate) enum Expr {
     /// a whole function's body and takes over the function's parameters.
     Async {
         result: Scalar,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         #[serde(default)]
         adopt: bool,
@@ -2533,6 +2543,7 @@ pub(crate) enum Expr {
         resolve: Option<String>,
         #[serde(default)]
         reject: Option<String>,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
     },
     /// `resolve(value)` or `reject(error)` of a `PromiseNew`'s resolving functions.
@@ -2596,6 +2607,7 @@ pub(crate) enum Expr {
     Detached {
         params: Vec<DetachedParam>,
         result: Scalar,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
     },
     /// `queueMicrotask(callback)`, or with `tick` `process.nextTick(callback, ...args)`.
@@ -2629,6 +2641,7 @@ pub(crate) enum Expr {
     Generator {
         #[serde(rename = "type")]
         ty: Scalar,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         #[serde(default)]
         owns: bool,
@@ -2875,6 +2888,7 @@ pub(crate) enum CaughtPart {
 pub(crate) struct Catch {
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(deserialize_with = "crate::comments::statements")]
     pub body: Vec<Stmt>,
 }
 
@@ -2888,6 +2902,11 @@ pub(crate) struct ClosureParam {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Stmt {
+    /// The program's comments before a statement: reading the list takes them out.
+    Comment {
+        lines: Vec<String>,
+        of: Box<Stmt>,
+    },
     /// A call whose result is unused, such as a function returning nothing.
     Expr {
         value: Expr,
@@ -2921,11 +2940,14 @@ pub(crate) enum Stmt {
     },
     If {
         test: Expr,
+        #[serde(deserialize_with = "crate::comments::statements")]
         yes: Vec<Stmt>,
+        #[serde(default, deserialize_with = "crate::comments::optional")]
         no: Option<Vec<Stmt>>,
     },
     While {
         test: Expr,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         /// The labels naming the loop (`outer: while (..)`), for `break outer` / `continue outer`.
         #[serde(default)]
@@ -2934,9 +2956,12 @@ pub(crate) enum Stmt {
     /// A C-style loop. `init` runs once in a new scope, `test` (when present) runs before each
     /// iteration, and `update` runs after the body and after every `continue`.
     For {
+        #[serde(deserialize_with = "crate::comments::statements")]
         init: Vec<Stmt>,
         test: Option<Expr>,
+        #[serde(deserialize_with = "crate::comments::statements")]
         update: Vec<Stmt>,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         #[serde(default)]
         labels: Vec<String>,
@@ -2966,6 +2991,7 @@ pub(crate) enum Stmt {
         #[serde(default)]
         value: Option<String>,
         input: Expr,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         #[serde(default)]
         labels: Vec<String>,
@@ -2979,6 +3005,7 @@ pub(crate) enum Stmt {
         name: String,
         mutable: bool,
         input: Expr,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         #[serde(default)]
         labels: Vec<String>,
@@ -2996,6 +3023,7 @@ pub(crate) enum Stmt {
     /// A labelled statement that is not a loop (`label: { .. }`): `break label` leaves it.
     Labeled {
         label: String,
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
     },
     /// `yield value` in a generator body, as a statement. Resumed by `return()`, the body
@@ -3039,13 +3067,14 @@ pub(crate) enum Stmt {
     /// `try { body } catch (name) { .. } finally { .. }`, with a catch clause, a finally block
     /// or both.
     Try {
+        #[serde(deserialize_with = "crate::comments::statements")]
         body: Vec<Stmt>,
         /// A using declaration combines two abrupt error completions.
         #[serde(default)]
         disposal: bool,
         #[serde(rename = "catch", default)]
         handler: Option<Catch>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::comments::optional")]
         finally: Option<Vec<Stmt>>,
     },
     /// `throw error` of the catch binding `name`: the caught error, unchanged.
