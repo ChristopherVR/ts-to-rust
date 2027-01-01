@@ -79618,7 +79618,7 @@ function lowerToFixpoint(source, program, project, options) {
   const last = options.learned?.get(mode);
   if (last?.kinds.size) {
     try {
-      return lowerFrom(last.kinds, source, program, project, options);
+      return lowerFrom(last.kinds, source, program, project, options, last.roots);
     } catch (error) {
       if (!(error instanceof Error) || last.refusals.has(firstLine(error))) throw error;
       if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`from nothing: ${error.message}`);
@@ -79627,10 +79627,11 @@ function lowerToFixpoint(source, program, project, options) {
   return lowerFrom([], source, program, project, options);
 }
 var firstLine = (error) => error.message.split("\n")[0];
-function lowerFrom(kinds, source, program, project, options) {
+function lowerFrom(kinds, source, program, project, options, roots = []) {
   const shared = new Map(kinds);
   const identities = /* @__PURE__ */ new Set();
-  const objectUnions = { members: /* @__PURE__ */ new Set(), joined: [] };
+  const objectUnions = { members: /* @__PURE__ */ new Set(), joined: [], roots: new Map(roots) };
+  let rootRestarts = 0;
   const erased2 = /* @__PURE__ */ new Map();
   const distinct = /* @__PURE__ */ new Set();
   const reasonBindings = /* @__PURE__ */ new Set();
@@ -79674,7 +79675,7 @@ function lowerFrom(kinds, source, program, project, options) {
         source,
         program,
         project,
-        { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased: erased2, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, identityRequest: { known: identities, wanted } },
+        { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs, mayRestart: rootRestarts < MAX_ROOT_RESTARTS }, hiddenFields, erased: erased2, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()),
         reasonBindings,
         dataReasons,
@@ -79726,6 +79727,10 @@ function lowerFrom(kinds, source, program, project, options) {
         continue;
       }
       if (error === HIDDEN_FIELDS) continue;
+      if (error === UNION_ROOTS) {
+        rootRestarts++;
+        continue;
+      }
       if (error?.joinUnions) {
         objectUnions.joined.push(error.joinUnions);
         continue;
@@ -79794,7 +79799,7 @@ function lowerFrom(kinds, source, program, project, options) {
           const found = new Map([...shared].filter(([kind2]) => !/\bShared(?:Array|Dict|Map|Set|Typed)\d/u.test(kind2)));
           options.learned?.set(String(options.hold), {
             refusals: /* @__PURE__ */ new Set([...last?.refusals ?? [], firstLine(refusal)]),
-            kinds: last?.kinds.size > found.size ? last.kinds : found
+            ...last?.kinds.size > found.size ? { kinds: last.kinds, roots: last.roots } : { kinds: found, roots: new Map(objectUnions.roots) }
           });
         }
         throw refusal;
@@ -79830,6 +79835,8 @@ var OBJECT_PROTOTYPE_KEYS = /* @__PURE__ */ new Set([
 var INSTANCE_READ = "reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported; narrow it with instanceof first";
 var DATA_REASONS = /* @__PURE__ */ Symbol("data reasons");
 var HIDDEN_FIELDS = /* @__PURE__ */ Symbol("hidden fields");
+var UNION_ROOTS = new Error("the classes of union members are known too late");
+var MAX_ROOT_RESTARTS = 8;
 var PRIMITIVE_REASONS = /* @__PURE__ */ Symbol("primitive reasons");
 var NEEDS_LOAD = /* @__PURE__ */ Symbol("module code with load-time effects");
 var VIEW_ARRAYS = {
@@ -81148,12 +81155,25 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   const unionRecordNames = /* @__PURE__ */ new Set();
   const receiverHooks = /* @__PURE__ */ new WeakMap();
   const receiverClosures = /* @__PURE__ */ new WeakSet();
+  const earlierRoots = new Map(unionRequest.roots);
+  const earlyKinds = /* @__PURE__ */ new Set();
+  const earlierRooted = (kind) => !earlierRoots.size || !kind?.includes("record<") ? kind : kind.replace(/record<([\w$]+)>/gu, (match, name) => {
+    const root2 = unionRoots.find((known) => known.name === earlierRoots.get(name));
+    return root2 ? classType(root2) : match;
+  });
   const sharedCollections = new class extends Map {
+    // (Until `shareUnionRecords` has named the members' classes, by the class each had before.)
     has(kind) {
-      return super.has(rooted(kind));
+      return Boolean(this.get(kind));
     }
     get(kind) {
-      return super.get(rooted(kind));
+      if (!unionsShared && earlierRoots.size && /\b(?:class|record)</u.test(kind ?? "")) {
+        const named3 = earlierRooted(rooted(kind));
+        for (const [known, info] of this) if (earlierRooted(rooted(known)) === named3) return info;
+      }
+      const found = super.get(rooted(kind)) ?? (unionsShared ? void 0 : super.get(kind));
+      if (!found && !unionsShared && this.size && kind) earlyKinds.add(kind);
+      return found;
     }
   }();
   const declaredShared = new Set(!sharedKinds.size ? [] : program.getSourceFiles().filter((file) => !file.isDeclarationFile).flatMap((file) => file.text.match(/\bShared(?:Array|Dict|Map|Set|Typed)\d+_*\b/gu) ?? []));
@@ -87463,6 +87483,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return typescript_default.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver) === symbol;
     };
     let changed = false;
+    let read4 = node;
+    while (typescript_default.isParenthesizedExpression(read4.parent) || typescript_default.isNonNullExpression(read4.parent)) read4 = read4.parent;
+    const element = typescript_default.isElementAccessExpression(read4.parent) && read4.parent.expression === read4 ? read4.parent.argumentExpression : void 0;
     (function scan(child) {
       if (changed) return;
       if (child === top && changes(child)) {
@@ -87474,7 +87497,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       if (changes(child)) changed = true;
       else typescript_default.forEachChild(child, scan);
-    })(context);
+    })(element ?? context);
     if (changed) {
       fail2(node, "reading a shared collection copies it, but the surrounding statement changes it in place while the copy is in use; read it in a separate statement, or copy it explicitly");
     }
@@ -92679,7 +92702,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (!yieldedOf(input.type)) fail2(node, "expected an iterator");
       return { type: arrayOf(yieldedOf(input.type)), ir: { kind: "gendrain", input: input.ir } };
     }
-    if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: "mapkeys", input: expression(node, locals).ir } };
+    if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: "mapkeys", input: readShared(expression(node, locals), node).ir } };
     if (mapOf(type)) {
       const iterator = generators.collectionInput(expression(node, locals), node, true);
       return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: "gendrain", input: iterator.ir } };
@@ -102546,6 +102569,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         );
       }
     } else if (!classOf(defined) && !sharedRecordOf(defined) && !sharedCollectionOf(defined)) {
+      if (recordOf(defined)) identityRequests.want(defined, checker.getNonNullableType(checker.getTypeAtLocation(link.expression)));
       fail2(link, "changing a collection after an optional link needs a class instance or a record with identity before the ?.");
     }
     const name = "__tsr_chain" + chainCount++;
@@ -107328,13 +107352,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       unionRecordMembers.set(placeholder2.plain ? placeholder2.type : placeholder2.type.symbol, sharedRecords.get(record));
     }
     unionsShared = true;
+    unionRequest.roots?.clear();
+    for (const info of unionRecordMembers.values()) unionRequest.roots?.set(info.name, info.root.name);
     for (const [kind, info] of [...sharedCollections]) {
       const held2 = rooted(kind);
       if (held2 === kind) continue;
       info.sharedCollection = info.items.type = held2;
       sharedCollections.delete(kind);
-      sharedCollections.set(held2, info);
+      if (!sharedCollections.has(held2)) sharedCollections.set(held2, info);
     }
+    if (unionRequest.mayRestart && [...unionRequest.roots].some(([name, root2]) => earlierRoots.get(name) !== root2) && [...earlyKinds].some((kind) => sharedCollections.has(kind))) throw UNION_ROOTS;
     findMemberViews();
   }
   function findMemberViews() {

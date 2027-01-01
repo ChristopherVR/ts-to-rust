@@ -1190,7 +1190,7 @@ function lowerToFixpoint(source, program, project, options) {
   const last = options.learned?.get(mode);
   if (last?.kinds.size) {
     try {
-      return lowerFrom(last.kinds, source, program, project, options);
+      return lowerFrom(last.kinds, source, program, project, options, last.roots);
     } catch (error) {
       if (!(error instanceof Error) || last.refusals.has(firstLine(error))) throw error;
       if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`from nothing: ${error.message}`);
@@ -1200,13 +1200,15 @@ function lowerToFixpoint(source, program, project, options) {
 }
 const firstLine = error => error.message.split('\n')[0];
 
-function lowerFrom(kinds, source, program, project, options) {
+function lowerFrom(kinds, source, program, project, options, roots = []) {
   const shared = new Map(kinds);
   // Record types compared by identity (see src/identity-keys.mjs).
   const identities = new Set();
   // Members of unions of object types whose values are objects of classes of their own (see
   // `mergeClassUnions`), and the pairs of them that share a record.
-  const objectUnions = { members: new Set(), joined: [] };
+  // (`roots`: the class of its union that each such record had in the last lowering, by name.)
+  const objectUnions = { members: new Set(), joined: [], roots: new Map(roots) };
+  let rootRestarts = 0;
   // The type parameters of generic classes held as dynamic values, by class (src/widening.mjs).
   const erased = new Map();
   // The type parameters whose code tells types compiled alike apart (src/widening.mjs `meaning`).
@@ -1276,7 +1278,7 @@ function lowerFrom(kinds, source, program, project, options) {
     // others are still lowered, so that one lowering finds what all of them need.
     const needed = [];
     try {
-      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, identityRequest: { known: identities, wanted } },
+      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs, mayRestart: rootRestarts < MAX_ROOT_RESTARTS }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
       // (Without the bodies that were left, what was lowered is not the program.)
       if (needed.length) throw needed[0];
@@ -1326,6 +1328,10 @@ function lowerFrom(kinds, source, program, project, options) {
         continue;
       }
       if (error === HIDDEN_FIELDS) continue;
+      if (error === UNION_ROOTS) {
+        rootRestarts++;
+        continue;
+      }
       if (error?.joinUnions) {
         objectUnions.joined.push(error.joinUnions);
         continue;
@@ -1399,7 +1405,7 @@ function lowerFrom(kinds, source, program, project, options) {
           const last = options.learned?.get(String(options.hold));
           const found = new Map([...shared].filter(([kind]) => !/\bShared(?:Array|Dict|Map|Set|Typed)\d/u.test(kind)));
           options.learned?.set(String(options.hold), { refusals: new Set([...last?.refusals ?? [], firstLine(refusal)]),
-            kinds: last?.kinds.size > found.size ? last.kinds : found });
+            ...last?.kinds.size > found.size ? { kinds: last.kinds, roots: last.roots } : { kinds: found, roots: new Map(objectUnions.roots) } });
         }
         throw refusal;
       }
@@ -1434,6 +1440,9 @@ const INSTANCE_READ = 'reading properties of a caught value that may be an objec
 const DATA_REASONS = Symbol('data reasons');
 // A property dropped from a record that the program can still observe (see `keepHiddenFields`).
 const HIDDEN_FIELDS = Symbol('hidden fields');
+// The classes of the unions' members were not known while types that hold them were made.
+const UNION_ROOTS = new Error('the classes of union members are known too late');
+const MAX_ROOT_RESTARTS = 8;
 // A primitive reason after a claimed Error read that assumed there were none.
 const PRIMITIVE_REASONS = Symbol('primitive reasons');
 // Module code with effects compile-time evaluation cannot reproduce: it runs in `init()`.
@@ -2514,9 +2523,26 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   // synthetic class holding the collection in its one field, `items`, so that every reference
   // sees every change and `===` compares identity, as in JavaScript (see `analyzeSource`).
   // (An array of members of a union held as objects is one of the union's: one kind.)
+  const earlierRoots = new Map(unionRequest.roots);
+  // The kinds not found shared before then.
+  const earlyKinds = new Set();
+  const earlierRooted = kind => !earlierRoots.size || !kind?.includes('record<') ? kind
+    : kind.replace(/record<([\w$]+)>/gu, (match, name) => {
+      const root = unionRoots.find(known => known.name === earlierRoots.get(name));
+      return root ? classType(root) : match;
+    });
   const sharedCollections = new class extends Map {
-    has(kind) { return super.has(rooted(kind)); }
-    get(kind) { return super.get(rooted(kind)); }
+    // (Until `shareUnionRecords` has named the members' classes, by the class each had before.)
+    has(kind) { return Boolean(this.get(kind)); }
+    get(kind) {
+      if (!unionsShared && earlierRoots.size && /\b(?:class|record)</u.test(kind ?? '')) {
+        const named = earlierRooted(rooted(kind));
+        for (const [known, info] of this) if (earlierRooted(rooted(known)) === named) return info;
+      }
+      const found = super.get(rooted(kind)) ?? (unionsShared ? undefined : super.get(kind));
+      if (!found && !unionsShared && this.size && kind) earlyKinds.add(kind);
+      return found;
+    }
   }();
   // (The program, or a JavaScript package's typed source, may declare classes of the same names.)
   const declaredShared = new Set(!sharedKinds.size ? [] : program.getSourceFiles().filter(file => !file.isDeclarationFile)
@@ -10171,6 +10197,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver) === symbol;
     };
     let changed = false;
+    // (An element read takes it there and then: only its index runs before that.)
+    let read = node;
+    while (ts.isParenthesizedExpression(read.parent) || ts.isNonNullExpression(read.parent)) read = read.parent;
+    const element = ts.isElementAccessExpression(read.parent) && read.parent.expression === read ? read.parent.argumentExpression : undefined;
     (function scan(child) {
       // The statement's own change happens after its operands are read.
       if (changed) return;
@@ -10181,7 +10211,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       if (changes(child)) changed = true;
       else ts.forEachChild(child, scan);
-    })(context);
+    })(element ?? context);
     if (changed) {
       fail(node, 'reading a shared collection copies it, but the surrounding statement changes it in place while the copy '
         + 'is in use; read it in a separate statement, or copy it explicitly');
@@ -16003,7 +16033,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (!yieldedOf(input.type)) fail(node, 'expected an iterator');
       return { type: arrayOf(yieldedOf(input.type)), ir: { kind: 'gendrain', input: input.ir } };
     }
-    if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: expression(node, locals).ir } };
+    // (A Set taken apart, `const [first] = set`, may be a shared one: nothing else here reads its values.)
+    if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: readShared(expression(node, locals), node).ir } };
     if (mapOf(type)) {
       const iterator = generators.collectionInput(expression(node, locals), node, true);
       return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
@@ -26851,6 +26882,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           'changing a collection through an optional chain changes the stored collection; JavaScript would share it');
       }
     } else if (!classOf(defined) && !sharedRecordOf(defined) && !sharedCollectionOf(defined)) {
+      if (recordOf(defined)) identityRequests.want(defined, checker.getNonNullableType(checker.getTypeAtLocation(link.expression)));
       fail(link, 'changing a collection after an optional link needs a class instance or a record with identity before the ?.');
     }
     const name = '__tsr_chain' + chainCount++;
@@ -32307,6 +32339,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       unionRecordMembers.set(placeholder.plain ? placeholder.type : placeholder.type.symbol, sharedRecords.get(record));
     }
     unionsShared = true;
+    unionRequest.roots?.clear();
+    for (const info of unionRecordMembers.values()) unionRequest.roots?.set(info.name, info.root.name);
     // (An array of a record asked for before the record was a member of a union is one of the union's:
     // the types made so far name its class.)
     for (const [kind, info] of [...sharedCollections]) {
@@ -32314,8 +32348,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (held === kind) continue;
       info.sharedCollection = info.items.type = held;
       sharedCollections.delete(kind);
-      sharedCollections.set(held, info);
+      // (Of two kinds that are one now, the types made so far name the first.)
+      if (!sharedCollections.has(held)) sharedCollections.set(held, info);
     }
+    // (Types were made of one that is shared after all: the next lowering knows the classes from the start.)
+    if (unionRequest.mayRestart && [...unionRequest.roots].some(([name, root]) => earlierRoots.get(name) !== root)
+        && [...earlyKinds].some(kind => sharedCollections.has(kind))) throw UNION_ROOTS;
     findMemberViews();
   }
 
