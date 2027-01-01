@@ -1,7 +1,7 @@
 // Harness for the host platform layer: generated Rust that uses host APIs needs the crates its
 // header lists, so it builds with Cargo in a crate per test process (target/host-tests/app-<pid>)
-// sharing one target directory, so the dependencies build once and test files can run in
-// parallel; its output is compared with Node running the same program.
+// in one of a few shared build folders (build-folder.mjs), so the dependencies build once in each and
+// test files can run in parallel; its output is compared with Node running the same program.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -12,13 +12,15 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { splitProgram } from '../../src/layout.mjs';
+import { buildFolder } from './build-folder.mjs';
 import { frontEnd } from './front-end.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const here = fileURLToPath(new URL('.', import.meta.url));
 const appName = `host-app-${process.pid}`;
 const crate = join(repository, 'target', 'host-tests', appName);
-const targetDir = join(repository, 'target', 'host-tests', 'target');
+let taken;
+const targetDir = () => taken ??= buildFolder(join(repository, 'target', 'host-tests'));
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022', 'DOM', 'DOM.Iterable', 'DOM.AsyncIterable'] },
 include: ['*.ts'] });
@@ -149,10 +151,10 @@ export function buildRustMain(rust, deps, main) {
   writeGenerated(join(crate, 'src'), rust);
   writeFileSync(join(crate, 'src', 'main.rs'), main);
   const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
-    '--target-dir', targetDir, ...rest]));
+    '--target-dir', targetDir(), ...rest]));
   cargo('clippy', '--', '-D', 'warnings');
   cargo('build');
-  const executable = join(targetDir, 'debug', process.platform === 'win32' ? `${appName}.exe` : appName);
+  const executable = join(targetDir(), 'debug', process.platform === 'win32' ? `${appName}.exe` : appName);
   return executable;
 }
 

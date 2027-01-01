@@ -7,16 +7,18 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { buildFolder } from './build-folder.mjs';
 import { frontEnd } from './front-end.mjs';
 import { writeGenerated } from './host.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixtures = join(repository, 'test', 'fixtures', 'interop');
-// One crate per test process (test files may run at once); the target directory, and so the
-// built dependencies, are shared (Cargo locks it).
+// One crate per test process (test files may run at once), in a build folder that it may share with
+// others (build-folder.mjs).
 const app = `interop-app-${process.pid}`;
 const crate = join(repository, 'target', 'interop-tests', app);
-const targetDir = join(repository, 'target', 'interop-tests', 'target');
+let taken;
+const targetDir = () => taken ??= buildFolder(join(repository, 'target', 'interop-tests'));
 process.on('exit', () => rmSync(crate, { recursive: true, force: true }));
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
@@ -116,10 +118,10 @@ export function runRust(rust, names, more) {
   writeGenerated(join(crate, 'src'), rust);
   writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names, more));
   const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
-    '--target-dir', targetDir, ...rest]));
+    '--target-dir', targetDir(), ...rest]));
   cargo('clippy', '--', '-D', 'warnings');
   cargo('build');
-  const executable = join(targetDir, 'debug', process.platform === 'win32' ? `${app}.exe` : app);
+  const executable = join(targetDir(), 'debug', process.platform === 'win32' ? `${app}.exe` : app);
   return run(executable, []);
 }
 

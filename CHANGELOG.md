@@ -35,6 +35,10 @@ release workflow uses it as the GitHub release notes.
 - `const input = output; output = [];`, `ends[i] = starts[j] = value;`, `const [first] = set` and `[...map]` of a program that
   shares arrays convert, and so does `find` with a callback that changes the shared array it reads.
 - `{ prepare: undefined as (() => Promise<void>) | undefined }` converts in every place, also with `null`.
+- A program that shares arrays of a union's objects converts where a method or a field takes an array of one member
+  (`encloses(loop: readonly Half[])`) or of the whole union: they were two kinds of array before, and conversion failed.
+  `runs[0] = [...runs.pop()!, ...runs[0]!]` and `const [edge] = set` of a shared `Set` convert too, and so does
+  `found?.holes.push(hole)` where `found` is an object of an array.
 - `const load = async () => (await import('./lazy.js')).N` is no longer refused as a use of `N` before its declaration runs.
 - A module can be given where an object of some of its exports is expected: `new Checker(await import('./layout.js'))` of an
   interface or of `Pick<typeof import('./layout.js'), 'adapt'>`.
