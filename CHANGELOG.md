@@ -1583,6 +1583,8 @@ Host APIs:
   `items.flatMap(item => item.note ?? [])`, `ns.flatMap(n => n > 1 ? n : [n, n])`.
 - `const source = (right ?? left)!` converts in a `try` block with a `catch` clause where the program only
   uses properties of `source`: the first use of a missing one throws the `TypeError` JavaScript throws.
+- A `readonly T[] | undefined` tested with `Array.isArray`, which TypeScript narrows to `any[]`, keeps its
+  element type in array methods and `for...of`.
 
 ## 0.1.0
 

@@ -31,6 +31,7 @@
 //   f(++o[k])                               f((k === 'a' ? ++o.a : ++o.b))
 //   new Set(maybe)                          new Set((maybe) ?? [])
 //   typeof Intl.X === 'function' ? a : b  a
+//   if (Array.isArray(xs)) xs.map(f)        if (Array.isArray(xs)) (xs as readonly T[]).map(f), which TypeScript types any[]
 //   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
 // The program written must check as TypeScript; a form that does not is left as it was.
@@ -56,7 +57,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, checkedLists, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 // Those that types written in place of a type parameter can call for (src/specialize.mjs).
 export const SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
@@ -117,6 +118,30 @@ function iterated(node) {
   if (ts.isSpreadElement(parent)) return true;
   if (ts.isNewExpression(parent)) return parent.arguments?.[0] === at && ts.isIdentifier(parent.expression) && ['Set', 'Map'].includes(parent.expression.text);
   return ts.isCallExpression(parent) && parent.arguments[0] === at && parent.expression.getText() === 'Array.from';
+}
+
+// `if (Array.isArray(items)) items.map(item => f(item))` of `items: readonly T[] | undefined`: TypeScript
+// narrows it to `any[]`, though it is the array it was declared as.
+const LISTED = new Set(['map', 'filter', 'flatMap', 'forEach', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex',
+  'reduce', 'reduceRight', 'slice', 'at', 'toSorted', 'toReversed']);
+function checkedLists(node, list, { checker, isLibrary }) {
+  const receiver = ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken
+    && LISTED.has(node.expression.name.text) ? node.expression.expression
+    : ts.isForOfStatement(node) && !node.awaitModifier ? node.expression : undefined;
+  if (!receiver) return;
+  const symbol = ts.isIdentifier(receiver) ? checker.getSymbolAtLocation(receiver)
+    : ts.isPropertyAccessExpression(receiver) ? checker.getSymbolAtLocation(receiver.name) : undefined;
+  if (!symbol) return;
+  const itemOf = type => ['Array', 'ReadonlyArray'].includes(type.symbol?.name) && isLibrary(type.symbol.declarations[0].getSourceFile())
+    ? checker.getTypeArguments(type)[0] : undefined;
+  const isAny = type => Boolean(type && type.flags & ts.TypeFlags.Any);
+  const seen = checker.getTypeAtLocation(receiver);
+  if (!(seen.isIntersection() ? seen.types : [seen]).some(part => isAny(itemOf(part)))) return;
+  const declared = checker.getTypeOfSymbol(symbol);
+  const own = (declared.isUnion() ? declared.types : [declared]).filter(itemOf);
+  if (own.length !== 1 || isAny(itemOf(own[0]))) return;
+  const text = checker.typeToString(own[0], node, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseSingleQuotesForStringLiteralType);
+  list.push({ start: receiver.getStart(), end: receiver.getStart(), text: '(' }, { start: receiver.end, end: receiver.end, text: ` as ${text})` });
 }
 
 // Whether the type a property is declared with names `undefined`, or is not written.
