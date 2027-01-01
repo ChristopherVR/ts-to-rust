@@ -87,6 +87,304 @@ import { fileURLToPath as fileURLToPath6 } from "node:url";
 
 // src/transpile.mjs
 import { readFileSync as readFileSync11 } from "node:fs";
+
+// src/comments.mjs
+var SOURCE = /* @__PURE__ */ Symbol("source");
+var DIRECTIVE = /^(?:eslint|@ts-|prettier-|biome-|istanbul |c8 |v8 |jshint|jslint|tslint|#?(?:end)?region\b|[#@] ?source(?:Mapping)?URL|webpack|@vite-|@__|#__|\/ *<)/u;
+function markSource(ir, node) {
+  if (!ir || !node) return;
+  ir[SOURCE] = ir[SOURCE]?.includes(node) ? ir[SOURCE] : [node, ...ir[SOURCE] ?? []];
+}
+function sameSource(ir, object) {
+  if (object?.[SOURCE]) ir[SOURCE] = object[SOURCE];
+  return ir;
+}
+function joinSource(ir, object) {
+  if (object?.[SOURCE]) ir[SOURCE] = [.../* @__PURE__ */ new Set([...object[SOURCE], ...ir[SOURCE] ?? []])];
+}
+function anchorOf(node) {
+  let anchor = node;
+  while (anchor.parent && !typescript_default.isStatement(anchor) && !typescript_default.isClassElement(anchor) && !typescript_default.isTypeElement(anchor) && !typescript_default.isParameter(anchor) && !typescript_default.isEnumMember(anchor)) anchor = anchor.parent;
+  return typescript_default.isSourceFile(anchor) || anchor.pos < 0 ? void 0 : anchor;
+}
+function commentsIn(file) {
+  const { text: text2 } = file;
+  const literals2 = [];
+  const visit = (node) => {
+    if (typescript_default.isStringLiteralLike(node) || typescript_default.isTemplateHead(node) || typescript_default.isTemplateMiddleOrTemplateTail(node) || typescript_default.isRegularExpressionLiteral(node) || typescript_default.isJsxText(node)) {
+      if (node.pos >= 0) literals2.push([node.getStart(file), node.end]);
+    }
+    typescript_default.forEachChild(node, visit);
+  };
+  visit(file);
+  literals2.sort((a, b) => a[0] - b[0]);
+  const comments = [];
+  const slash2 = /\/[/*]/gu;
+  let next = 0;
+  for (let match; match = slash2.exec(text2); ) {
+    const start = match.index;
+    while (next < literals2.length && literals2[next][1] <= start) next++;
+    if (next < literals2.length && literals2[next][0] <= start) {
+      slash2.lastIndex = literals2[next][1];
+      continue;
+    }
+    const block2 = text2[start + 1] === "*";
+    const close = block2 ? text2.indexOf("*/", start + 2) : text2.slice(start).search(/[\r\n\u2028\u2029]/u);
+    const end = close < 0 ? text2.length : block2 ? close + 2 : start + close;
+    slash2.lastIndex = end;
+    comments.push({ start, end, doc: block2 && text2[start + 2] === "*" && end - start > 4 });
+  }
+  return comments;
+}
+function linesOf(text2) {
+  if (text2.startsWith("//")) return [text2.slice(2).replace(/^ /u, "").trimEnd()];
+  const lines = text2.replace(/^\/\*[*!]?/u, "").replace(/\*+\/$/u, "").split(/\r\n?|[\n\u2028\u2029]/u);
+  const starred = lines.slice(1).every((line) => /^\s*(?:\*|$)/u.test(line));
+  const bare6 = lines.map((line, index) => starred && index ? line.replace(/^\s*\* ?/u, "") : line);
+  const indents = starred ? [] : bare6.slice(1).filter((line) => line.trim()).map((line) => /^\s*/u.exec(line)[0].length);
+  const indent = indents.length ? Math.min(...indents) : 0;
+  const result = bare6.map((line, index) => (index ? line.slice(indent) : line.trimStart()).trimEnd());
+  while (result.length && !result[0]) result.shift();
+  while (result.length && !result.at(-1)) result.pop();
+  return result;
+}
+function placed(file, anchors) {
+  const { text: text2 } = file;
+  const found = /* @__PURE__ */ new Map();
+  const sorted = [...anchors].map((node) => ({ node, start: node.getStart(file), end: node.end })).sort((a, b) => a.start - b.start || b.end - a.end);
+  const blank2 = (from, to) => !text2.slice(from, to).trim();
+  const comments = commentsIn(file);
+  const top = opening(file, comments);
+  comments.forEach((comment, index) => {
+    const body = text2.slice(comment.start, comment.end);
+    const lines = linesOf(body);
+    if (!lines.length || DIRECTIVE.test(lines[0].trim())) return;
+    if (index < top) {
+      found.set(file, [...found.get(file) ?? [], { lines, doc: false }]);
+      return;
+    }
+    let after = comment.end;
+    for (let next = index + 1; next < comments.length && blank2(after, comments[next].start); next++) after = comments[next].end;
+    const before = sorted.filter(({ start, end }) => end <= comment.start && start < comment.start).reduce((best, item) => !best || item.end > best.end || item.end === best.end && item.start < best.start ? item : best, void 0);
+    const trailing = before && /^[\t ,;]*$/u.test(text2.slice(before.end, comment.start)) && before;
+    const leading = !trailing && sorted.find(({ start }) => start >= after);
+    const around = sorted.findLast(({ start, end }) => start <= comment.start && comment.end <= end);
+    let from = comment.start;
+    for (let previous = index - 1; previous >= 0 && blank2(comments[previous].end, from); previous--) from = comments[previous].start;
+    const last = before && text2.slice(after).trimStart().startsWith("}") && blank2(before.end, from) && before;
+    const owner = trailing || (leading && blank2(after, leading.start) ? leading : last || around);
+    if (!owner) return;
+    const list = found.get(owner.node) ?? [];
+    if (!list.length) found.set(owner.node, list);
+    list.push({ lines, doc: comment.doc && owner === leading });
+  });
+  return found;
+}
+function opening(file, comments) {
+  const { text: text2 } = file;
+  const from = text2.startsWith("#!") ? text2.indexOf("\n") + 1 : 0;
+  let count = 0;
+  for (const [index, comment] of comments.entries()) {
+    if (text2.slice(index ? comments[index - 1].end : from, comment.start).trim()) break;
+    const rest = text2.slice(comment.end);
+    if (/^[\t ]*\r?\n[\t ]*\r?\n/u.test(rest) || /^\s*(?:import\b|$)/u.test(rest)) count = index + 1;
+  }
+  return count;
+}
+function fileOf(object) {
+  for (const node of object[SOURCE] ?? []) {
+    const file = anchorOf(node)?.getSourceFile();
+    if (file?.text) return file;
+  }
+  return void 0;
+}
+function attachFiles(ir, entry) {
+  const files = /* @__PURE__ */ new Map();
+  for (const item of [...ir.items, ...ir.records, ...ir.classes]) {
+    const file = fileOf(item);
+    if (!file || file === entry) continue;
+    if (!files.has(file)) files.set(file, /* @__PURE__ */ new Set());
+    files.get(file).add(item.name);
+  }
+  if (!files.size) return;
+  const parts3 = (file) => (typescript_default.sys?.resolvePath(file.fileName) ?? file.fileName).replaceAll("\\", "/").split("/");
+  const name = (part) => typescript_default.sys && !typescript_default.sys.useCaseSensitiveFileNames ? part.toLowerCase() : part;
+  const packaged = (file) => parts3(file).lastIndexOf("node_modules");
+  const own = [entry, ...files.keys()].filter((file) => packaged(file) < 0).map(parts3);
+  let shared = 0;
+  while (own.length && own.every((path) => shared < path.length - 1 && name(path[shared]) === name(own[0][shared]))) shared++;
+  ir.files = [...files].map(([file, names2]) => {
+    const at = packaged(file);
+    const path = at < 0 ? parts3(file).slice(shared) : ["packages", ...parts3(file).slice(at + 1)];
+    path.push(path.pop().replace(/(?:\.d)?\.[cm]?[jt]sx?$/u, ""));
+    return { path: path.join("/"), names: [...names2] };
+  });
+}
+function attachComments(ir, entry) {
+  const files = /* @__PURE__ */ new Map([[entry, /* @__PURE__ */ new Set()]]);
+  const note = (object) => {
+    for (const node of object[SOURCE] ?? []) {
+      const anchor = anchorOf(node);
+      if (!anchor) continue;
+      const file = anchor.getSourceFile();
+      if (!file?.text) continue;
+      if (!files.has(file)) files.set(file, /* @__PURE__ */ new Set());
+      files.get(file).add(anchor);
+    }
+  };
+  const statements = [];
+  const seen = /* @__PURE__ */ new Set();
+  const visit = (value) => {
+    if (!value || typeof value !== "object" || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => {
+        if (item?.[SOURCE]) {
+          note(item);
+          statements.push([value, index]);
+        }
+        visit(item);
+      });
+    } else for (const key of Object.keys(value)) visit(value[key]);
+  };
+  const named3 = [...ir.items, ...ir.records, ...ir.classes];
+  for (const item of named3) {
+    note(item);
+    for (const field of item.fields ?? []) note(field);
+  }
+  for (const item of ir.items) {
+    visit(item.body);
+    visit(item.value);
+  }
+  const places2 = new Map([...files].map(([file, anchors]) => [file, placed(file, anchors)]));
+  const of = (object) => [...new Set((object[SOURCE] ?? []).map(anchorOf).filter(Boolean))].flatMap((anchor) => places2.get(anchor.getSourceFile())?.get(anchor) ?? []);
+  for (const [list, index] of statements) {
+    const lines = of(list[index]).flatMap((comment) => comment.lines);
+    if (lines.length) list[index] = { kind: "comment", lines, of: list[index] };
+  }
+  const docs = [];
+  const first = /* @__PURE__ */ new Map();
+  for (const object of [...ir.records, ...ir.classes, ...ir.items]) {
+    const file = fileOf(object);
+    if (file && file !== entry && !first.has(file)) first.set(file, object);
+  }
+  const header = places2.get(entry).get(entry);
+  if (header) docs.push({ name: "", notes: header.flatMap((comment) => comment.lines), lines: [] });
+  const add = (object, name, field) => {
+    const comments = of(object);
+    const last = comments.findLastIndex((comment) => comment.doc);
+    const notes = comments.filter((_, index) => index !== last).flatMap((comment) => comment.lines);
+    const file = field === void 0 ? fileOf(object) : void 0;
+    if (file && first.get(file) === object) {
+      const opening2 = (places2.get(file)?.get(file) ?? []).flatMap((comment) => comment.lines);
+      if (opening2.length) notes.unshift(...opening2, ...comments.length ? [""] : []);
+    }
+    if (comments.length || notes.length) docs.push({ name, ...field === void 0 ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
+  };
+  for (const item of named3) {
+    add(item, item.name);
+    for (const field of item.fields ?? []) add(field, item.name, field.name);
+  }
+  if (docs.length) ir.docs = docs;
+}
+
+// src/constructors.mjs
+var PURE = /* @__PURE__ */ new Set(["literal", "textliteral", "undefined", "variable"]);
+function mentions(ir, name) {
+  if (ir === name) return 1;
+  if (!ir || typeof ir !== "object") return 0;
+  let count = 0;
+  for (const part of Object.values(ir)) count += mentions(part, name);
+  return count;
+}
+function replaced(ir, swap) {
+  if (!ir || typeof ir !== "object") return ir;
+  const other = swap(ir);
+  if (other) return other;
+  for (const key of Object.keys(ir)) ir[key] = replaced(ir[key], swap);
+  return ir;
+}
+var isConstant = (ir) => ["literal", "textliteral", "undefined"].includes(ir.kind) || ir.kind === "some" && isConstant(ir.value);
+var isPlain = (type) => /^(?:f64|bool|text|class<[^<>]*>)$/u.test(type);
+function onlyRead(ir, name) {
+  let count = 0;
+  replaced(ir, (part) => {
+    if (part.kind === "variable" && part.name === name) count++;
+  });
+  return count === mentions(ir, name);
+}
+var isStore = (statement, name) => statement.kind === "assign" && statement.op === "=" && statement.name === name && !mentions(statement.value, name);
+var FRESH = /* @__PURE__ */ new Set(["arrayliteral", "dictliteral", "mapliteral", "setfrom", "copy", "arraycallback", "arrayslice", "objnew", "recordliteral"]);
+function declareLate(body, name) {
+  let at = body.findIndex((statement) => ["let", "declare"].includes(statement.kind) && statement.name === name);
+  if (at < 0) return;
+  const { type } = body[at];
+  for (; ; ) {
+    const current = body[at];
+    if (current.kind !== "declare" && !PURE.has(current.value.kind)) return;
+    const next = body.findIndex((statement, index) => index > at && mentions(statement, name));
+    if (next < 0 || !isStore(body[next], name)) return;
+    body[next] = sameSource({ kind: "let", name, type, mutable: true, value: body[next].value }, body[next]);
+    joinSource(body[next], current);
+    body.splice(at, 1);
+    at = next - 1;
+  }
+}
+function shortenConstructor(body, fields2, params) {
+  for (const name of fields2) declareLate(body, name);
+  for (let index = 0; index < body.length; index++) {
+    const { kind, name, mutable, value } = body[index];
+    if (kind !== "let" || mutable || fields2.has(name) || name === "this") continue;
+    if (value.kind !== "literal" && !(value.kind === "variable" && params.has(value.name) && value.name !== name)) continue;
+    if (!onlyRead(body.filter((_, other) => other !== index), name)) continue;
+    joinSource(body[index + 1], body[index]);
+    body.splice(index--, 1);
+    replaced(body, (ir) => ir.kind === "variable" && ir.name === name ? { ...value } : void 0);
+  }
+  const madeBy = () => body.findIndex((statement) => statement.kind === "let" && statement.name === "this" && statement.value.kind === "objnew");
+  const made2 = madeBy();
+  if (made2 < 0) return;
+  const object = body[made2].value;
+  const place = (name) => object.fields.findIndex((field) => field.kind === "move" && field.name === name);
+  for (let index = made2 - 1; index >= 0; index--) {
+    const { kind, name, type, value } = body[index];
+    if (kind !== "let" || !fields2.has(name) || place(name) < 0 || mentions(body, name) !== 2) continue;
+    const given = value.kind === "variable" && params.has(value.name) && isPlain(type) && onlyRead(body, value.name);
+    if (!given && !isConstant(value)) continue;
+    object.fields[place(name)] = value;
+    joinSource(body[madeBy()], body[index]);
+    body.splice(index, 1);
+  }
+  for (let index = madeBy() - 1, before = Infinity; index >= 0; index--) {
+    const { kind, name, value } = body[index];
+    const at = kind === "let" && fields2.has(name) ? place(name) : -1;
+    if (at < 0 || mentions(body, name) !== 2 || at > before) break;
+    if (object.fields.slice(0, at).some((field) => field.kind === "move" && mentions(value, field.name))) break;
+    object.fields[at] = value;
+    joinSource(body[index + 1], body[index]);
+    body.splice(index, 1);
+    before = at;
+  }
+  for (const statement of body) {
+    if (statement.kind === "let" && fields2.has(statement.name) && mentions(body, statement.name) === 2 && place(statement.name) >= 0) {
+      statement.mutable = false;
+    }
+  }
+  for (let index = 0; index < body.length; index++) {
+    const statement = body[index];
+    const { kind, name, type, value } = statement;
+    if (kind !== "let" || !fields2.has(name) || isPlain(type) || isConstant(value) || FRESH.has(value.kind)) continue;
+    body.splice(index++, 1, { kind: "declare", name, type }, sameSource({ kind: "assign", name, op: "=", value }, statement));
+  }
+  const last = body.at(-1);
+  if (body.at(-2)?.value === object && last.kind === "return" && last.value.kind === "variable" && last.value.name === "this") {
+    joinSource(last, body.at(-2));
+    last.value = object;
+    body.splice(-2, 1);
+  }
+}
+
+// src/transpile.mjs
 import { dirname as dirname20, resolve as resolve20 } from "node:path";
 import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 
@@ -5461,7 +5759,7 @@ function shuffledParameters(checker, fn) {
     const declaration = symbol?.valueDeclaration;
     return declaration && typescript_default.isParameter(declaration) && declaration.parent === fn ? declaration : void 0;
   };
-  const mentions2 = (node, parameter) => {
+  const mentions3 = (node, parameter) => {
     let hit = false;
     (function visit(child) {
       if (hit) return;
@@ -5474,7 +5772,7 @@ function shuffledParameters(checker, fn) {
     let hit = false;
     (function visit(child) {
       if (hit) return;
-      if (isFunctionLike(child) || typescript_default.isClassLike(child)) hit = mentions2(child, parameter);
+      if (isFunctionLike(child) || typescript_default.isClassLike(child)) hit = mentions3(child, parameter);
       else typescript_default.forEachChild(child, visit);
     })(node);
     return hit;
@@ -5483,7 +5781,7 @@ function shuffledParameters(checker, fn) {
   for (const parameter of fn.parameters) {
     const symbol = checker.getSymbolAtLocation(parameter.name);
     if (!symbol || symbol.declarations?.length !== 1) continue;
-    const index = statements.findIndex((statement2) => mentions2(statement2, parameter));
+    const index = statements.findIndex((statement2) => mentions3(statement2, parameter));
     const statement = statements[index];
     if (!statement || !typescript_default.isIfStatement(statement) || statement.elseStatement) continue;
     const test = strip2(statement.expression);
@@ -5527,7 +5825,7 @@ function shuffledParameters(checker, fn) {
     }
     if (!valid || !written3 || closureMentions(test, parameter)) continue;
     const after = assignments2.slice(assignments2.findIndex((a) => strip2(a.left) === written3) + 1);
-    if (after.some((assignment2) => mentions2(assignment2, parameter))) continue;
+    if (after.some((assignment2) => mentions3(assignment2, parameter))) continue;
     found.set(parameter, { statement, writes: /* @__PURE__ */ new Set([written3]) });
   }
   return found;
@@ -7781,8 +8079,8 @@ function emitNode(node, override) {
 function emitParts(node, override) {
   const source = node.getSourceFile();
   const start = node.getStart(source);
-  const replaced = override(node);
-  if (replaced !== void 0) return [{ text: replaced, origin: start }];
+  const replaced2 = override(node);
+  if (replaced2 !== void 0) return [{ text: replaced2, origin: start }];
   const text2 = source.text;
   const parts3 = [];
   let at = start;
@@ -10337,9 +10635,9 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh: fresh2, 
     for (const item of lowered) lower(item);
     (function visit(node) {
       if (moved.has(node)) return;
-      const replaced = outside(node);
-      if (replaced !== void 0) {
-        if (replaced !== node.getText(file)) edits.get(file).push({ start: node.getStart(file), end: node.end, text: replaced });
+      const replaced2 = outside(node);
+      if (replaced2 !== void 0) {
+        if (replaced2 !== node.getText(file)) edits.get(file).push({ start: node.getStart(file), end: node.end, text: replaced2 });
         return;
       }
       typescript_default.forEachChild(node, visit);
@@ -15344,12 +15642,12 @@ ${indent}` });
           const inner3 = strip2(item.right);
           if (!typescript_default.isBinaryExpression(inner3) || !typescript_default.isAssignmentOperator(inner3.operatorToken.kind) || !typescript_default.isIdentifier(strip2(inner3.left))) continue;
           const local = strip2(inner3.left).text;
-          let mentions2 = false;
+          let mentions3 = false;
           (function scan2(child) {
-            if (typescript_default.isIdentifier(child) && child.text === local) mentions2 = true;
+            if (typescript_default.isIdentifier(child) && child.text === local) mentions3 = true;
             typescript_default.forEachChild(child, scan2);
           })(item.left);
-          if (!mentions2) localChains.push({ outer: item, inner: inner3, local });
+          if (!mentions3) localChains.push({ outer: item, inner: inner3, local });
         }
       }
       if (typescript_default.isExpressionStatement(node) && typescript_default.isBinaryExpression(node.expression) && node.expression.operatorToken.kind === K16.EqualsToken && typescript_default.isIdentifier(node.expression.left)) {
@@ -18399,9 +18697,9 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
     const symbol = type.symbol ?? type.aliasSymbol;
     return symbol && classes.get(symbol);
   };
-  const mentions2 = (type) => {
+  const mentions3 = (type) => {
     if (classOfType(type)) return true;
-    if (type.isUnion() || type.isIntersection()) return type.types.some(mentions2);
+    if (type.isUnion() || type.isIntersection()) return type.types.some(mentions3);
     return false;
   };
   const chainOf = (info) => info.parent ? [...chainOf(info.parent), info] : [info];
@@ -18575,7 +18873,7 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
     };
     const own = valueOf((part) => classOfType(part) === info, `objects of ${name}`);
     if (own) return { kind: "own", value: own };
-    if (parts3.some(mentions2)) fail3(argument, `${name}.${key} of an array mixing objects of ${name} with other values is unsupported`);
+    if (parts3.some(mentions3)) fail3(argument, `${name}.${key} of an array mixing objects of ${name} with other values is unsupported`);
     const promises = valueOf((part) => part.symbol?.name === "Promise" && libraryOnly2(part.symbol) && part.objectFlags & typescript_default.ObjectFlags.Reference, "promises");
     if (promises) return { kind: "promises", value: promises };
     if (parts3.some(thenable)) fail3(argument, `${name}.${key} of an array mixing promises or thenables with other values is unsupported`);
@@ -18621,7 +18919,7 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
           fail3(node, `an object of ${symbol.name}, a class extending Promise, made while the modules load is unsupported (make it in a function)`);
         }
       }
-      if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K20.InstanceOfKeyword && isPromise(node.right) && mentions2(checker.getTypeAtLocation(node.left))) {
+      if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K20.InstanceOfKeyword && isPromise(node.right) && mentions3(checker.getTypeAtLocation(node.left))) {
         if (!classOfType(checker.getTypeAtLocation(node.left))) {
           fail3(node, "instanceof Promise of a value that may be an object of a class extending Promise is unsupported (narrow it first)");
         }
@@ -18686,7 +18984,7 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
             } else if (key === "resolve" && call.arguments[0] && classOfType(checker.getTypeAtLocation(call.arguments[0])) === info) {
               callRewrites.push({ node: call, text: (emit) => emit(call.arguments[0]) });
             } else {
-              if (call.arguments[0] && mentions2(checker.getTypeAtLocation(call.arguments[0]))) {
+              if (call.arguments[0] && mentions3(checker.getTypeAtLocation(call.arguments[0]))) {
                 fail3(call.arguments[0], `${owner.name}.${key} of an object of another class extending Promise is unsupported`);
               }
               const value = promisedText(call, node);
@@ -18697,7 +18995,7 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
         }
         const receiverType = checker.getTypeAtLocation(node.expression);
         const receiver = classOfType(receiverType);
-        if (["then", "catch", "finally"].includes(key) && (receiver || mentions2(receiverType))) {
+        if (["then", "catch", "finally"].includes(key) && (receiver || mentions3(receiverType))) {
           if (!receiver) fail3(node, `${key} of a value that may be an object of a class extending Promise is unsupported (narrow it first)`);
           const call = node.parent;
           if (!typescript_default.isCallExpression(call) || call.expression !== node) {
@@ -27440,9 +27738,9 @@ return ${object.name};`;
     (function visit(node) {
       if (excluded.has(node)) return;
       if (typescript_default.isTypeAliasDeclaration(node) || typescript_default.isImportDeclaration(node) || typescript_default.isExportDeclaration(node)) return;
-      const replaced = rewrite2(file, node);
-      if (replaced !== void 0) {
-        if (replaced !== node.getText(file)) edits.get(file).push({ start: node.getStart(file), end: node.end, text: replaced });
+      const replaced2 = rewrite2(file, node);
+      if (replaced2 !== void 0) {
+        if (replaced2 !== node.getText(file)) edits.get(file).push({ start: node.getStart(file), end: node.end, text: replaced2 });
         return;
       }
       typescript_default.forEachChild(node, visit);
@@ -28506,10 +28804,10 @@ function rewriteClasses(program, entry, host, fail3, originals, instanceHooks = 
     const first = rebuild2(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail3, sources, instanceHooks, classNames) ?? first.program;
   }
-  const replaced = /* @__PURE__ */ new Set();
+  const replaced2 = /* @__PURE__ */ new Set();
   const wrapped2 = /* @__PURE__ */ new Set();
   for (const literal of receivers) {
-    if (typescript_default.findAncestor(literal.parent, (parent) => replaced.has(parent))) continue;
+    if (typescript_default.findAncestor(literal.parent, (parent) => replaced2.has(parent))) continue;
     const result = receiverLiteral(literal, checker, fresh2, spreadSources, methodSources.has(literal), fail3);
     if (!result) continue;
     const list = edits.get(literal.getSourceFile());
@@ -28522,12 +28820,12 @@ function rewriteClasses(program, entry, host, fail3, originals, instanceHooks = 
     list.push({ start: result.start, end: result.start, text: result.declaration });
     if (result.extra) list.push({ start: result.extra.at, end: result.extra.at, text: result.extra.text });
     list.push({ start: literal.getStart(), end: literal.end, text: result.expression });
-    replaced.add(literal);
+    replaced2.add(literal);
     if (result.moduleLevel && originals && originals.get(literal.getSourceFile().fileName) !== literal.getSourceFile().text) {
       fail3(literal, "a module-level stateful thenable literal is unsupported in a module the compiler also rewrites another way");
     }
   }
-  if (replaced.size || thens && forwardingThens(program, files, checker, edits, fail3)) {
+  if (replaced2.size || thens && forwardingThens(program, files, checker, edits, fail3)) {
     const sources = new Map(originals ?? [...files].map((file) => [file.fileName, file.text]));
     for (const [file, list] of edits) {
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
@@ -49268,16 +49566,16 @@ function moduleErrors(program, kind, file, find) {
   const kept = rememberedModules(program)?.(kind);
   if (!kept) return find();
   if (kept.has(file)) {
-    const found2 = kept.get(file).map((error) => placed(error, (name) => program.getSourceFile(name)));
+    const found2 = kept.get(file).map((error) => placed2(error, (name) => program.getSourceFile(name)));
     if (!found2.includes(void 0)) return found2;
   }
   const found = find();
-  kept.set(file, found.map((error) => placed(error, (source) => source.fileName)));
+  kept.set(file, found.map((error) => placed2(error, (source) => source.fileName)));
   return found;
 }
-function placed(error, fileOf2) {
+function placed2(error, fileOf2) {
   const file = error.file && fileOf2(error.file);
-  const related = error.relatedInformation?.map((item) => placed(item, fileOf2));
+  const related = error.relatedInformation?.map((item) => placed2(item, fileOf2));
   if (error.file && !file || related?.includes(void 0)) return void 0;
   return { ...error, file, ...related ? { relatedInformation: related } : {} };
 }
@@ -49767,13 +50065,13 @@ ${text2}` });
     }
     typescript_default.forEachChild(node, visit);
   })(file);
-  const replaced = /* @__PURE__ */ new Map();
+  const replaced2 = /* @__PURE__ */ new Map();
   for (const item of replacements) {
     const key = item.declared;
-    if (!replaced.has(key)) replaced.set(key, []);
-    replaced.get(key).push(item);
+    if (!replaced2.has(key)) replaced2.set(key, []);
+    replaced2.get(key).push(item);
   }
-  for (const [declared4, items] of replaced) {
+  for (const [declared4, items] of replaced2) {
     const [{ info, name, method, found }] = items;
     const parameter = declared4.typeParameters?.length === 1 ? declared4.typeParameters[0] : void 0;
     const first = declared4.parameters[0];
@@ -56218,10 +56516,10 @@ function findEarlyUses({ modules, checker, position: position2 }) {
     const call = typescript_default.isParameter(holder) && holder.parent.parameters[0] === holder && holder.parent.parent;
     return Boolean(call) && typescript_default.isCallExpression(call) && call.arguments[0] === holder.parent && typescript_default.isPropertyAccessExpression(call.expression) && call.expression.name.text === "then" && isImport(typescript_default.skipOuterExpressions(call.expression.expression));
   };
-  const mentions2 = /* @__PURE__ */ new Map();
+  const mentions3 = /* @__PURE__ */ new Map();
   const mentionsOf = (node) => {
-    let list = mentions2.get(node);
-    if (!list) mentions2.set(node, list = mentioned([node]));
+    let list = mentions3.get(node);
+    if (!list) mentions3.set(node, list = mentioned([node]));
     return list;
   };
   const mentioned = (nodes) => {
@@ -63864,7 +64162,7 @@ function createErasedGenerics({ checker, erased: erased2, instantiate, isLibrary
 }
 
 // src/growing-classes.mjs
-function createGrowingClasses({ checker, classOf, mentions: mentions2 }) {
+function createGrowingClasses({ checker, classOf, mentions: mentions3 }) {
   function named3(type, found = [], depth = 0) {
     if (!type || depth > 4) return found;
     if (type.isUnionOrIntersection()) type.types.forEach((part) => named3(part, found, depth + 1));
@@ -63876,7 +64174,7 @@ function createGrowingClasses({ checker, classOf, mentions: mentions2 }) {
     }
     return found;
   }
-  const larger = (type) => mentions2(type) && !(type.isUnion() ? type.types : [type]).every((part) => part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.TypeParameter) || !mentions2(part));
+  const larger = (type) => mentions3(type) && !(type.isUnion() ? type.types : [type]).every((part) => part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.TypeParameter) || !mentions3(part));
   const signatures = /* @__PURE__ */ new Map();
   const signatureClasses = (decl) => {
     if (!signatures.has(decl)) {
@@ -66019,10 +66317,10 @@ function editsOf2(file, checker) {
   }
   if (!inlined.size) return [];
   const edits = [];
-  const replaced = /* @__PURE__ */ new Set();
+  const replaced2 = /* @__PURE__ */ new Set();
   const replace = (node, text2) => {
-    if (replaced.has(node)) return;
-    replaced.add(node);
+    if (replaced2.has(node)) return;
+    replaced2.add(node);
     edits.push({ start: node.getStart(file), end: node.end, text: text2 });
   };
   for (const [symbol, properties2] of inlined) {
@@ -69279,7 +69577,7 @@ var text = (value) => ({ kind: "textliteral", units: Array.from(value, (c) => c.
 var combine = (op, left, right) => op === "**=" ? { kind: "pow", left, right } : binary(op.slice(0, -1), left, right);
 var isStatement = (node) => typescript_default.isExpressionStatement(node.parent);
 var isIncrement = (node) => (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K88.PlusPlusToken || node.operator === K88.MinusMinusToken);
-var mentions = (ir, name) => ir === name || Boolean(ir) && typeof ir === "object" && Object.values(ir).some((part) => mentions(part, name));
+var mentions2 = (ir, name) => ir === name || Boolean(ir) && typeof ir === "object" && Object.values(ir).some((part) => mentions2(part, name));
 function createHoles(ctx) {
   const { checker, stripParens: stripParens3, elementOf: elementOf2, definedOf: definedOf2, nullishOf: nullishOf2, optionalOf: optionalOf3, arrayOf: arrayOf2 } = ctx;
   const fail3 = (node, message) => {
@@ -70478,7 +70776,7 @@ function createHoles(ctx) {
     const slot = fresh2("slot");
     const body = [{ kind: "if", test: { kind: "isundefined", value: variable(slot), negate: false }, yes: [{ kind: "return", value: skip2 }] }];
     const read4 = elementOf2(type) === element ? variable(slot) : { kind: "unwrap", value: variable(slot) };
-    if (callback.element && mentions(callback.body, callback.element)) {
+    if (callback.element && mentions2(callback.body, callback.element)) {
       body.push({ kind: "let", name: callback.element, type: element, mutable: false, value: read4 });
     }
     return { ...callback, element: slot, body: [...body, ...callback.body] };
@@ -70972,203 +71270,6 @@ function createTupleArrays({
     return Boolean(whole && checker.isTupleType(checker.getNonNullableType(whole)) && unionAt(elementOf2(type)));
   };
   return { held, compiled, read: read4, pattern, patternTuple, positions, fixedOnly, check, heldAt, as };
-}
-
-// src/comments.mjs
-var SOURCE = /* @__PURE__ */ Symbol("source");
-var DIRECTIVE = /^(?:eslint|@ts-|prettier-|biome-|istanbul |c8 |v8 |jshint|jslint|tslint|#?(?:end)?region\b|[#@] ?source(?:Mapping)?URL|webpack|@vite-|@__|#__|\/ *<)/u;
-function markSource(ir, node) {
-  if (!ir || !node) return;
-  ir[SOURCE] = ir[SOURCE]?.includes(node) ? ir[SOURCE] : [node, ...ir[SOURCE] ?? []];
-}
-function sameSource(ir, object) {
-  if (object?.[SOURCE]) ir[SOURCE] = object[SOURCE];
-  return ir;
-}
-function anchorOf(node) {
-  let anchor = node;
-  while (anchor.parent && !typescript_default.isStatement(anchor) && !typescript_default.isClassElement(anchor) && !typescript_default.isTypeElement(anchor) && !typescript_default.isParameter(anchor) && !typescript_default.isEnumMember(anchor)) anchor = anchor.parent;
-  return typescript_default.isSourceFile(anchor) || anchor.pos < 0 ? void 0 : anchor;
-}
-function commentsIn(file) {
-  const { text: text2 } = file;
-  const literals2 = [];
-  const visit = (node) => {
-    if (typescript_default.isStringLiteralLike(node) || typescript_default.isTemplateHead(node) || typescript_default.isTemplateMiddleOrTemplateTail(node) || typescript_default.isRegularExpressionLiteral(node) || typescript_default.isJsxText(node)) {
-      if (node.pos >= 0) literals2.push([node.getStart(file), node.end]);
-    }
-    typescript_default.forEachChild(node, visit);
-  };
-  visit(file);
-  literals2.sort((a, b) => a[0] - b[0]);
-  const comments = [];
-  const slash2 = /\/[/*]/gu;
-  let next = 0;
-  for (let match; match = slash2.exec(text2); ) {
-    const start = match.index;
-    while (next < literals2.length && literals2[next][1] <= start) next++;
-    if (next < literals2.length && literals2[next][0] <= start) {
-      slash2.lastIndex = literals2[next][1];
-      continue;
-    }
-    const block2 = text2[start + 1] === "*";
-    const close = block2 ? text2.indexOf("*/", start + 2) : text2.slice(start).search(/[\r\n\u2028\u2029]/u);
-    const end = close < 0 ? text2.length : block2 ? close + 2 : start + close;
-    slash2.lastIndex = end;
-    comments.push({ start, end, doc: block2 && text2[start + 2] === "*" && end - start > 4 });
-  }
-  return comments;
-}
-function linesOf(text2) {
-  if (text2.startsWith("//")) return [text2.slice(2).replace(/^ /u, "").trimEnd()];
-  const lines = text2.replace(/^\/\*[*!]?/u, "").replace(/\*+\/$/u, "").split(/\r\n?|[\n\u2028\u2029]/u);
-  const starred = lines.slice(1).every((line) => /^\s*(?:\*|$)/u.test(line));
-  const bare6 = lines.map((line, index) => starred && index ? line.replace(/^\s*\* ?/u, "") : line);
-  const indents = starred ? [] : bare6.slice(1).filter((line) => line.trim()).map((line) => /^\s*/u.exec(line)[0].length);
-  const indent = indents.length ? Math.min(...indents) : 0;
-  const result = bare6.map((line, index) => (index ? line.slice(indent) : line.trimStart()).trimEnd());
-  while (result.length && !result[0]) result.shift();
-  while (result.length && !result.at(-1)) result.pop();
-  return result;
-}
-function placed2(file, anchors) {
-  const { text: text2 } = file;
-  const found = /* @__PURE__ */ new Map();
-  const sorted = [...anchors].map((node) => ({ node, start: node.getStart(file), end: node.end })).sort((a, b) => a.start - b.start || b.end - a.end);
-  const blank2 = (from, to) => !text2.slice(from, to).trim();
-  const comments = commentsIn(file);
-  const top = opening(file, comments);
-  comments.forEach((comment, index) => {
-    const body = text2.slice(comment.start, comment.end);
-    const lines = linesOf(body);
-    if (!lines.length || DIRECTIVE.test(lines[0].trim())) return;
-    if (index < top) {
-      found.set(file, [...found.get(file) ?? [], { lines, doc: false }]);
-      return;
-    }
-    let after = comment.end;
-    for (let next = index + 1; next < comments.length && blank2(after, comments[next].start); next++) after = comments[next].end;
-    const before = sorted.filter(({ start, end }) => end <= comment.start && start < comment.start).reduce((best, item) => !best || item.end > best.end || item.end === best.end && item.start < best.start ? item : best, void 0);
-    const trailing = before && /^[\t ,;]*$/u.test(text2.slice(before.end, comment.start)) && before;
-    const leading = !trailing && sorted.find(({ start }) => start >= after);
-    const around = sorted.findLast(({ start, end }) => start <= comment.start && comment.end <= end);
-    let from = comment.start;
-    for (let previous = index - 1; previous >= 0 && blank2(comments[previous].end, from); previous--) from = comments[previous].start;
-    const last = before && text2.slice(after).trimStart().startsWith("}") && blank2(before.end, from) && before;
-    const owner = trailing || (leading && blank2(after, leading.start) ? leading : last || around);
-    if (!owner) return;
-    const list = found.get(owner.node) ?? [];
-    if (!list.length) found.set(owner.node, list);
-    list.push({ lines, doc: comment.doc && owner === leading });
-  });
-  return found;
-}
-function opening(file, comments) {
-  const { text: text2 } = file;
-  const from = text2.startsWith("#!") ? text2.indexOf("\n") + 1 : 0;
-  let count = 0;
-  for (const [index, comment] of comments.entries()) {
-    if (text2.slice(index ? comments[index - 1].end : from, comment.start).trim()) break;
-    const rest = text2.slice(comment.end);
-    if (/^[\t ]*\r?\n[\t ]*\r?\n/u.test(rest) || /^\s*(?:import\b|$)/u.test(rest)) count = index + 1;
-  }
-  return count;
-}
-function fileOf(object) {
-  for (const node of object[SOURCE] ?? []) {
-    const file = anchorOf(node)?.getSourceFile();
-    if (file?.text) return file;
-  }
-  return void 0;
-}
-function attachFiles(ir, entry) {
-  const files = /* @__PURE__ */ new Map();
-  for (const item of [...ir.items, ...ir.records, ...ir.classes]) {
-    const file = fileOf(item);
-    if (!file || file === entry) continue;
-    if (!files.has(file)) files.set(file, /* @__PURE__ */ new Set());
-    files.get(file).add(item.name);
-  }
-  if (!files.size) return;
-  const parts3 = (file) => (typescript_default.sys?.resolvePath(file.fileName) ?? file.fileName).replaceAll("\\", "/").split("/");
-  const name = (part) => typescript_default.sys && !typescript_default.sys.useCaseSensitiveFileNames ? part.toLowerCase() : part;
-  const packaged = (file) => parts3(file).lastIndexOf("node_modules");
-  const own = [entry, ...files.keys()].filter((file) => packaged(file) < 0).map(parts3);
-  let shared = 0;
-  while (own.length && own.every((path) => shared < path.length - 1 && name(path[shared]) === name(own[0][shared]))) shared++;
-  ir.files = [...files].map(([file, names2]) => {
-    const at = packaged(file);
-    const path = at < 0 ? parts3(file).slice(shared) : ["packages", ...parts3(file).slice(at + 1)];
-    path.push(path.pop().replace(/(?:\.d)?\.[cm]?[jt]sx?$/u, ""));
-    return { path: path.join("/"), names: [...names2] };
-  });
-}
-function attachComments(ir, entry) {
-  const files = /* @__PURE__ */ new Map([[entry, /* @__PURE__ */ new Set()]]);
-  const note = (object) => {
-    for (const node of object[SOURCE] ?? []) {
-      const anchor = anchorOf(node);
-      if (!anchor) continue;
-      const file = anchor.getSourceFile();
-      if (!file?.text) continue;
-      if (!files.has(file)) files.set(file, /* @__PURE__ */ new Set());
-      files.get(file).add(anchor);
-    }
-  };
-  const statements = [];
-  const seen = /* @__PURE__ */ new Set();
-  const visit = (value) => {
-    if (!value || typeof value !== "object" || seen.has(value)) return;
-    seen.add(value);
-    if (Array.isArray(value)) {
-      value.forEach((item, index) => {
-        if (item?.[SOURCE]) {
-          note(item);
-          statements.push([value, index]);
-        }
-        visit(item);
-      });
-    } else for (const key of Object.keys(value)) visit(value[key]);
-  };
-  const named3 = [...ir.items, ...ir.records, ...ir.classes];
-  for (const item of named3) {
-    note(item);
-    for (const field of item.fields ?? []) note(field);
-  }
-  for (const item of ir.items) {
-    visit(item.body);
-    visit(item.value);
-  }
-  const places2 = new Map([...files].map(([file, anchors]) => [file, placed2(file, anchors)]));
-  const of = (object) => [...new Set((object[SOURCE] ?? []).map(anchorOf).filter(Boolean))].flatMap((anchor) => places2.get(anchor.getSourceFile())?.get(anchor) ?? []);
-  for (const [list, index] of statements) {
-    const lines = of(list[index]).flatMap((comment) => comment.lines);
-    if (lines.length) list[index] = { kind: "comment", lines, of: list[index] };
-  }
-  const docs = [];
-  const first = /* @__PURE__ */ new Map();
-  for (const object of [...ir.records, ...ir.classes, ...ir.items]) {
-    const file = fileOf(object);
-    if (file && file !== entry && !first.has(file)) first.set(file, object);
-  }
-  const header = places2.get(entry).get(entry);
-  if (header) docs.push({ name: "", notes: header.flatMap((comment) => comment.lines), lines: [] });
-  const add = (object, name, field) => {
-    const comments = of(object);
-    const last = comments.findLastIndex((comment) => comment.doc);
-    const notes = comments.filter((_, index) => index !== last).flatMap((comment) => comment.lines);
-    const file = field === void 0 ? fileOf(object) : void 0;
-    if (file && first.get(file) === object) {
-      const opening2 = (places2.get(file)?.get(file) ?? []).flatMap((comment) => comment.lines);
-      if (opening2.length) notes.unshift(...opening2, ...comments.length ? [""] : []);
-    }
-    if (comments.length || notes.length) docs.push({ name, ...field === void 0 ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
-  };
-  for (const item of named3) {
-    add(item, item.name);
-    for (const field of item.fields ?? []) add(field, item.name, field.name);
-  }
-  if (docs.length) ir.docs = docs;
 }
 
 // src/tuple-forms.mjs
@@ -84897,7 +84998,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       return false;
     };
-    const mentions3 = (node) => {
+    const mentions4 = (node) => {
       let found = false;
       (function scan(n) {
         if (found) return;
@@ -84929,7 +85030,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           if (same(left, reference) || same(right, reference)) return positive;
         }
       }
-      return mentions3(node);
+      return mentions4(node);
     };
     const F12 = typescript_default.FlowFlags;
     const seen = /* @__PURE__ */ new Set();
@@ -84951,7 +85052,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       } else if (flow.flags & (F12.TrueCondition | F12.FalseCondition)) {
         if (flow.node && guards(flow.node, Boolean(flow.flags & F12.TrueCondition))) continue;
       } else if (flow.flags & F12.SwitchClause) {
-        if (flow.node?.switchStatement && mentions3(flow.node.switchStatement.expression)) continue;
+        if (flow.node?.switchStatement && mentions4(flow.node.switchStatement.expression)) continue;
       } else if (flow.flags & F12.Start) {
         continue;
       }
@@ -86128,18 +86229,18 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const symbol = checker.getSymbolAtLocation(access.name);
     if (!symbol?.declarations?.every(typescript_default.isPropertyDeclaration)) return false;
     if (dictionaryFieldStability.has(symbol)) return dictionaryFieldStability.get(symbol);
-    let replaced = false;
+    let replaced2 = false;
     function scan(node) {
-      if (replaced) return;
+      if (replaced2) return;
       if (typescript_default.isPropertyAccessExpression(node) && node.name.text === access.name.text && isWriteTarget2(node) && checker.getSymbolAtLocation(node.name) === symbol) {
         const owner = typescript_default.findAncestor(node, typescript_default.isFunctionLike);
-        if (node.expression.kind !== K102.ThisKeyword || !owner || !typescript_default.isConstructorDeclaration(owner)) replaced = true;
+        if (node.expression.kind !== K102.ThisKeyword || !owner || !typescript_default.isConstructorDeclaration(owner)) replaced2 = true;
       }
       typescript_default.forEachChild(node, scan);
     }
     for (const module of modules.keys()) scan(module);
-    dictionaryFieldStability.set(symbol, !replaced);
-    return !replaced;
+    dictionaryFieldStability.set(symbol, !replaced2);
+    return !replaced2;
   }
   function isJsonText(node) {
     node = stripParens3(node);
@@ -89444,6 +89545,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const outer4 = unshared(conditionalTypes.get(node));
         if (elementOf(outer4) && !tupleOf(outer4)) type = outer4;
       }
+      const listed3 = (list) => {
+        const own = unshared(valueType(checker.getTypeAtLocation(list)) ?? "");
+        if (elementOf(own)) return own;
+        const outer4 = typescript_default.isArrayLiteralExpression(list.parent) ? listed3(list.parent) : void 0;
+        const inner3 = outer4 && !tupleOf(outer4) ? unshared(elementOf(outer4)) : "";
+        return elementOf(inner3) ? inner3 : void 0;
+      };
+      if (!elementOf(type)) type = listed3(node) ?? type;
       if (!elementOf(type) && node.elements.length > 0 && !node.elements.some(typescript_default.isOmittedExpression)) {
         const lowered = node.elements.map((item) => typescript_default.isSpreadElement(item) ? { spread: true, node: item, value: readShared(expression(item.expression, locals), item.expression) } : { spread: false, node: item, value: owned(expression(item, locals), item) });
         const elemTypes = new Set(lowered.map((item) => item.spread ? item.value.type === DYN ? DYN : elementOf(item.value.type) : item.value.type));
@@ -89889,9 +89998,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             });
             const named4 = branchOrder(branches, plainName3, property2);
             if ([...current].some(([name2, value2]) => named4.has(name2) && !value2.pure)) settle();
-            const replaced = new Set(node.properties.slice(node.properties.indexOf(property2) + 1).filter((next) => (typescript_default.isPropertyAssignment(next) || typescript_default.isShorthandPropertyAssignment(next)) && !typescript_default.isComputedPropertyName(next.name)).map(plainName3));
+            const replaced2 = new Set(node.properties.slice(node.properties.indexOf(property2) + 1).filter((next) => (typescript_default.isPropertyAssignment(next) || typescript_default.isShorthandPropertyAssignment(next)) && !typescript_default.isComputedPropertyName(next.name)).map(plainName3));
             for (const name2 of named4) {
-              if (replaced.has(name2) && branches.every((branch) => (branch?.properties ?? []).every((candidate) => plainName3(candidate) !== name2 || typescript_default.isShorthandPropertyAssignment(candidate) || typescript_default.isPropertyAssignment(candidate) && isPure(candidate.initializer)))) continue;
+              if (replaced2.has(name2) && branches.every((branch) => (branch?.properties ?? []).every((candidate) => plainName3(candidate) !== name2 || typescript_default.isShorthandPropertyAssignment(candidate) || typescript_default.isPropertyAssignment(candidate) && isPure(candidate.initializer)))) continue;
               const field2 = fieldOf(name2);
               if (!field2) fail2(property2, "property is not part of the record type: " + name2);
               const origins2 = [], flags = [];
@@ -93742,12 +93851,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     (function derive(child, inFunction) {
       if (typescript_default.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol && inFunction) closure2 = true;
       if (typescript_default.isVariableDeclaration(child) && child.initializer && typescript_default.isIdentifier(child.name) && !(moving && stripAssertions(child.initializer) === moving)) {
-        let mentions3 = false;
+        let mentions4 = false;
         (function scan(inner3) {
-          if (typescript_default.isIdentifier(inner3) && checker.getSymbolAtLocation(inner3) === symbol) mentions3 = true;
+          if (typescript_default.isIdentifier(inner3) && checker.getSymbolAtLocation(inner3) === symbol) mentions4 = true;
           else typescript_default.forEachChild(inner3, scan);
         })(child.initializer);
-        if (mentions3) watched.add(checker.getSymbolAtLocation(child.name));
+        if (mentions4) watched.add(checker.getSymbolAtLocation(child.name));
       }
       typescript_default.forEachChild(child, (inner3) => derive(inner3, inFunction || typescript_default.isFunctionLike(inner3)));
     })(currentFunction.body ?? currentFunction, false);
@@ -96700,7 +96809,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (declared5 !== paramType && toFunc(declared5) !== paramType && !compatible && !ownedBytesParam && !sameHandle(declared5, paramType)) {
         fail2(param, `closure parameter has type ${declared5 ?? "unsupported"}, expected ${paramType}`);
       }
-      if (async && shareableKind(paramType) === "typed<u8>" && mentions2(fnNode.body, checker.getSymbolAtLocation(param.name))) {
+      if (async && shareableKind(paramType) === "typed<u8>" && mentions3(fnNode.body, checker.getSymbolAtLocation(param.name))) {
         failShared(param, "typed<u8>", "an async function value cannot keep the bytes its caller lends it");
       }
       const assigned7 = !isCollection(paramType) && !hasFn(paramType) && typescript_default.isBlock(fnNode.body) && parameterAssigned(fnNode.body, checker.getSymbolAtLocation(param.name));
@@ -104253,15 +104362,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const chain = [update];
       for (let next = stripParens3(update.right); typescript_default.isBinaryExpression(next) && next.operatorToken.kind === K102.EqualsToken; next = stripParens3(next.right)) chain.push(next);
       const setter2 = chain.some((link) => typescript_default.isPropertyAccessExpression(stripParens3(link.left)) && !runsNoCode(link.left));
-      const replaced = chain.filter((link) => !keepsReceiver(link.left, update.right, locals, setter2)).map((link) => stripParens3(link.left).expression);
-      if (chain.every((link) => simpleTarget(link.left, locals) || steadyElement(link.left, update.right, locals)) && replaced.every((node) => typescript_default.isIdentifier(stripAssertions(node))) || keyedChain(chain, locals)) {
-        if (replaced.length) {
-          const objects = replaced.map((node) => [node, definedReceiver(expression(node, locals), node)]);
+      const replaced2 = chain.filter((link) => !keepsReceiver(link.left, update.right, locals, setter2)).map((link) => stripParens3(link.left).expression);
+      if (chain.every((link) => simpleTarget(link.left, locals) || steadyElement(link.left, update.right, locals)) && replaced2.every((node) => typescript_default.isIdentifier(stripAssertions(node))) || keyedChain(chain, locals)) {
+        if (replaced2.length) {
+          const objects = replaced2.map((node) => [node, definedReceiver(expression(node, locals), node)]);
           const statements2 = objects.map(([node, object]) => holdReceiver(node, object, locals));
           try {
             statements2.push(...updateIr(update, locals, statement));
           } finally {
-            for (const node of replaced) chainValues.delete(node);
+            for (const node of replaced2) chainValues.delete(node);
           }
           return typescript_default.isExpressionStatement(statement) ? statements2 : [{ kind: "if", test: TRUE, yes: statements2 }];
         }
@@ -104288,7 +104397,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     if (typescript_default.isBinaryExpression(update) && assignment.has(update.operatorToken.kind) && !chainValues.has(update.right) && typescript_default.isExpressionStatement(statement)) {
       const inner3 = stripParens3(update.right);
-      if (typescript_default.isBinaryExpression(inner3) && assignment.has(inner3.operatorToken.kind) && inner3.operatorToken.kind !== K102.EqualsToken && typescript_default.isIdentifier(stripParens3(inner3.left)) && simpleTarget(inner3.left, locals) && runsNoCode(update.left) && runsNoCode(inner3.right) && !assignedIn(checker.getSymbolAtLocation(stripParens3(inner3.left)), inner3.right) && !mentions2(update.left, checker.getSymbolAtLocation(stripParens3(inner3.left)))) {
+      if (typescript_default.isBinaryExpression(inner3) && assignment.has(inner3.operatorToken.kind) && inner3.operatorToken.kind !== K102.EqualsToken && typescript_default.isIdentifier(stripParens3(inner3.left)) && simpleTarget(inner3.left, locals) && runsNoCode(update.left) && runsNoCode(inner3.right) && !assignedIn(checker.getSymbolAtLocation(stripParens3(inner3.left)), inner3.right) && !mentions3(update.left, checker.getSymbolAtLocation(stripParens3(inner3.left)))) {
         const statements = updateIr(inner3, locals, statement);
         chainValues.set(update.right, expression(inner3.left, locals));
         try {
@@ -104538,8 +104647,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const bare6 = stripAssertions(receiver);
     if (bare6.kind === K102.ThisKeyword || bare6.kind === K102.SuperKeyword) return void 0;
     const name = typescript_default.isIdentifier(bare6);
-    const replaced = name && binary2 && assignedIn(checker.getSymbolAtLocation(bare6), update.right);
-    if (plain3 || name && bare6 === stripParens3(receiver) ? !replaced : false) return void 0;
+    const replaced2 = name && binary2 && assignedIn(checker.getSymbolAtLocation(bare6), update.right);
+    if (plain3 || name && bare6 === stripParens3(receiver) ? !replaced2 : false) return void 0;
     const logicalOp = binary2 && !plain3 && !assignment.has(update.operatorToken.kind) && update.operatorToken.kind !== K102.AsteriskAsteriskEqualsToken;
     if (logicalOp && runsNoCode(update.right) && fieldPath(receiver)) return void 0;
     if (!unionMember(access) && memberAt(access, true)?.kind !== "field") return void 0;
@@ -104594,8 +104703,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const local = locals.get(symbol);
     return !(local ? local.cell : symbols.get(targetSymbol(receiver))?.state) || !setter2 && runsNoCode(value);
   }
-  function mentions2(root2, symbol) {
-    return typescript_default.isIdentifier(root2) && checker.getSymbolAtLocation(root2) === symbol || Boolean(typescript_default.forEachChild(root2, (child) => mentions2(child, symbol)));
+  function mentions3(root2, symbol) {
+    return typescript_default.isIdentifier(root2) && checker.getSymbolAtLocation(root2) === symbol || Boolean(typescript_default.forEachChild(root2, (child) => mentions3(child, symbol)));
   }
   function bindLoopElement(name, type, mutable, scope) {
     const borrowed = isCollection(type);
@@ -112449,6 +112558,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       ctorState = void 0;
       currentThis = savedThis;
     }
+    shortenConstructor(body, new Set(fieldLocals.values()), new Set(params.map((param) => param.name)));
     emitFunction(binding.name, params, binding.result, body, Boolean(info.exported));
     markSource(emitted.at(-1), info.ctor);
   }

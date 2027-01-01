@@ -192,7 +192,7 @@ test('each comment stands where it stood', t => {
   has('        // skip "empty" lines: it\'s {odd\n        // nothing here\n        if line.count == 0.0 {');
   has('        // the end of the loop\n        sum += line.count;\n    }');
   has('        // a lot\n        sum -= 1.0;');
-  has('                // twice\n                let twice');
+  has('        // twice\n        let twice');
   has('    // ignored on purpose\n');
   has('/// Holds a number.\n///\n/// A shared handle');
   has('        /// The number.\n        value: f64,');
@@ -214,7 +214,8 @@ test('comments in every kind of body are kept', t => {
 
 test('the generated Rust without comments is the same program', t => {
   const bare = source => source.replace(/^\s*\/\/.*$/gmu, '');
-  const code = text => text.split('\n').filter(line => !/^\s*\/\//u.test(line) && line.trim()).join('\n').replace(/\/\* [^*]* \*\/ ?/gu, '');
+  // (A callback of one expression is a block where a comment stands before that.)
+  const code = text => text.split('\n').filter(line => !/^\s*\/\//u.test(line)).join('\n').replace(/\/\* [^*]* \*\/ ?/gu, '').replace(/[{}\s]/gu, '');
   const [kept, without] = [converted(t, PLACES), converted(t, bare(PLACES))].map(code);
   assert.equal(kept, without);
 });

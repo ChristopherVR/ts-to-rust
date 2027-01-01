@@ -81,7 +81,9 @@ fn before(source: &str, open: usize, code: usize) -> (Side, bool) {
         let negated = last == b'!' && !text[..open - 1].bytes().last().is_some_and(part_of_name);
         let call =
             !negated && (part_of_name(last) || matches!(last, b')' | b']' | b'>' | b'$' | b'!'));
-        let free = matches!(last, b'(' | b'[' | b'{');
+        // (An end of a range takes all there is.)
+        let free =
+            matches!(last, b'(' | b'[' | b'{') || text.ends_with("..") || text.ends_with("..=");
         return (if free { Side::Free } else { Side::Other }, call);
     }
     if part_of_name(last) {
@@ -100,6 +102,15 @@ fn before(source: &str, open: usize, code: usize) -> (Side, bool) {
         .rposition(|byte| byte.is_ascii_whitespace())
         .map_or(0, |at| at + 1);
     let token = &text[start..];
+    // The body of a closure: `|a, b| (a + b)`.
+    if token.strip_suffix('|').is_some_and(|parameters| {
+        parameters
+            .bytes()
+            .last()
+            .is_some_and(|byte| part_of_name(byte) || matches!(byte, b')' | b']' | b'>'))
+    }) {
+        return (Side::Free, false);
+    }
     if let Some(level) = binding(token) {
         // (`|| (a + b)` may be a closure's body.)
         let operand = text[..start].trim_end().bytes().last().is_some_and(|byte| {
@@ -400,7 +411,8 @@ mod tests {
         stays("for i in (0..n).rev() {}");
         stays("(if a { b } else { c }) + d");
         stays("({ a }) + d");
-        stays("let f = |v| (v + 1.0);");
+        becomes("let f = |v| (v + 1.0);", "let f = |v| v + 1.0;");
+        becomes("for i in 0..(a + b) {}", "for i in 0..a + b {}");
         stays("let f = || (v + 1.0);");
         stays("(|v| v + 1.0)(2.0)");
         stays("let x = (-1.0).abs();");

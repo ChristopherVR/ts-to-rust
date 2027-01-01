@@ -21,6 +21,11 @@ export function sameSource(ir, object) {
   return ir;
 }
 
+// Marks `ir` as made of what `object`, which comes before it, is made of too.
+export function joinSource(ir, object) {
+  if (object?.[SOURCE]) ir[SOURCE] = [...new Set([...object[SOURCE], ...ir[SOURCE] ?? []])];
+}
+
 // The statement or declaration a comment for `node` stands before.
 function anchorOf(node) {
   let anchor = node;

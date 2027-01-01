@@ -111,6 +111,126 @@ struct Effects<'a> {
     callback_depth: usize,
     /// Module functions used as values (`FnRef`).
     references: Vec<&'a str>,
+    /// The body does something not known to leave every shared collection as it is (see
+    /// `quiet_functions`), apart from what the functions it calls do.
+    disturbs: bool,
+}
+
+/// The functions that leave every collection objects share as it is, whatever they are given.
+pub(crate) fn quiet_functions(module: &Module) -> HashSet<&str> {
+    let mut calls: HashMap<&str, Vec<&str>> = HashMap::new();
+    for item in &module.items {
+        if let Item::Function {
+            name, params, body, ..
+        } = item
+        {
+            let mut effects = Effects::default();
+            for default in params.iter().filter_map(|param| param.default.as_ref()) {
+                effects.expression(default);
+            }
+            effects.statements(body);
+            if !effects.disturbs {
+                calls.insert(name, effects.calls);
+            }
+        }
+    }
+    loop {
+        let loud: Vec<&str> = calls
+            .iter()
+            .filter(|(_, called)| called.iter().any(|name| !calls.contains_key(name)))
+            .map(|(name, _)| *name)
+            .collect();
+        if loud.is_empty() {
+            return calls.into_keys().collect();
+        }
+        for name in loud {
+            calls.remove(name);
+        }
+    }
+}
+
+/// Whether running `body` leaves every collection objects share as it is, where the functions
+/// `quiet` do.
+pub(crate) fn is_quiet(body: &[Stmt], quiet: &HashSet<&str>) -> bool {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    !effects.disturbs && effects.calls.iter().all(|name| quiet.contains(name))
+}
+
+/// Whether this expression, apart from those in it and the functions it calls, leaves every shared
+/// collection as it is.
+fn leaves_collections(expr: &Expr) -> bool {
+    match expr {
+        Expr::Mutate { target, .. } => owned_target(target),
+        Expr::Literal { .. }
+        | Expr::Variable { .. }
+        | Expr::NonFinite { .. }
+        | Expr::Group { .. }
+        | Expr::Unary { .. }
+        | Expr::Binary { .. }
+        | Expr::Conditional { .. }
+        | Expr::Call { .. }
+        | Expr::Math { .. }
+        | Expr::MathCall { .. }
+        | Expr::Extremum { .. }
+        | Expr::Pow { .. }
+        | Expr::SameValue { .. }
+        | Expr::Truthy { .. }
+        | Expr::TextLiteral { .. }
+        | Expr::TextLength { .. }
+        | Expr::TextCharCodeAt { .. }
+        | Expr::TextCharAt { .. }
+        | Expr::TextCodePointAt { .. }
+        | Expr::TextSlice { .. }
+        | Expr::TextSearch { .. }
+        | Expr::TextConcat { .. }
+        | Expr::TextFromCodes { .. }
+        | Expr::TextOp { .. }
+        | Expr::NumberText { .. }
+        | Expr::NumberFormat { .. }
+        | Expr::NumberTest { .. }
+        | Expr::ByteLength { .. }
+        | Expr::ByteAt { .. }
+        | Expr::ByteFallback { .. }
+        | Expr::TypedAt { .. }
+        | Expr::ArrayLiteral { .. }
+        | Expr::ArrayLength { .. }
+        | Expr::ArrayAt { .. }
+        | Expr::ArraySlice { .. }
+        | Expr::ArrayJoin { .. }
+        | Expr::ArrayConcat { .. }
+        | Expr::ArraySearch { .. }
+        | Expr::ArrayPush { .. }
+        | Expr::ArrayPop { .. }
+        | Expr::IsUndefined { .. }
+        | Expr::Unwrap { .. }
+        | Expr::Undefined { .. }
+        | Expr::Some { .. }
+        | Expr::Nullish { .. }
+        | Expr::Union { .. }
+        | Expr::RecordLiteral { .. }
+        | Expr::Increment { .. }
+        | Expr::AssignValue { .. }
+        | Expr::DictGet { .. }
+        | Expr::DictHas { .. }
+        | Expr::MapGet { .. }
+        | Expr::MapHas { .. }
+        | Expr::MapSize { .. }
+        | Expr::OptionalChain { .. }
+        | Expr::Bind { .. }
+        | Expr::Copy { .. }
+        | Expr::Move { .. }
+        | Expr::Field { .. }
+        | Expr::ObjNew { .. }
+        | Expr::Load { .. }
+        | Expr::InstanceOf { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a change of `target` is one of a field that no other object shares.
+fn owned_target(target: &Target) -> bool {
+    matches!(target, Target::Field { field, .. } if field != "items")
 }
 
 /// How many times a body reads each local as a value, and how many of those reads only take
@@ -400,6 +520,7 @@ impl<'a> Effects<'a> {
         }
         self.data_view |= inner.data_view;
         self.throws |= inner.throws;
+        self.disturbs |= inner.disturbs;
         self.has_try |= inner.has_try;
         if caught {
             self.caught_invoked.extend(inner.invoked);
@@ -412,6 +533,29 @@ impl<'a> Effects<'a> {
 
     fn statements(&mut self, statements: &'a [Stmt]) {
         for statement in statements {
+            self.disturbs |= match statement {
+                Stmt::Store { target, .. } => !owned_target(target),
+                Stmt::Expr { .. }
+                | Stmt::Let { .. }
+                | Stmt::Assign { .. }
+                | Stmt::Return { .. }
+                | Stmt::If { .. }
+                | Stmt::While { .. }
+                | Stmt::For { .. }
+                | Stmt::ForOf { .. }
+                | Stmt::Push { .. }
+                | Stmt::DictSet { .. }
+                | Stmt::ArraySet { .. }
+                | Stmt::Labeled { .. }
+                | Stmt::Break
+                | Stmt::Continue
+                | Stmt::BreakTo { .. }
+                | Stmt::ContinueTo { .. }
+                | Stmt::Declare { .. }
+                | Stmt::Throw { .. }
+                | Stmt::Unreachable { .. } => false,
+                _ => true,
+            };
             match statement {
                 Stmt::Comment { .. } => unreachable!("reading the IR takes comments out"),
                 Stmt::Try {
@@ -690,6 +834,7 @@ impl<'a> Effects<'a> {
     }
 
     fn expression(&mut self, expr: &'a Expr) {
+        self.disturbs |= !leaves_collections(expr);
         match expr {
             Expr::Closure { .. } => self.closure(None, expr),
             Expr::Expect { value, error } => {

@@ -447,12 +447,24 @@ fn arguments(source: &str) -> HashSet<usize> {
     starts
 }
 
+/// The `#[cfg(..)]` of the item that the code at `at` is in, if it has one.
+fn condition(source: &str, at: usize) -> Option<&str> {
+    let mut lines = source[..at].rsplit('\n').skip_while(|line| {
+        line.is_empty() || line.starts_with(|first: char| first.is_whitespace() || first == '}')
+    });
+    lines.next()?;
+    lines
+        .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+        .find(|line| line.starts_with("#[cfg("))
+}
+
 /// `source` with the runtime's types imported by name, other paths without their `self::`, and
 /// whole numbers written `3.0` instead of `3_f64`. What the program calls its own things stays.
 pub(super) fn readable(source: &str) -> String {
     let names = defined(source);
     let arguments = arguments(source);
-    let mut used = Vec::new();
+    // The types, each with the condition of the items that name it where all have the same.
+    let mut used = BTreeMap::<(&str, &str), Option<&str>>::new();
     // Up to where numbers give a `let` its type.
     let mut untyped = 0;
     let mut output = String::with_capacity(source.len());
@@ -483,8 +495,9 @@ pub(super) fn readable(source: &str) -> String {
                 if let Some(known) = known
                     && !import
                 {
-                    if !used.contains(known) {
-                        used.push(*known);
+                    let only = used.entry(*known).or_insert_with(|| condition(source, at));
+                    if only.is_some() && *only != condition(source, at) {
+                        *only = None;
                     }
                     return replace(known.0.len(), known.1);
                 }
@@ -523,16 +536,38 @@ pub(super) fn readable(source: &str) -> String {
             }
             return replace(token.len(), &format!("{digits}.0"));
         }
+        // A whole number beside one whose type is known, or in a variable that says it.
+        if let Some((digits, kind)) = token.split_once('_')
+            && matches!(kind, "i64" | "i32" | "u32" | "usize")
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && !source[..at].ends_with('.')
+            && !source[end..].starts_with('.')
+            && {
+                let before = source[..at].strip_suffix('-').unwrap_or(&source[..at]);
+                second_operand(source, at)
+                    || before.ends_with(" += ")
+                    || before.ends_with(" -= ")
+                    || before
+                        .strip_suffix(" = ")
+                        .and_then(|before| before.strip_suffix(kind))
+                        .is_some_and(|before| before.ends_with(": "))
+                        && source[end..].starts_with(';')
+            }
+        {
+            return replace(token.len(), digits);
+        }
         end
     });
     output.push_str(&source[copied..]);
     if used.is_empty() {
         return output;
     }
-    used.sort_unstable();
     let imports: String = used
         .iter()
-        .map(|(path, _)| format!("use {path};\n"))
+        .map(|((path, _), only)| {
+            let only = only.map_or_else(String::new, |only| format!("{only}\n"));
+            format!("{only}use {path};\n")
+        })
         .collect();
     let at = after_header(&output);
     output.insert_str(at, &format!("\n{imports}"));
@@ -995,6 +1030,13 @@ mod tests {
                 "// head\nstruct Date {} fn f(a: self::__tsr_date::Date, b: self::Date, c: self::LIMIT) {}"
             ),
             "// head\nstruct Date {} fn f(a: __tsr_date::Date, b: Date, c: self::LIMIT) {}"
+        );
+        // A type that only code for one platform names.
+        assert_eq!(
+            readable(
+                "// head\n/// Says.\n#[cfg(unix)]\nfn f() -> self::__tsr_error::Error {\n    g()\n}\nfn g(d: self::__tsr_date::Date) {}\n"
+            ),
+            "// head\n\nuse self::__tsr_date::Date;\n#[cfg(unix)]\nuse self::__tsr_error::Error;\n/// Says.\n#[cfg(unix)]\nfn f() -> Error {\n    g()\n}\nfn g(d: Date) {}\n"
         );
     }
 

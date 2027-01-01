@@ -29,6 +29,11 @@ The code keeps the shape of its source (a dead store, `x !== x`, an `if` that on
 - **Joined text**, a template or a `+` of strings, is `join_text!(first, second, third)`.
 - **Names** are those of the program where they can be. A function `total` of `prices.ts` is `total`, or `prices_total` where something else is called `total` too, and `__tsr_m2_total` if that is taken as well. A name with `__tsr_` is the compiler's. Names every Rust module knows are short (`Vec`, `Option`, `Ok`), and so are the runtime's common types (`Error`, `Date`, `Map`), unless the program has a type of that name.
 - **Numbers** are `3.0`. `3_f64` stands where Rust could not tell the type otherwise.
+- **Fields** of an object are methods of its handle: `item.quantity()` reads one, and `item.set_quantity(2.0)` writes it. Reading gives a copy; for objects and shared arrays that is the same object. A field called what every handle has a method for is `get_text()`. Only the methods the program uses are written. `item.with(|o| o.ref_quantity())` and `with_mut` reach every field, and hold the object's lock while the closure runs: nothing in it may use the same object.
+- **Arrays several variables share** are a `SharedArray1`, with `at(0.0)` (an `Option`), `item(0.0)`, `len()`, `is_empty()` and `push(..)`. The array itself is its field `items`; a shared dictionary, `Map` or `Set` has `entries`.
+- **`map`, `filter`, `some`, `reduce` and the like** are iterator chains. A callback that changes a variable outside it, or that gives arrays with gaps, is a loop.
+- **Loops that count** are `for i in 0..items.len() as i64` where nothing in them changes the array's length or the counter, and `while` loops otherwise.
+- **Constructors** make the object in one expression where the TypeScript gives each field one value. A `field_name` variable holds a field that is changed, or read, before the object is there.
 
 The compiler does not generate a crate or `Cargo.toml`: add the module to a crate of your own.
 

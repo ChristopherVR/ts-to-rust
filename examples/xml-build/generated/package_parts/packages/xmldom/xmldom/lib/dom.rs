@@ -72,6 +72,21 @@ impl Handle<SharedArray3TsrObject> {
     }
 }
 
+impl Handle<SharedArray3TsrObject> {
+    /// The item at `index`, if there is one.
+    pub fn at(&self, index: f64) -> Option<Record> {
+        self.with(|o| __tsr_array_ops::at(o.ref_items().as_slice(), index))
+    }
+
+    pub fn len(&self) -> usize {
+        self.with(|o| o.ref_items().len())
+    }
+
+    pub fn push(&self, item: Record) {
+        self.with_mut(|o| o.mut_items().push(item));
+    }
+}
+
 impl __tsr_object::Object for SharedArray3TsrObject {}
 /// A handle to one array: each clone of it is the same array.
 pub type SharedArray1 = Handle<SharedArray1TsrObject>;
@@ -103,6 +118,21 @@ impl Handle<SharedArray1TsrObject> {
     }
 }
 
+impl Handle<SharedArray1TsrObject> {
+    /// The item at `index`, if there is one.
+    pub fn at(&self, index: f64) -> Option<Option<Option<Vec<u16>>>> {
+        self.with(|o| __tsr_array_ops::at(o.ref_items().as_slice(), index))
+    }
+
+    pub fn len(&self) -> usize {
+        self.with(|o| o.ref_items().len())
+    }
+
+    pub fn push(&self, item: Option<Option<Vec<u16>>>) {
+        self.with_mut(|o| o.mut_items().push(item));
+    }
+}
+
 impl __tsr_object::Object for SharedArray1TsrObject {}
 /// A handle to one dictionary: each clone of it is the same dictionary.
 pub type SharedDict2 = Handle<SharedDict2TsrObject>;
@@ -110,27 +140,27 @@ pub type SharedDict2 = Handle<SharedDict2TsrObject>;
 /// The dictionary a `SharedDict2` shares.
 pub enum SharedDict2TsrObject {
     SharedDict2 {
-        items: Dict<Option<Option<Vec<u16>>>>,
+        entries: Dict<Option<Option<Vec<u16>>>>,
     },
 }
 
 impl SharedDict2TsrObject {
-    pub fn ref_items(&self) -> &Dict<Option<Option<Vec<u16>>>> {
+    pub fn ref_entries(&self) -> &Dict<Option<Option<Vec<u16>>>> {
         match self {
-            Self::SharedDict2 { items, .. } => items,
+            Self::SharedDict2 { entries, .. } => entries,
         }
     }
-    pub fn mut_items(&mut self) -> &mut Dict<Option<Option<Vec<u16>>>> {
+    pub fn mut_entries(&mut self) -> &mut Dict<Option<Option<Vec<u16>>>> {
         match self {
-            Self::SharedDict2 { items, .. } => items,
+            Self::SharedDict2 { entries, .. } => entries,
         }
     }
 }
 
 impl Handle<SharedDict2TsrObject> {
-    /// A new shared dictionary of `items`.
-    pub fn of(items: Dict<Option<Option<Vec<u16>>>>) -> Self {
-        Self::new(SharedDict2TsrObject::SharedDict2 { items })
+    /// A new shared dictionary of `entries`.
+    pub fn of(entries: Dict<Option<Option<Vec<u16>>>>) -> Self {
+        Self::new(SharedDict2TsrObject::SharedDict2 { entries })
     }
 }
 
@@ -140,26 +170,26 @@ pub type SharedDict1 = Handle<SharedDict1TsrObject>;
 
 /// The dictionary a `SharedDict1` shares.
 pub enum SharedDict1TsrObject {
-    SharedDict1 { items: Dict<Option<Node>> },
+    SharedDict1 { entries: Dict<Option<Node>> },
 }
 
 impl SharedDict1TsrObject {
-    pub fn ref_items(&self) -> &Dict<Option<Node>> {
+    pub fn ref_entries(&self) -> &Dict<Option<Node>> {
         match self {
-            Self::SharedDict1 { items, .. } => items,
+            Self::SharedDict1 { entries, .. } => entries,
         }
     }
-    pub fn mut_items(&mut self) -> &mut Dict<Option<Node>> {
+    pub fn mut_entries(&mut self) -> &mut Dict<Option<Node>> {
         match self {
-            Self::SharedDict1 { items, .. } => items,
+            Self::SharedDict1 { entries, .. } => entries,
         }
     }
 }
 
 impl Handle<SharedDict1TsrObject> {
-    /// A new shared dictionary of `items`.
-    pub fn of(items: Dict<Option<Node>>) -> Self {
-        Self::new(SharedDict1TsrObject::SharedDict1 { items })
+    /// A new shared dictionary of `entries`.
+    pub fn of(entries: Dict<Option<Node>>) -> Self {
+        Self::new(SharedDict1TsrObject::SharedDict1 { entries })
     }
 }
 
@@ -173,7 +203,7 @@ impl __tsr_object::Object for SharedDict1TsrObject {
     )]
     fn trace(&self, tracer: &mut __tsr_object::Tracer) {
         match self {
-            Self::SharedDict1 { items: f0, .. } => {
+            Self::SharedDict1 { entries: f0, .. } => {
                 for v0 in f0.each() {
                     if let Some(v1) = v0.as_ref() {
                         v1.trace(tracer);
@@ -216,6 +246,16 @@ impl NodeListTsrObject {
         match self {
             Self::NodeList { tsr_length, .. } => tsr_length,
         }
+    }
+}
+
+impl Handle<NodeListTsrObject> {
+    pub fn tsr_length(&self) -> f64 {
+        self.with(|o| *o.ref_tsr_length())
+    }
+
+    pub fn set_tsr_length(&self, value: f64) {
+        self.with_mut(|o| *o.mut_tsr_length() = value);
     }
 }
 
@@ -305,6 +345,28 @@ impl NamedNodeMapTsrObject {
         match self {
             Self::NamedNodeMap { length, .. } => length,
         }
+    }
+}
+
+impl Handle<NamedNodeMapTsrObject> {
+    pub fn no_ns_index(&self) -> SharedDict1 {
+        self.with(|o| o.ref_no_ns_index().clone())
+    }
+
+    pub fn owner_element(&self) -> Option<Node> {
+        self.with(|o| o.ref_owner_element().clone())
+    }
+
+    pub fn set_owner_element(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_owner_element() = value);
+    }
+
+    pub fn length(&self) -> f64 {
+        self.with(|o| *o.ref_length())
+    }
+
+    pub fn set_length(&self, value: f64) {
+        self.with_mut(|o| *o.mut_length() = value);
     }
 }
 
@@ -2291,6 +2353,204 @@ impl NodeTsrObject {
     }
 }
 
+impl Handle<NodeTsrObject> {
+    pub fn tsr_data(&self) -> Option<Option<Vec<u16>>> {
+        self.with(|o| o.ref_tsr_data().clone())
+    }
+
+    pub fn set_tsr_data(&self, value: Option<Option<Vec<u16>>>) {
+        self.with_mut(|o| *o.mut_tsr_data() = value);
+    }
+
+    pub fn value(&self) -> Option<Option<Vec<u16>>> {
+        self.with(|o| o.ref_value().clone())
+    }
+
+    pub fn set_value(&self, value: Option<Option<Vec<u16>>>) {
+        self.with_mut(|o| *o.mut_value() = value);
+    }
+
+    pub fn node_type(&self) -> Option<f64> {
+        self.with(|o| *o.ref_node_type())
+    }
+
+    pub fn attributes(&self) -> Option<Option<NamedNodeMap>> {
+        self.with(|o| o.ref_attributes().clone())
+    }
+
+    pub fn set_attributes(&self, value: Option<Option<NamedNodeMap>>) {
+        self.with_mut(|o| *o.mut_attributes() = value);
+    }
+
+    pub fn node_name(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_node_name().clone())
+    }
+
+    pub fn inc(&self) -> Option<f64> {
+        self.with(|o| *o.ref_inc())
+    }
+
+    pub fn set_inc(&self, value: Option<f64>) {
+        self.with_mut(|o| *o.mut_inc() = value);
+    }
+
+    pub fn ns_map(&self) -> Option<SharedDict2> {
+        self.with(|o| o.ref_ns_map().clone())
+    }
+
+    pub fn name(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_name().clone())
+    }
+
+    pub fn field_type(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_field_type().clone())
+    }
+
+    pub fn set_field_type(&self, value: Option<Vec<u16>>) {
+        self.with_mut(|o| *o.mut_field_type() = value);
+    }
+
+    pub fn document_element(&self) -> Option<Option<Node>> {
+        self.with(|o| o.ref_document_element().clone())
+    }
+
+    pub fn set_document_element(&self, value: Option<Option<Node>>) {
+        self.with_mut(|o| *o.mut_document_element() = value);
+    }
+
+    pub fn tag_name(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_tag_name().clone())
+    }
+
+    pub fn public_id(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_public_id().clone())
+    }
+
+    pub fn system_id(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_system_id().clone())
+    }
+
+    pub fn internal_subset(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_internal_subset().clone())
+    }
+
+    pub fn target(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_target().clone())
+    }
+
+    pub fn owner_element(&self) -> Option<Option<Node>> {
+        self.with(|o| o.ref_owner_element().clone())
+    }
+
+    pub fn set_owner_element(&self, value: Option<Option<Node>>) {
+        self.with_mut(|o| *o.mut_owner_element() = value);
+    }
+
+    pub fn first_child(&self) -> Option<Node> {
+        self.with(|o| o.ref_first_child().clone())
+    }
+
+    pub fn set_first_child(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_first_child() = value);
+    }
+
+    pub fn last_child(&self) -> Option<Node> {
+        self.with(|o| o.ref_last_child().clone())
+    }
+
+    pub fn set_last_child(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_last_child() = value);
+    }
+
+    pub fn previous_sibling(&self) -> Option<Node> {
+        self.with(|o| o.ref_previous_sibling().clone())
+    }
+
+    pub fn set_previous_sibling(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_previous_sibling() = value);
+    }
+
+    pub fn next_sibling(&self) -> Option<Node> {
+        self.with(|o| o.ref_next_sibling().clone())
+    }
+
+    pub fn set_next_sibling(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_next_sibling() = value);
+    }
+
+    pub fn parent_node(&self) -> Option<Node> {
+        self.with(|o| o.ref_parent_node().clone())
+    }
+
+    pub fn set_parent_node(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_parent_node() = value);
+    }
+
+    pub fn child_nodes(&self) -> Option<NodeList> {
+        self.with(|o| o.ref_child_nodes().clone())
+    }
+
+    pub fn set_child_nodes(&self, value: Option<NodeList>) {
+        self.with_mut(|o| *o.mut_child_nodes() = value);
+    }
+
+    pub fn owner_document(&self) -> Option<Node> {
+        self.with(|o| o.ref_owner_document().clone())
+    }
+
+    pub fn set_owner_document(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_owner_document() = value);
+    }
+
+    pub fn tsr_node_value(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_tsr_node_value().clone())
+    }
+
+    pub fn set_tsr_node_value(&self, value: Option<Vec<u16>>) {
+        self.with_mut(|o| *o.mut_tsr_node_value() = value);
+    }
+
+    pub fn namespace_uri(&self) -> Option<Vec<u16>> {
+        self.with(|o| o.ref_namespace_uri().clone())
+    }
+
+    pub fn prefix(&self) -> Option<Option<Vec<u16>>> {
+        self.with(|o| o.ref_prefix().clone())
+    }
+
+    pub fn local_name(&self) -> Option<Option<Vec<u16>>> {
+        self.with(|o| o.ref_local_name().clone())
+    }
+
+    pub fn content_type(&self) -> Vec<u16> {
+        self.with(|o| o.ref_content_type().clone())
+    }
+
+    pub fn set_implementation(&self, value: Option<DOMImplementation>) {
+        self.with_mut(|o| *o.mut_implementation() = value);
+    }
+
+    pub fn set_doctype(&self, value: Option<Node>) {
+        self.with_mut(|o| *o.mut_doctype() = value);
+    }
+
+    pub fn data(&self) -> Option<Option<Vec<u16>>> {
+        self.with(|o| o.ref_data().clone())
+    }
+
+    pub fn set_data(&self, value: Option<Option<Vec<u16>>>) {
+        self.with_mut(|o| *o.mut_data() = value);
+    }
+
+    pub fn length(&self) -> Option<f64> {
+        self.with(|o| *o.ref_length())
+    }
+
+    pub fn set_length(&self, value: Option<f64>) {
+        self.with_mut(|o| *o.mut_length() = value);
+    }
+}
+
 impl __tsr_object::Object for NodeTsrObject {
     const CYCLIC: bool = true;
 
@@ -2804,17 +3064,11 @@ pub enum XMLSerializerTsrObject {
 
 impl __tsr_object::Object for XMLSerializerTsrObject {}
 pub(super) fn shared_array3_new(items: &[Record]) -> SharedArray3 {
-    let mut field_items: Vec<Record>;
-    field_items = items.to_vec();
-    let this: SharedArray3 = SharedArray3::of(field_items);
-    this
+    SharedArray3::of(items.to_vec())
 }
 
 pub(super) fn shared_array1_new(items: &[Option<Option<Vec<u16>>>]) -> SharedArray1 {
-    let mut field_items: Vec<Option<Option<Vec<u16>>>>;
-    field_items = items.to_vec();
-    let this: SharedArray1 = SharedArray1::of(field_items);
-    this
+    SharedArray1::of(items.to_vec())
 }
 
 pub(super) fn shared_array1_to_string(this: &SharedArray1) -> Vec<u16> {
@@ -2833,17 +3087,11 @@ pub(super) fn shared_array1_to_string(this: &SharedArray1) -> Vec<u16> {
 }
 
 pub(super) fn shared_dict2_new(items: &Dict<Option<Option<Vec<u16>>>>) -> SharedDict2 {
-    let mut field_items: Dict<Option<Option<Vec<u16>>>>;
-    field_items = items.clone();
-    let this: SharedDict2 = SharedDict2::of(field_items);
-    this
+    SharedDict2::of(items.clone())
 }
 
 pub(super) fn shared_dict1_new(items: &Dict<Option<Node>>) -> SharedDict1 {
-    let mut field_items: Dict<Option<Node>>;
-    field_items = items.clone();
-    let this: SharedDict1 = SharedDict1::of(field_items);
-    this
+    SharedDict1::of(items.clone())
 }
 
 pub(super) fn check_symbol(symbol: Option<Symbol>) -> Result<(), Error> {
@@ -2926,23 +3174,18 @@ pub(super) fn validate_and_extract(
 }
 
 pub(super) fn node_list_new() -> NodeList {
-    let mut field_index: Dict<Option<Node>>;
-    let mut field_length: i32;
-    field_index = Dict::<Option<Node>>::from_entries(Vec::new());
-    field_length = 0_i32;
-    let this: NodeList = Handle::new(NodeListTsrObject::NodeList {
-        tsr_index: field_index,
-        tsr_length: f64::from(field_length),
-    });
-    this
+    Handle::new(NodeListTsrObject::NodeList {
+        tsr_index: Dict::<Option<Node>>::from_entries(Vec::new()),
+        tsr_length: 0.0,
+    })
 }
 
 pub(super) fn node_list_get_length(this: &NodeList) -> f64 {
-    this.with(|o| *o.ref_tsr_length())
+    this.tsr_length()
 }
 
 pub(super) fn node_list_set_length(this: &NodeList, value: f64) {
-    this.with_mut(|o| *o.mut_tsr_length() = value);
+    this.set_tsr_length(value);
 }
 
 pub(super) fn node_list_item(this: &NodeList, index: f64) -> Option<Option<Node>> {
@@ -2972,31 +3215,19 @@ pub(super) fn node_list_index_of(this: &NodeList, item: Option<Node>) -> f64 {
 }
 
 pub(super) fn named_node_map_new() -> NamedNodeMap {
-    let mut field_index: Dict<Option<Node>>;
-    let mut field_ns_index: Dict<Option<SharedDict1>>;
-    let mut field_no_ns_index: SharedDict1;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Node> = None;
-    let mut field_length: i32;
-    field_index = Dict::<Option<Node>>::from_entries(Vec::new());
-    field_owner_element.take();
-    field_length = 0_i32;
     // namespaceURI (non-empty string) -> (localName -> Attr)
-    field_ns_index = Dict::<Option<SharedDict1>>::from_entries(Vec::new());
     // localName -> Attr, for the null / empty-string namespace
-    field_no_ns_index = shared_dict1_new(&Dict::<Option<Node>>::from_entries(Vec::new()));
-    let this: NamedNodeMap = Handle::new(NamedNodeMapTsrObject::NamedNodeMap {
-        tsr_index: field_index,
-        ns_index: field_ns_index,
-        no_ns_index: field_no_ns_index,
-        owner_element: field_owner_element,
-        length: f64::from(field_length),
-    });
-    this
+    Handle::new(NamedNodeMapTsrObject::NamedNodeMap {
+        tsr_index: Dict::<Option<Node>>::from_entries(Vec::new()),
+        ns_index: Dict::<Option<SharedDict1>>::from_entries(Vec::new()),
+        no_ns_index: shared_dict1_new(&Dict::<Option<Node>>::from_entries(Vec::new())),
+        owner_element: None,
+        length: 0.0,
+    })
 }
 
 pub(super) fn named_node_map_item(this: &NamedNodeMap, index: f64) -> Option<Option<Node>> {
-    if index >= 0.0 && index < this.with(|o| *o.ref_length()) {
+    if index >= 0.0 && index < this.length() {
         __tsr_object::operand(index, |__tsr_key| {
             this.with(|o| {
                 o.ref_tsr_index()
@@ -3015,17 +3246,15 @@ pub(super) fn named_node_map_get_named_item(
     in_local_name: Vec<u16>,
 ) -> Option<Option<Node>> {
     let mut local_name: Vec<u16> = in_local_name;
-    if this.with(|o| o.ref_owner_element().clone()).is_some()
+    if this.owner_element().is_some()
         && element_u_is_in_html_document_and_namespace(
-            &this
-                .with(|o| o.ref_owner_element().clone())
-                .expect("value is not undefined"),
+            &this.owner_element().expect("value is not undefined"),
         )
     {
         local_name = __tsr_text_ops::change_case(local_name.as_slice(), false);
     }
     let mut i: f64 = 0.0;
-    while i < this.with(|o| *o.ref_length()) {
+    while i < this.length() {
         let attr: Option<Node> = __tsr_object::operand(i, |__tsr_key| {
             this.with(|o| {
                 o.ref_tsr_index()
@@ -3052,7 +3281,7 @@ pub(super) fn named_node_map_set_named_item(
     let el: Option<Option<Node>> = attr
         .as_ref()
         .expect("value is not undefined")
-        .with(|o| o.ref_owner_element().clone());
+        .owner_element();
     if el.as_ref().map(|chain0| chain0.is_some()).unwrap_or(false)
         && !::core::cmp::PartialEq::eq(
             &Some(
@@ -3061,7 +3290,7 @@ pub(super) fn named_node_map_set_named_item(
                     .expect("value is not undefined"),
             )
             .as_ref(),
-            &this.with(|o| o.ref_owner_element().clone()).as_ref(),
+            &this.owner_element().as_ref(),
         )
     {
         return Err(__tsr_error_of(dom_exception_new(
@@ -3079,11 +3308,8 @@ pub(super) fn named_node_map_set_named_item(
         &attr
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_namespace_uri().clone()),
-        &attr
-            .as_ref()
-            .expect("value is not undefined")
-            .with(|o| o.ref_local_name().clone()),
+            .namespace_uri(),
+        &attr.as_ref().expect("value is not undefined").local_name(),
     );
     if ::core::cmp::PartialEq::eq(
         &old_attr.as_ref(),
@@ -3092,7 +3318,7 @@ pub(super) fn named_node_map_set_named_item(
         return Ok(Some(attr.expect("value is not undefined")));
     }
     u_add_named_node(
-        this.with(|o| o.ref_owner_element().clone()),
+        this.owner_element(),
         this,
         attr.as_ref().expect("value is not undefined"),
         old_attr.clone(),
@@ -3102,7 +3328,7 @@ pub(super) fn named_node_map_set_named_item(
 
 pub(super) fn u_find_node_index(list: &NamedNodeMap, node: &Node) -> Option<f64> {
     let mut i: f64 = 0.0;
-    while i < list.with(|o| *o.ref_length()) {
+    while i < list.length() {
         if ::core::cmp::PartialEq::eq(
             &__tsr_object::operand(i, |__tsr_key| {
                 list.with(|o| {
@@ -3130,7 +3356,7 @@ pub(super) fn u_nnm_bucket(
         .as_deref()
         .is_some_and(|text| !text.is_empty())
     {
-        return Some(map.with(|o| o.ref_no_ns_index().clone()));
+        return Some(map.no_ns_index());
     }
     let mut bucket: Option<SharedDict1> = __tsr_object::operand(
         namespace_uri
@@ -3189,7 +3415,7 @@ pub(super) fn u_nnm_index_find(
                 bucket
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| o.ref_items().get(__tsr_key))
+                    .with(|o| o.ref_entries().get(__tsr_key))
             },
         )
         .flatten()
@@ -3205,10 +3431,10 @@ pub(super) fn u_nnm_index_find(
 
 pub(super) fn u_nnm_index_add(map: &NamedNodeMap, attr: &Node) {
     {
-        let __tsr_object = u_nnm_bucket(map, &attr.with(|o| o.ref_namespace_uri().clone()), true)
-            .expect("value is not undefined");
+        let __tsr_object =
+            u_nnm_bucket(map, &attr.namespace_uri(), true).expect("value is not undefined");
         let arg0 = {
-            let byte_optional = attr.with(|o| o.ref_local_name().clone()).map(|chain2| {
+            let byte_optional = attr.local_name().map(|chain2| {
                 let byte_optional = chain2;
                 match byte_optional {
                     Some(byte_value) => byte_value,
@@ -3221,7 +3447,7 @@ pub(super) fn u_nnm_index_add(map: &NamedNodeMap, attr: &Node) {
             }
         };
         let arg1 = Some(attr.clone());
-        __tsr_object.with_mut(|o| o.mut_items().set(arg0, arg1))
+        __tsr_object.with_mut(|o| o.mut_entries().set(arg0, arg1))
     };
 }
 
@@ -3243,7 +3469,7 @@ pub(super) fn u_add_named_node(
         };
     } else {
         {
-            let arg0 = list.with(|o| *o.ref_length());
+            let arg0 = list.length();
             let arg1 = Some(new_attr.clone());
             list.with_mut(|o| {
                 o.mut_tsr_index()
@@ -3251,8 +3477,7 @@ pub(super) fn u_add_named_node(
             })
         };
         list.with_mut(|o| {
-            let __tsr_value = (*o.ref_length()) + 1.0;
-            *o.mut_length() = __tsr_value;
+            *o.mut_length() += 1.0;
         });
     }
     // Keep the membership index in sync with the ordered list. On replacement
@@ -3260,14 +3485,11 @@ pub(super) fn u_add_named_node(
     // its entry; on append it adds a new one.
     u_nnm_index_add(list, new_attr);
     if el.is_some() {
-        {
-            let __tsr_value = Some(Some(el.clone().expect("value is not undefined")));
-            new_attr.with_mut(|o| *o.mut_owner_element() = __tsr_value);
-        }
+        new_attr.set_owner_element(Some(Some(el.clone().expect("value is not undefined"))));
         let doc: Option<Node> = el
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_owner_document().clone());
+            .owner_document();
         if doc.is_some() {
             if old_attr.is_some() {
                 u_on_remove_attribute(
@@ -3287,8 +3509,7 @@ pub(super) fn u_add_named_node(
 }
 
 pub(super) fn dom_implementation_new() -> DOMImplementation {
-    let this: DOMImplementation = Handle::new(DOMImplementationTsrObject::DOMImplementation {});
-    this
+    Handle::new(DOMImplementationTsrObject::DOMImplementation {})
 }
 
 pub(super) fn dom_implementation_create_document(
@@ -3309,27 +3530,18 @@ pub(super) fn dom_implementation_create_document(
             content_type: Some(content_type.clone()),
         }),
     )?;
-    {
-        let __tsr_value = Some(this.clone());
-        doc.with_mut(|o| *o.mut_implementation() = __tsr_value);
-    }
-    {
-        let __tsr_value = Some(node_list_new());
-        doc.with_mut(|o| *o.mut_child_nodes() = __tsr_value);
-    }
-    {
-        let __tsr_value = if !matches!(doctype, Some(Some(_))) {
-            None
-        } else {
-            Some(
-                doctype
-                    .clone()
-                    .expect("value is not undefined")
-                    .expect("value is not undefined"),
-            )
-        };
-        doc.with_mut(|o| *o.mut_doctype() = __tsr_value);
-    }
+    doc.set_implementation(Some(this.clone()));
+    doc.set_child_nodes(Some(node_list_new()));
+    doc.set_doctype(if !matches!(doctype, Some(Some(_))) {
+        None
+    } else {
+        Some(
+            doctype
+                .clone()
+                .expect("value is not undefined")
+                .expect("value is not undefined"),
+        )
+    });
     if doctype
         .as_ref()
         .map(|chain4| chain4.is_some())
@@ -3359,160 +3571,62 @@ pub(super) fn dom_implementation_create_document(
 }
 
 pub(super) fn node_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body.is_none() {
         check_symbol(symbol)?;
     }
-    let this: Node = Handle::new(NodeTsrObject::Node {
-        tsr_data: field_data,
-        value: field_value,
-        node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-    });
-    Ok(this)
+    Ok(Handle::new(NodeTsrObject::Node {
+        tsr_data: None,
+        value: None,
+        node_type: None,
+        attributes: None,
+        node_name: None,
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+    }))
 }
 
 pub(super) fn node_get_data(this: &Node) -> Option<Option<Vec<u16>>> {
-    this.with(|o| o.ref_tsr_data().clone())
+    this.tsr_data()
 }
 
 pub(super) fn node_set_data(this: &Node, value: &Option<Option<Vec<u16>>>) {
-    this.with_mut(|o| *o.mut_tsr_data() = value.clone());
+    this.set_tsr_data(value.clone());
 }
 
 pub(super) fn node_get_node_value(this: &Node) -> Option<Vec<u16>> {
-    this.with(|o| o.ref_tsr_node_value().clone())
+    this.tsr_node_value()
 }
 
 pub(super) fn node_set_node_value(this: &Node, value: &Option<Vec<u16>>) {
-    this.with_mut(|o| *o.mut_tsr_node_value() = value.clone());
+    this.set_tsr_node_value(value.clone());
 }
 
 pub(super) fn node_insert_before(
@@ -3537,28 +3651,25 @@ pub(super) fn node_lookup_prefix(
 ) -> Option<Vec<u16>> {
     let mut el: Option<Node> = Some(this.clone());
     while el.is_some() {
-        let map: Option<SharedDict2> = el
-            .as_ref()
-            .expect("value is not undefined")
-            .with(|o| o.ref_ns_map().clone());
+        let map: Option<SharedDict2> = el.as_ref().expect("value is not undefined").ns_map();
         // console.dir(map)
         if map.is_some() {
             for n in map
                 .as_ref()
                 .expect("value is not undefined")
-                .with(|o| o.ref_items().keys())
+                .with(|o| o.ref_entries().keys())
                 .as_slice()
                 .iter()
             {
                 if map
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| o.ref_items().has(n.as_slice(), false))
+                    .with(|o| o.ref_entries().has(n.as_slice(), false))
                     && has_own_3(map.as_ref().expect("value is not undefined"), n)
                     && map
                         .as_ref()
                         .expect("value is not undefined")
-                        .with(|o| o.ref_items().get(n.as_slice()))
+                        .with(|o| o.ref_entries().get(n.as_slice()))
                         .flatten()
                         .as_ref()
                         .map(|value| value.as_deref())
@@ -3568,11 +3679,7 @@ pub(super) fn node_lookup_prefix(
                 }
             }
         }
-        el = if el
-            .as_ref()
-            .expect("value is not undefined")
-            .with(|o| *o.ref_node_type())
-            == Some(2.0)
+        el = if el.as_ref().expect("value is not undefined").node_type() == Some(2.0)
             && el
                 .as_ref()
                 .expect("value is not undefined")
@@ -3580,11 +3687,9 @@ pub(super) fn node_lookup_prefix(
         {
             el.as_ref()
                 .expect("value is not undefined")
-                .with(|o| o.ref_owner_document().clone())
+                .owner_document()
         } else {
-            el.as_ref()
-                .expect("value is not undefined")
-                .with(|o| o.ref_parent_node().clone())
+            el.as_ref().expect("value is not undefined").parent_node()
         };
     }
     None
@@ -3631,7 +3736,7 @@ pub(super) fn walk_dom(
         context: Some(context.clone()),
         phase: 0.0,
     }];
-    while stack.as_slice().len() as f64 > 0.0 {
+    while !stack.is_empty() {
         let frame: Option<Record10> = stack.pop();
         if frame.as_ref().expect("value is not undefined").phase == 0.0 {
             let child_context: Option<Record4> = callbacks_enter(
@@ -3657,7 +3762,7 @@ pub(super) fn walk_dom(
                 .as_ref()
                 .expect("value is not undefined")
                 .node
-                .with(|o| o.ref_last_child().clone());
+                .last_child();
             // Traverse from lastChild backwards so that pushing onto the stack
             // naturally yields firstChild on top (processed first).
             while child.is_some() {
@@ -3669,7 +3774,7 @@ pub(super) fn walk_dom(
                 child = child
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| o.ref_previous_sibling().clone());
+                    .previous_sibling();
             }
         } else {
             // frame.phase === walkDOM.EXIT
@@ -3687,119 +3792,13 @@ pub(super) fn walk_dom(
 }
 
 pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    let mut field_content_type: Vec<u16>;
-    #[allow(unused_assignments)]
-    let mut field_implementation: Option<DOMImplementation> = None;
-    #[allow(unused_assignments)]
-    let mut field_doctype: Option<Node> = None;
     let symbol_1: Option<Symbol> = None;
     let skip_body_1: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_1.is_none() {
         check_symbol(symbol_1)?;
     }
-    field_implementation.take();
-    field_doctype.take();
-    field_node_name = Some(js!("#document").to_vec());
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(9.0);
-    field_document_element = Some(None);
-    field_inc = Some(1.0);
     check_symbol(Some(symbol))?;
     let opt: Record3 = {
         let byte_optional = options.clone();
@@ -3808,46 +3807,45 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
             None => Record3 { content_type: None },
         }
     };
-    field_content_type = vec![];
     let this: Node = Handle::new(NodeTsrObject::Document {
-        tsr_data: field_data,
-        value: field_value,
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        content_type: field_content_type,
-        implementation: field_implementation,
-        doctype: field_doctype,
+        attributes: None,
+        node_name: Some(js!("#document").to_vec()),
+        inc: Some(1.0),
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: Some(None),
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        content_type: vec![],
+        implementation: None,
+        doctype: None,
     });
     this.with_mut(|o| {
         {
@@ -3874,14 +3872,12 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     // @see {@link DOMImplementation}
     // @readonly
     {
-        let __tsr_value = Some(
-            if is_html_mime_type(&this.with(|o| o.ref_content_type().clone())) {
-                js!("html").to_vec()
-            } else {
-                js!("xml").to_vec()
-            },
-        );
-        this.with_mut(|o| *o.mut_field_type() = __tsr_value);
+        let __tsr_value = Some(if is_html_mime_type(&this.content_type()) {
+            js!("html").to_vec()
+        } else {
+            js!("xml").to_vec()
+        });
+        this.set_field_type(__tsr_value);
     }
     Ok(this)
 }
@@ -3896,14 +3892,14 @@ pub(super) fn document_insert_before(
     }
     // raises
     if new_child.with(|o| {
-        (*o.ref_node_type() == Some(11.0)) && matches!(o, NodeTsrObject::DocumentFragment { .. })
+        *o.ref_node_type() == Some(11.0) && matches!(o, NodeTsrObject::DocumentFragment { .. })
     }) {
-        let mut child: Option<Node> = new_child.with(|o| o.ref_first_child().clone());
+        let mut child: Option<Node> = new_child.first_child();
         while child.is_some() {
             let next: Option<Node> = child
                 .as_ref()
                 .expect("value is not undefined")
-                .with(|o| o.ref_next_sibling().clone());
+                .next_sibling();
             document_insert_before(
                 this,
                 child.as_ref().expect("value is not undefined"),
@@ -3914,22 +3910,15 @@ pub(super) fn document_insert_before(
         return Ok(new_child.clone());
     }
     u_insert_before(this, new_child, ref_child.clone(), ())?;
-    {
-        let __tsr_value = Some(this.clone());
-        new_child.with_mut(|o| *o.mut_owner_document() = __tsr_value);
-    }
+    new_child.set_owner_document(Some(this.clone()));
     if this
-        .with(|o| o.ref_document_element().clone())
+        .document_element()
         .expect("value is not undefined")
         .is_none()
-        && new_child.with(|o| {
-            (*o.ref_node_type() == Some(1.0)) && matches!(o, NodeTsrObject::Element { .. })
-        })
+        && new_child
+            .with(|o| *o.ref_node_type() == Some(1.0) && matches!(o, NodeTsrObject::Element { .. }))
     {
-        {
-            let __tsr_value = Some(Some(new_child.clone()));
-            this.with_mut(|o| *o.mut_document_element() = __tsr_value);
-        }
+        this.set_document_element(Some(Some(new_child.clone())));
     }
     Ok(new_child.clone())
 }
@@ -3942,14 +3931,11 @@ pub(super) fn document_remove_child(this: &Node, old_child: &Node) -> Result<Nod
     if ::core::cmp::PartialEq::eq(
         &Some(removed.clone()).as_ref(),
         &this
-            .with(|o| o.ref_document_element().clone())
+            .document_element()
             .expect("value is not undefined")
             .as_ref(),
     ) {
-        {
-            let __tsr_value = Some(None);
-            this.with_mut(|o| *o.mut_document_element() = __tsr_value);
-        }
+        this.set_document_element(Some(None));
     }
     Ok(removed)
 }
@@ -3962,14 +3948,8 @@ pub(super) fn document_create_text_node(
         unreachable!("createTextNode of the class Document was used on an object of another class")
     }
     let node: Node = text_new(Some(*PDC), None)?;
-    {
-        let __tsr_value = Some(this.clone());
-        node.with_mut(|o| *o.mut_owner_document() = __tsr_value);
-    }
-    {
-        let __tsr_value = Some(node_list_new());
-        node.with_mut(|o| *o.mut_child_nodes() = __tsr_value);
-    }
+    node.set_owner_document(Some(this.clone()));
+    node.set_child_nodes(Some(node_list_new()));
     character_data_append_data(&node, data.clone());
     Ok(node)
 }
@@ -3979,14 +3959,8 @@ pub(super) fn document_create_comment(this: &Node, data: &Vec<u16>) -> Result<No
         unreachable!("createComment of the class Document was used on an object of another class")
     }
     let node: Node = comment_new(*PDC)?;
-    {
-        let __tsr_value = Some(this.clone());
-        node.with_mut(|o| *o.mut_owner_document() = __tsr_value);
-    }
-    {
-        let __tsr_value = Some(node_list_new());
-        node.with_mut(|o| *o.mut_child_nodes() = __tsr_value);
-    }
+    node.set_owner_document(Some(this.clone()));
+    node.set_child_nodes(Some(node_list_new()));
     character_data_append_data(&node, Some(data.clone()));
     Ok(node)
 }
@@ -3998,14 +3972,8 @@ pub(super) fn document_u_create_attribute(this: &Node, name: &Vec<u16>) -> Resul
         )
     }
     let node: Node = attr_new(*PDC)?;
-    {
-        let __tsr_value = Some(this.clone());
-        node.with_mut(|o| *o.mut_owner_document() = __tsr_value);
-    }
-    {
-        let __tsr_value = Some(node_list_new());
-        node.with_mut(|o| *o.mut_child_nodes() = __tsr_value);
-    }
+    node.set_owner_document(Some(this.clone()));
+    node.set_child_nodes(Some(node_list_new()));
     node.with_mut(|o| {
         {
             let __tsr_value = Some(name.clone());
@@ -4038,15 +4006,9 @@ pub(super) fn document_create_element_ns(
     let validated: Tuple3 = validate_and_extract(namespace_uri.clone(), qualified_name)?;
     let node: Node = element_new(*PDC)?;
     let assigned_1: NamedNodeMap = named_node_map_new();
-    {
-        let __tsr_value = Some(Some(assigned_1.clone()));
-        node.with_mut(|o| *o.mut_attributes() = __tsr_value);
-    }
+    node.set_attributes(Some(Some(assigned_1.clone())));
     let attrs: NamedNodeMap = assigned_1.clone();
-    {
-        let __tsr_value = Some(node_list_new());
-        node.with_mut(|o| *o.mut_child_nodes() = __tsr_value);
-    }
+    node.set_child_nodes(Some(node_list_new()));
     node.with_mut(|o| {
         {
             let __tsr_value = Some(this.clone());
@@ -4073,10 +4035,7 @@ pub(super) fn document_create_element_ns(
             *o.mut_local_name() = __tsr_value;
         }
     });
-    {
-        let __tsr_value = Some(node.clone());
-        attrs.with_mut(|o| *o.mut_owner_element() = __tsr_value);
-    }
+    attrs.set_owner_element(Some(node.clone()));
     Ok(node)
 }
 
@@ -4085,13 +4044,11 @@ pub(super) fn u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
         let __tsr_value = Some((*o.ref_inc()).expect("value is not undefined") + 1.0);
         *o.mut_inc() = __tsr_value;
     });
-    let ns: Option<Vec<u16>> = new_attr.with(|o| o.ref_namespace_uri().clone());
+    let ns: Option<Vec<u16>> = new_attr.namespace_uri();
     if ns.as_deref() == Some(NAMESPACE.xmlns.as_slice()) {
         // update namespace
         {
-            let __tsr_object = el
-                .with(|o| o.ref_ns_map().clone())
-                .expect("value is not undefined");
+            let __tsr_object = el.ns_map().expect("value is not undefined");
             let arg0 = {
                 let byte_optional = (if new_attr
                     .with(|o| {
@@ -4101,7 +4058,7 @@ pub(super) fn u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
                     })
                     .unwrap_or(false)
                 {
-                    new_attr.with(|o| o.ref_local_name().clone())
+                    new_attr.local_name()
                 } else {
                     Some(Some(vec![]))
                 })
@@ -4117,8 +4074,8 @@ pub(super) fn u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
                     None => js!("undefined").to_vec(),
                 }
             };
-            let arg1 = new_attr.with(|o| o.ref_value().clone());
-            __tsr_object.with_mut(|o| o.mut_items().set(arg0, arg1))
+            let arg1 = new_attr.value();
+            __tsr_object.with_mut(|o| o.mut_entries().set(arg0, arg1))
         };
     }
 }
@@ -4128,13 +4085,11 @@ pub(super) fn u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _rem
         let __tsr_value = Some((*o.ref_inc()).expect("value is not undefined") + 1.0);
         *o.mut_inc() = __tsr_value;
     });
-    let ns: Option<Vec<u16>> = new_attr.with(|o| o.ref_namespace_uri().clone());
+    let ns: Option<Vec<u16>> = new_attr.namespace_uri();
     if ns.as_deref() == Some(NAMESPACE.xmlns.as_slice()) {
         // update namespace
         {
-            let __tsr_object = el
-                .with(|o| o.ref_ns_map().clone())
-                .expect("value is not undefined");
+            let __tsr_object = el.ns_map().expect("value is not undefined");
             let arg0 = {
                 let byte_optional = (if new_attr
                     .with(|o| {
@@ -4144,7 +4099,7 @@ pub(super) fn u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _rem
                     })
                     .unwrap_or(false)
                 {
-                    new_attr.with(|o| o.ref_local_name().clone())
+                    new_attr.local_name()
                 } else {
                     Some(Some(vec![]))
                 })
@@ -4160,7 +4115,7 @@ pub(super) fn u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _rem
                     None => js!("undefined").to_vec(),
                 }
             };
-            __tsr_object.with_mut(|o| o.mut_items().remove(arg0.as_slice()))
+            __tsr_object.with_mut(|o| o.mut_entries().remove(arg0.as_slice()))
         };
     }
 }
@@ -4170,28 +4125,28 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
         && doc
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| *o.ref_inc())
+            .inc()
             .is_some_and(__tsr_int_ops::truthy)
     {
         {
             let __tsr_value = Some(
                 doc.as_ref()
                     .expect("value is not undefined")
-                    .with(|o| *o.ref_inc())
+                    .inc()
                     .expect("value is not undefined")
                     + 1.0,
             );
             doc.as_ref()
                 .expect("value is not undefined")
-                .with_mut(|o| *o.mut_inc() = __tsr_value);
+                .set_inc(__tsr_value);
         }
-        let child_nodes: Option<NodeList> = parent.with(|o| o.ref_child_nodes().clone());
+        let child_nodes: Option<NodeList> = parent.child_nodes();
         // assumes nextSibling and previousSibling were already configured upfront
         if new_child.is_some()
             && !new_child
                 .as_ref()
                 .expect("value is not undefined")
-                .with(|o| o.ref_next_sibling().clone())
+                .next_sibling()
                 .is_some()
         {
             // if an item has been appended, we only need to update the last index and the length
@@ -4215,7 +4170,7 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
         } else {
             // otherwise we need to reindex all items,
             // which can take a while when processing nodes with a lot of children
-            let mut child: Option<Node> = parent.with(|o| o.ref_first_child().clone());
+            let mut child: Option<Node> = parent.first_child();
             let mut i: f64 = 0.0;
             while child.is_some() {
                 {
@@ -4232,7 +4187,7 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
                 child = child
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| o.ref_next_sibling().clone());
+                    .next_sibling();
             }
             node_list_set_length(child_nodes.as_ref().expect("value is not undefined"), i);
             {
@@ -4251,7 +4206,7 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
 pub(super) fn u_remove_child(parent_node: &Node, child: &Node) -> Result<Node, Error> {
     if !::core::cmp::PartialEq::eq(
         &Some(parent_node.clone()).as_ref(),
-        &child.with(|o| o.ref_parent_node().clone()).as_ref(),
+        &child.parent_node().as_ref(),
     ) {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::Number(
@@ -4260,29 +4215,25 @@ pub(super) fn u_remove_child(parent_node: &Node, child: &Node) -> Result<Node, E
             &Some(js!("child's parent is not parent").to_vec()),
         )));
     }
-    let old_previous_sibling: Option<Node> = child.with(|o| o.ref_previous_sibling().clone());
-    let old_next_sibling: Option<Node> = child.with(|o| o.ref_next_sibling().clone());
+    let old_previous_sibling: Option<Node> = child.previous_sibling();
+    let old_next_sibling: Option<Node> = child.next_sibling();
     if old_previous_sibling.is_some() {
         old_previous_sibling
             .as_ref()
             .expect("value is not undefined")
-            .with_mut(|o| *o.mut_next_sibling() = old_next_sibling.clone());
+            .set_next_sibling(old_next_sibling.clone());
     } else {
-        parent_node.with_mut(|o| *o.mut_first_child() = old_next_sibling.clone());
+        parent_node.set_first_child(old_next_sibling.clone());
     }
     if old_next_sibling.is_some() {
         old_next_sibling
             .as_ref()
             .expect("value is not undefined")
-            .with_mut(|o| *o.mut_previous_sibling() = old_previous_sibling.clone());
+            .set_previous_sibling(old_previous_sibling.clone());
     } else {
-        parent_node.with_mut(|o| *o.mut_last_child() = old_previous_sibling.clone());
+        parent_node.set_last_child(old_previous_sibling.clone());
     }
-    u_on_update_child(
-        parent_node.with(|o| o.ref_owner_document().clone()),
-        parent_node,
-        None,
-    );
+    u_on_update_child(parent_node.owner_document(), parent_node, None);
     child.with_mut(|o| {
         *o.mut_parent_node() = None;
         *o.mut_previous_sibling() = None;
@@ -4293,10 +4244,10 @@ pub(super) fn u_remove_child(parent_node: &Node, child: &Node) -> Result<Node, E
 
 pub(super) fn has_valid_parent_node_type(node: &Node) -> bool {
     node.with(|o| {
-        ((*o.ref_node_type() == Some(NODE_DOCUMENT_NODE)
+        (*o.ref_node_type() == Some(NODE_DOCUMENT_NODE)
             && matches!(o, NodeTsrObject::Document { .. }))
             || (*o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE)
-                && matches!(o, NodeTsrObject::DocumentFragment { .. })))
+                && matches!(o, NodeTsrObject::DocumentFragment { .. }))
             || (*o.ref_node_type() == Some(NODE_ELEMENT_NODE)
                 && matches!(o, NodeTsrObject::Element { .. }))
     })
@@ -4304,7 +4255,7 @@ pub(super) fn has_valid_parent_node_type(node: &Node) -> bool {
 
 pub(super) fn has_insertable_node_type(node: &Node) -> bool {
     node.with(|o| {
-        ((*o.ref_node_type() == Some(NODE_CDATA_SECTION_NODE)
+        (*o.ref_node_type() == Some(NODE_CDATA_SECTION_NODE)
             && matches!(o, NodeTsrObject::CDATASection { .. }))
             || (*o.ref_node_type() == Some(NODE_COMMENT_NODE)
                 && matches!(o, NodeTsrObject::Comment { .. }))
@@ -4315,7 +4266,7 @@ pub(super) fn has_insertable_node_type(node: &Node) -> bool {
             || (*o.ref_node_type() == Some(NODE_ELEMENT_NODE)
                 && matches!(o, NodeTsrObject::Element { .. }))
             || (*o.ref_node_type() == Some(NODE_PROCESSING_INSTRUCTION_NODE)
-                && matches!(o, NodeTsrObject::ProcessingInstruction { .. })))
+                && matches!(o, NodeTsrObject::ProcessingInstruction { .. }))
             || (*o.ref_node_type() == Some(NODE_TEXT_NODE)
                 && matches!(
                     o,
@@ -4327,9 +4278,7 @@ pub(super) fn has_insertable_node_type(node: &Node) -> bool {
 pub(super) fn is_doc_type_node(node: Option<Node>) -> Option<bool> {
     if node.is_some() {
         Some(
-            node.as_ref()
-                .expect("value is not undefined")
-                .with(|o| *o.ref_node_type())
+            node.as_ref().expect("value is not undefined").node_type()
                 == Some(NODE_DOCUMENT_TYPE_NODE)
                 && node
                     .as_ref()
@@ -4352,7 +4301,7 @@ pub(super) fn is_doc_type_node_2(node: Option<Option<Node>>) -> Option<Option<bo
                 .expect("value is not undefined")
                 .as_ref()
                 .expect("value is not undefined")
-                .with(|o| *o.ref_node_type())
+                .node_type()
                 == Some(NODE_DOCUMENT_TYPE_NODE)
                 && node
                     .as_ref()
@@ -4371,10 +4320,7 @@ pub(super) fn is_doc_type_node_2(node: Option<Option<Node>>) -> Option<Option<bo
 pub(super) fn is_element_node(node: Option<Node>) -> Option<bool> {
     if node.is_some() {
         Some(
-            node.as_ref()
-                .expect("value is not undefined")
-                .with(|o| *o.ref_node_type())
-                == Some(NODE_ELEMENT_NODE)
+            node.as_ref().expect("value is not undefined").node_type() == Some(NODE_ELEMENT_NODE)
                 && node
                     .as_ref()
                     .expect("value is not undefined")
@@ -4387,18 +4333,14 @@ pub(super) fn is_element_node(node: Option<Node>) -> Option<bool> {
 
 pub(super) fn is_element_node_2(node: &Node) -> bool {
     node.with(|o| {
-        (*o.ref_node_type() == Some(NODE_ELEMENT_NODE))
-            && matches!(o, NodeTsrObject::Element { .. })
+        *o.ref_node_type() == Some(NODE_ELEMENT_NODE) && matches!(o, NodeTsrObject::Element { .. })
     })
 }
 
 pub(super) fn is_text_node(node: Option<Node>) -> Option<bool> {
     if node.is_some() {
         Some(
-            node.as_ref()
-                .expect("value is not undefined")
-                .with(|o| *o.ref_node_type())
-                == Some(NODE_TEXT_NODE)
+            node.as_ref().expect("value is not undefined").node_type() == Some(NODE_TEXT_NODE)
                 && node.as_ref().expect("value is not undefined").with(|o| {
                     matches!(
                         o,
@@ -4412,9 +4354,8 @@ pub(super) fn is_text_node(node: Option<Node>) -> Option<bool> {
 }
 
 pub(super) fn is_element_insertion_possible(doc: &Node, child: Option<Option<Node>>) -> bool {
-    let parent_child_nodes: NodeList = if doc.with(|o| o.ref_child_nodes().clone()).is_some() {
-        doc.with(|o| o.ref_child_nodes().clone())
-            .expect("value is not undefined")
+    let parent_child_nodes: NodeList = if doc.child_nodes().is_some() {
+        doc.child_nodes().expect("value is not undefined")
     } else {
         node_list_new()
     };
@@ -4465,9 +4406,7 @@ pub(super) fn assert_pre_insertion_validity1to5(
                 DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
             )),
             &Some(join_text!(js!("Unexpected parent node type "), {
-                let byte_optional = parent
-                    .with(|o| *o.ref_node_type())
-                    .map(__tsr_int_ops::number_text);
+                let byte_optional = parent.node_type().map(__tsr_int_ops::number_text);
                 match byte_optional {
                     Some(byte_value) => byte_value,
                     None => js!("undefined").to_vec(),
@@ -4483,7 +4422,7 @@ pub(super) fn assert_pre_insertion_validity1to5(
             &child
                 .as_ref()
                 .expect("value is not undefined")
-                .with(|o| o.ref_parent_node().clone())
+                .parent_node()
                 .as_ref(),
             &Some(parent.clone()).as_ref(),
         )
@@ -4505,10 +4444,7 @@ pub(super) fn assert_pre_insertion_validity1to5(
             .map(|chain15| chain15 == Some(true))
             .unwrap_or(false)
             && node.with(|o| matches!(o, NodeTsrObject::DocumentType { .. }))
-            && (parent
-                .with(|o| *o.ref_node_type())
-                .expect("value is not undefined")
-                != NODE_DOCUMENT_NODE
+            && (parent.node_type().expect("value is not undefined") != NODE_DOCUMENT_NODE
                 || !parent.with(|o| matches!(o, NodeTsrObject::Document { .. }))))
     {
         return Err(__tsr_error_of(dom_exception_new(
@@ -4518,20 +4454,14 @@ pub(super) fn assert_pre_insertion_validity1to5(
             &Some(join_text!(
                 js!("Unexpected node type "),
                 {
-                    let byte_optional = node
-                        .with(|o| *o.ref_node_type())
-                        .map(__tsr_int_ops::number_text);
+                    let byte_optional = node.node_type().map(__tsr_int_ops::number_text);
                     match byte_optional {
                         Some(byte_value) => byte_value,
                         None => js!("undefined").to_vec(),
                     }
                 },
                 js!(" for parent node type "),
-                __tsr_int_ops::number_text(
-                    parent
-                        .with(|o| *o.ref_node_type())
-                        .expect("value is not undefined")
-                )
+                __tsr_int_ops::number_text(parent.node_type().expect("value is not undefined"))
             )),
         )));
     }
@@ -4543,29 +4473,25 @@ pub(super) fn assert_pre_insertion_validity_in_document(
     node: &Node,
     child: Option<Option<Node>>,
 ) -> Result<Option<Node>, Error> {
-    let parent_child_nodes: NodeList = if parent.with(|o| o.ref_child_nodes().clone()).is_some() {
-        parent
-            .with(|o| o.ref_child_nodes().clone())
-            .expect("value is not undefined")
+    let parent_child_nodes: NodeList = if parent.child_nodes().is_some() {
+        parent.child_nodes().expect("value is not undefined")
     } else {
         node_list_new()
     };
-    let node_child_nodes: NodeList = if node.with(|o| o.ref_child_nodes().clone()).is_some() {
-        node.with(|o| o.ref_child_nodes().clone())
-            .expect("value is not undefined")
+    let node_child_nodes: NodeList = if node.child_nodes().is_some() {
+        node.child_nodes().expect("value is not undefined")
     } else {
         node_list_new()
     };
     // DocumentFragment
     if node.with(|o| {
-        (*o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE))
+        *o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE)
             && matches!(o, NodeTsrObject::DocumentFragment { .. })
     }) {
         let node_child_elements: Vec<Option<Node>> =
             node_list_filter(&node_child_nodes, &mut is_element_node);
         // If node has more than one element child or has a Text node child.
-        if node_child_elements.as_slice().len() as f64 > 1.0
-            || find(&node_child_nodes, &mut is_text_node, ()).is_some()
+        if node_child_elements.len() > 1 || find(&node_child_nodes, &mut is_text_node, ()).is_some()
         {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
@@ -4576,9 +4502,7 @@ pub(super) fn assert_pre_insertion_validity_in_document(
         }
         // Otherwise, if `node` has one element child and either `parent` has an element child,
         // `child` is a doctype, or `child` is non-null and a doctype is following `child`.
-        if node_child_elements.as_slice().len() as f64 == 1.0
-            && !is_element_insertion_possible(parent, child.clone())
-        {
+        if node_child_elements.len() == 1 && !is_element_insertion_possible(parent, child.clone()) {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
                     DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
@@ -4672,24 +4596,24 @@ pub(super) fn u_insert_before(
     // If parent is a document, and any of the statements below, switched on the interface node implements,
     // are true, then throw a "HierarchyRequestError" DOMException.
     if parent.with(|o| {
-        (*o.ref_node_type() == Some(NODE_DOCUMENT_NODE))
+        *o.ref_node_type() == Some(NODE_DOCUMENT_NODE)
             && matches!(o, NodeTsrObject::Document { .. })
     }) {
         assert_pre_insertion_validity_in_document(parent, node, Some(child.clone()))?;
     }
-    let cp: Option<Node> = node.with(|o| o.ref_parent_node().clone());
+    let cp: Option<Node> = node.parent_node();
     if cp.is_some() {
         // remove and update
         node_remove_child_dyn(cp.as_ref().expect("value is not undefined"), node)?;
     }
     if node.with(|o| {
-        (*o.ref_node_type() == Some(11.0)) && matches!(o, NodeTsrObject::DocumentFragment { .. })
+        *o.ref_node_type() == Some(11.0) && matches!(o, NodeTsrObject::DocumentFragment { .. })
     }) {
-        new_first = node.with(|o| o.ref_first_child().clone());
+        new_first = node.first_child();
         if new_first.is_none() {
             return Ok(node.clone());
         }
-        new_last = node.with(|o| o.ref_last_child().clone());
+        new_last = node.last_child();
     } else {
         new_last = Some(node.clone());
         new_first = Some(new_last.clone().expect("value is not undefined"));
@@ -4698,43 +4622,37 @@ pub(super) fn u_insert_before(
         child
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_previous_sibling().clone())
+            .previous_sibling()
     } else {
-        parent.with(|o| o.ref_last_child().clone())
+        parent.last_child()
     };
     new_first
         .as_ref()
         .expect("value is not undefined")
-        .with_mut(|o| *o.mut_previous_sibling() = pre.clone());
+        .set_previous_sibling(pre.clone());
     new_last
         .as_ref()
         .expect("value is not undefined")
-        .with_mut(|o| *o.mut_next_sibling() = child.clone());
+        .set_next_sibling(child.clone());
     if pre.is_some() {
         {
             let __tsr_value = Some(new_first.clone().expect("value is not undefined"));
             pre.as_ref()
                 .expect("value is not undefined")
-                .with_mut(|o| *o.mut_next_sibling() = __tsr_value);
+                .set_next_sibling(__tsr_value);
         }
     } else {
-        {
-            let __tsr_value = Some(new_first.clone().expect("value is not undefined"));
-            parent.with_mut(|o| *o.mut_first_child() = __tsr_value);
-        }
+        parent.set_first_child(Some(new_first.clone().expect("value is not undefined")));
     }
     if child.is_none() {
-        {
-            let __tsr_value = Some(new_last.clone().expect("value is not undefined"));
-            parent.with_mut(|o| *o.mut_last_child() = __tsr_value);
-        }
+        parent.set_last_child(Some(new_last.clone().expect("value is not undefined")));
     } else {
         {
             let __tsr_value = Some(new_last.clone().expect("value is not undefined"));
             child
                 .as_ref()
                 .expect("value is not undefined")
-                .with_mut(|o| *o.mut_previous_sibling() = __tsr_value);
+                .set_previous_sibling(__tsr_value);
         }
     }
     {
@@ -4745,7 +4663,7 @@ pub(super) fn u_insert_before(
                 new_first
                     .as_ref()
                     .expect("value is not undefined")
-                    .with_mut(|o| *o.mut_parent_node() = __tsr_value);
+                    .set_parent_node(__tsr_value);
             }
             again_3 = !Handle::same(
                 new_first.as_ref().expect("value is not undefined"),
@@ -4755,22 +4673,18 @@ pub(super) fn u_insert_before(
                 new_first = new_first
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| o.ref_next_sibling().clone());
+                    .next_sibling();
                 again_3 = new_first.is_some();
             }
         }
     }
     u_on_update_child(
-        Some(
-            parent
-                .with(|o| o.ref_owner_document().clone())
-                .unwrap_or(parent.clone()),
-        ),
+        Some(parent.owner_document().unwrap_or(parent.clone())),
         parent,
         Some(node.clone()),
     );
     if node.with(|o| {
-        (*o.ref_node_type() == Some(11.0)) && matches!(o, NodeTsrObject::DocumentFragment { .. })
+        *o.ref_node_type() == Some(11.0) && matches!(o, NodeTsrObject::DocumentFragment { .. })
     }) {
         node.with_mut(|o| {
             *o.mut_last_child() = None;
@@ -4781,152 +4695,53 @@ pub(super) fn u_insert_before(
 }
 
 pub(super) fn element_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
     let symbol_2: Option<Symbol> = None;
     let skip_body_2: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_2.is_none() {
         check_symbol(symbol_2)?;
     }
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(1.0);
-    field_attributes = Some(None);
     check_symbol(Some(symbol))?;
-    field_ns_map = Some(shared_dict2_new(
-        &Dict::<Option<Option<Vec<u16>>>>::from_entries(Vec::new()),
-    ));
-    let this: Node = Handle::new(NodeTsrObject::Element {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::Element {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-    });
-    Ok(this)
+        attributes: Some(None),
+        node_name: None,
+        inc: None,
+        ns_map: Some(shared_dict2_new(
+            &Dict::<Option<Option<Vec<u16>>>>::from_entries(Vec::new()),
+        )),
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+    }))
 }
 
 pub(super) fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
@@ -4936,10 +4751,8 @@ pub(super) fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
         )
     }
     ({
-        let __tsr_object = this
-            .with(|o| o.ref_owner_document().clone())
-            .expect("value is not undefined");
-        __tsr_object.with(|o| o.ref_field_type().clone())
+        let __tsr_object = this.owner_document().expect("value is not undefined");
+        __tsr_object.field_type()
     }
     .expect("value is not undefined"))
     .as_slice()
@@ -4957,7 +4770,7 @@ pub(super) fn element_get_attribute_node(this: &Node, in_name: Vec<u16>) -> Opti
     }
     named_node_map_get_named_item(
         &this
-            .with(|o| o.ref_attributes().clone())
+            .attributes()
             .expect("value is not undefined")
             .expect("value is not undefined"),
         name,
@@ -4996,13 +4809,11 @@ pub(super) fn element_set_attribute(
                 .expect("value is not undefined")
                 .as_ref()
                 .expect("value is not undefined")
-                .with_mut(|o| *o.mut_value() = __tsr_value);
+                .set_value(__tsr_value);
         }
     } else {
         attr = Some(Some(document_u_create_attribute(
-            &this
-                .with(|o| o.ref_owner_document().clone())
-                .expect("value is not undefined"),
+            &this.owner_document().expect("value is not undefined"),
             &name,
         )?));
         let assigned_5: Vec<u16> = join_text!(vec![], value);
@@ -5019,7 +4830,7 @@ pub(super) fn element_set_attribute(
                 .expect("value is not undefined")
                 .as_ref()
                 .expect("value is not undefined")
-                .with_mut(|o| *o.mut_value() = __tsr_value);
+                .set_value(__tsr_value);
         }
         element_set_attribute_node(
             this,
@@ -5042,7 +4853,7 @@ pub(super) fn element_set_attribute_node(
     }
     named_node_map_set_named_item(
         &this
-            .with(|o| o.ref_attributes().clone())
+            .attributes()
             .expect("value is not undefined")
             .expect("value is not undefined"),
         new_attr,
@@ -5050,312 +4861,108 @@ pub(super) fn element_set_attribute_node(
 }
 
 pub(super) fn attr_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    #[allow(unused_assignments)]
-    let mut field_specified: Option<bool> = None;
     let symbol_3: Option<Symbol> = None;
     let skip_body_3: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
+    #[allow(unused_assignments)]
+    let mut field_prefix: Option<Option<Vec<u16>>> = Some(None);
     if skip_body_3.is_none() {
         check_symbol(symbol_3)?;
     }
-    field_specified.take();
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(2.0);
     check_symbol(Some(symbol))?;
-    field_namespace_uri.take();
     field_prefix = Some(None);
-    field_owner_element = Some(None);
-    let this: Node = Handle::new(NodeTsrObject::Attr {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::Attr {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
+        attributes: None,
+        node_name: None,
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: Some(None),
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
         prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        specified: field_specified,
-    });
-    Ok(this)
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        specified: None,
+    }))
 }
 
 pub(super) fn character_data_new(
     symbol: Option<Symbol>,
     skip_body: Option<bool>,
 ) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    #[allow(unused_assignments)]
-    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_length: Option<f64> = None;
     let symbol_4: Option<Symbol> = None;
     let skip_body_4: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_4.is_none() {
         check_symbol(symbol_4)?;
     }
-    field_data_v2.take();
-    field_length = None;
     if skip_body.is_none() {
         check_symbol(symbol)?;
     }
-    let this: Node = Handle::new(NodeTsrObject::CharacterData {
-        tsr_data: field_data,
-        value: field_value,
-        node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        data: field_data_v2,
-        length: field_length,
-    });
-    Ok(this)
+    Ok(Handle::new(NodeTsrObject::CharacterData {
+        tsr_data: None,
+        value: None,
+        node_type: None,
+        attributes: None,
+        node_name: None,
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        data: None,
+        length: None,
+    }))
 }
 
 pub(super) fn character_data_get_data(this: &Node) -> Vec<u16> {
@@ -5371,8 +4978,8 @@ pub(super) fn character_data_get_data(this: &Node) -> Vec<u16> {
     }) {
         unreachable!("data of the class CharacterData was used on an object of another class")
     }
-    if !!matches!(this.with(|o| o.ref_data().clone()), Some(Some(_))) {
-        this.with(|o| o.ref_data().clone())
+    if !!matches!(this.data(), Some(Some(_))) {
+        this.data()
             .expect("value is not undefined")
             .expect("value is not undefined")
     } else {
@@ -5393,22 +5000,18 @@ pub(super) fn character_data_set_data(this: &Node, v: &Option<Option<Vec<u16>>>)
     }) {
         unreachable!("data of the class CharacterData was used on an object of another class")
     }
-    this.with_mut(|o| *o.mut_data() = v.clone());
-    {
-        let __tsr_value = Some(
-            if v.as_ref().map(|chain21| chain21.is_some()).unwrap_or(false) {
-                v.as_ref()
-                    .expect("value is not undefined")
-                    .as_ref()
-                    .expect("value is not undefined")
-                    .as_slice()
-                    .len() as f64
-            } else {
-                0_f64
-            },
-        );
-        this.with_mut(|o| *o.mut_length() = __tsr_value);
-    }
+    this.set_data(v.clone());
+    this.set_length(Some(
+        if v.as_ref().map(|chain21| chain21.is_some()).unwrap_or(false) {
+            v.as_ref()
+                .expect("value is not undefined")
+                .as_ref()
+                .expect("value is not undefined")
+                .len() as f64
+        } else {
+            0.0
+        },
+    ));
 }
 
 pub(super) fn character_data_append_data(this: &Node, in_text: Option<Vec<u16>>) {
@@ -5432,15 +5035,9 @@ pub(super) fn character_data_append_data(this: &Node, in_text: Option<Vec<u16>>)
     let assigned_6: Vec<u16> = text.clone().expect("value is not undefined");
     character_data_set_data(this, &Some(Some(assigned_6.clone())));
     character_data_set_node_value(this, &Some(assigned_6.clone()));
-    {
-        let __tsr_value = Some(
-            text.as_ref()
-                .expect("value is not undefined")
-                .as_slice()
-                .len() as f64,
-        );
-        this.with_mut(|o| *o.mut_length() = __tsr_value);
-    }
+    this.set_length(Some(
+        text.as_ref().expect("value is not undefined").len() as f64
+    ));
 }
 
 pub(super) fn character_data_get_node_value(this: &Node) -> Option<Vec<u16>> {
@@ -5476,442 +5073,133 @@ pub(super) fn character_data_set_node_value(this: &Node, v: &Option<Vec<u16>>) {
 }
 
 pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    #[allow(unused_assignments)]
-    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_length: Option<f64> = None;
     let symbol_5: Option<Symbol> = None;
     let skip_body_5: Option<bool> = Some(true);
     let symbol_6: Option<Symbol> = None;
     let skip_body_6: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_6.is_none() {
         check_symbol(symbol_6)?;
     }
-    field_data_v2.take();
-    field_length = None;
     if skip_body_5.is_none() {
         check_symbol(symbol_5)?;
     }
-    field_node_name = Some(js!("#text").to_vec());
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(3.0);
     if skip_body.is_none() {
         check_symbol(symbol)?;
     }
-    let this: Node = Handle::new(NodeTsrObject::Text {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::Text {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        data: field_data_v2,
-        length: field_length,
-    });
-    Ok(this)
+        attributes: None,
+        node_name: Some(js!("#text").to_vec()),
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        data: None,
+        length: None,
+    }))
 }
 
 pub(super) fn comment_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    #[allow(unused_assignments)]
-    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_length: Option<f64> = None;
     let symbol_7: Option<Symbol> = None;
     let skip_body_7: Option<bool> = Some(true);
     let symbol_8: Option<Symbol> = None;
     let skip_body_8: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_8.is_none() {
         check_symbol(symbol_8)?;
     }
-    field_data_v2.take();
-    field_length = None;
     if skip_body_7.is_none() {
         check_symbol(symbol_7)?;
     }
-    field_node_name = Some(js!("#comment").to_vec());
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(8.0);
     check_symbol(Some(symbol))?;
-    let this: Node = Handle::new(NodeTsrObject::Comment {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::Comment {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        data: field_data_v2,
-        length: field_length,
-    });
-    Ok(this)
+        attributes: None,
+        node_name: Some(js!("#comment").to_vec()),
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        data: None,
+        length: None,
+    }))
 }
 
 pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    #[allow(unused_assignments)]
-    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_length: Option<f64> = None;
     let symbol_9: Option<Symbol> = None;
     let skip_body_9: Option<bool> = Some(true);
     let symbol_10: Option<Symbol> = None;
     let skip_body_10: Option<bool> = Some(true);
     let symbol_11: Option<Symbol> = None;
     let skip_body_11: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_11.is_none() {
         check_symbol(symbol_11)?;
     }
-    field_data_v2.take();
-    field_length = None;
     if skip_body_10.is_none() {
         check_symbol(symbol_10)?;
     }
-    field_node_name = Some(js!("#text").to_vec());
+    #[allow(unused_assignments)]
+    let mut field_node_name: Option<Vec<u16>> = Some(js!("#text").to_vec());
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(3.0);
     if skip_body_9.is_none() {
         check_symbol(symbol_9)?;
@@ -5919,500 +5207,200 @@ pub(super) fn cdata_section_new(symbol: Symbol) -> Result<Node, Error> {
     field_node_name = Some(js!("#cdata-section").to_vec());
     field_node_type = Some(4.0);
     check_symbol(Some(symbol))?;
-    let this: Node = Handle::new(NodeTsrObject::CDATASection {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::CDATASection {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
+        attributes: None,
         node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        data: field_data_v2,
-        length: field_length,
-    });
-    Ok(this)
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        data: None,
+        length: None,
+    }))
 }
 
 pub(super) fn document_type_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
     let symbol_12: Option<Symbol> = None;
     let skip_body_12: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_12.is_none() {
         check_symbol(symbol_12)?;
     }
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(10.0);
     check_symbol(Some(symbol))?;
-    let this: Node = Handle::new(NodeTsrObject::DocumentType {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::DocumentType {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-    });
-    Ok(this)
+        attributes: None,
+        node_name: None,
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+    }))
 }
 
 pub(super) fn document_fragment_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
     let symbol_13: Option<Symbol> = None;
     let skip_body_13: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_13.is_none() {
         check_symbol(symbol_13)?;
     }
-    field_node_name = Some(js!("#document-fragment").to_vec());
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(11.0);
     check_symbol(Some(symbol))?;
-    let this: Node = Handle::new(NodeTsrObject::DocumentFragment {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::DocumentFragment {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-    });
-    Ok(this)
+        attributes: None,
+        node_name: Some(js!("#document-fragment").to_vec()),
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+    }))
 }
 
 pub(super) fn processing_instruction_new(symbol: Symbol) -> Result<Node, Error> {
-    #[allow(unused_assignments)]
-    let mut field_data: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_value: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_type: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_attributes: Option<Option<NamedNodeMap>> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_inc: Option<f64> = None;
-    #[allow(unused_assignments)]
-    let mut field_ns_map: Option<SharedDict2> = None;
-    #[allow(unused_assignments)]
-    let mut field_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_field_type: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_document_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_tag_name: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_public_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_system_id: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_internal_subset: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_target: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_element: Option<Option<Node>> = None;
-    #[allow(unused_assignments)]
-    let mut field_first_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_last_child: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_previous_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_next_sibling: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_parent_node: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_child_nodes: Option<NodeList> = None;
-    #[allow(unused_assignments)]
-    let mut field_owner_document: Option<Node> = None;
-    #[allow(unused_assignments)]
-    let mut field_node_value: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_namespace_uri: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_prefix: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_local_name: Option<Option<Vec<u16>>> = None;
-    let mut field_element_node: i32;
-    let mut field_text_node: i32;
-    let mut field_cdata_section_node: i32;
-    let mut field_processing_instruction_node: i32;
-    let mut field_comment_node: i32;
-    let mut field_document_node: i32;
-    let mut field_document_type_node: i32;
-    let mut field_document_fragment_node: i32;
-    #[allow(unused_assignments)]
-    let mut field_data_v2: Option<Option<Vec<u16>>> = None;
-    #[allow(unused_assignments)]
-    let mut field_length: Option<f64> = None;
     let symbol_14: Option<Symbol> = None;
     let skip_body_14: Option<bool> = Some(true);
     let symbol_15: Option<Symbol> = None;
     let skip_body_15: Option<bool> = Some(true);
-    field_data.take();
-    field_value.take();
-    field_node_type.take();
-    field_attributes.take();
-    field_node_name.take();
-    field_inc.take();
-    field_ns_map.take();
-    field_name.take();
-    field_field_type.take();
-    field_document_element.take();
-    field_tag_name.take();
-    field_public_id.take();
-    field_system_id.take();
-    field_internal_subset.take();
-    field_target.take();
-    field_owner_element.take();
-    field_first_child.take();
-    field_last_child.take();
-    field_previous_sibling.take();
-    field_next_sibling.take();
-    field_parent_node.take();
-    field_child_nodes.take();
-    field_owner_document.take();
-    field_node_value.take();
-    field_namespace_uri.take();
-    field_prefix = Some(None);
-    field_local_name = Some(None);
-    field_element_node = 1_i32;
-    field_text_node = 3_i32;
-    field_cdata_section_node = 4_i32;
-    field_processing_instruction_node = 7_i32;
-    field_comment_node = 8_i32;
-    field_document_node = 9_i32;
-    field_document_type_node = 10_i32;
-    field_document_fragment_node = 11_i32;
     if skip_body_15.is_none() {
         check_symbol(symbol_15)?;
     }
-    field_data_v2.take();
-    field_length = None;
     if skip_body_14.is_none() {
         check_symbol(symbol_14)?;
     }
+    let mut field_node_type: Option<f64>;
     field_node_type = Some(7.0);
     check_symbol(Some(symbol))?;
-    let this: Node = Handle::new(NodeTsrObject::ProcessingInstruction {
-        tsr_data: field_data,
-        value: field_value,
+    Ok(Handle::new(NodeTsrObject::ProcessingInstruction {
+        tsr_data: None,
+        value: None,
         node_type: field_node_type,
-        attributes: field_attributes,
-        node_name: field_node_name,
-        inc: field_inc,
-        ns_map: field_ns_map,
-        name: field_name,
-        field_type: field_field_type,
-        document_element: field_document_element,
-        tag_name: field_tag_name,
-        public_id: field_public_id,
-        system_id: field_system_id,
-        internal_subset: field_internal_subset,
-        target: field_target,
-        owner_element: field_owner_element,
-        first_child: field_first_child,
-        last_child: field_last_child,
-        previous_sibling: field_previous_sibling,
-        next_sibling: field_next_sibling,
-        parent_node: field_parent_node,
-        child_nodes: field_child_nodes,
-        owner_document: field_owner_document,
-        tsr_node_value: field_node_value,
-        namespace_uri: field_namespace_uri,
-        prefix: field_prefix,
-        local_name: field_local_name,
-        element_node: f64::from(field_element_node),
-        text_node: f64::from(field_text_node),
-        cdata_section_node: f64::from(field_cdata_section_node),
-        processing_instruction_node: f64::from(field_processing_instruction_node),
-        comment_node: f64::from(field_comment_node),
-        document_node: f64::from(field_document_node),
-        document_type_node: f64::from(field_document_type_node),
-        document_fragment_node: f64::from(field_document_fragment_node),
-        data: field_data_v2,
-        length: field_length,
-    });
-    Ok(this)
+        attributes: None,
+        node_name: None,
+        inc: None,
+        ns_map: None,
+        name: None,
+        field_type: None,
+        document_element: None,
+        tag_name: None,
+        public_id: None,
+        system_id: None,
+        internal_subset: None,
+        target: None,
+        owner_element: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
+        parent_node: None,
+        child_nodes: None,
+        owner_document: None,
+        tsr_node_value: None,
+        namespace_uri: None,
+        prefix: Some(None),
+        local_name: Some(None),
+        element_node: 1.0,
+        text_node: 3.0,
+        cdata_section_node: 4.0,
+        processing_instruction_node: 7.0,
+        comment_node: 8.0,
+        document_node: 9.0,
+        document_type_node: 10.0,
+        document_fragment_node: 11.0,
+        data: None,
+        length: None,
+    }))
 }
 
 pub(super) fn xml_serializer_new() -> XMLSerializer {
-    let this: XMLSerializer = Handle::new(XMLSerializerTsrObject::XMLSerializer {});
-    this
+    Handle::new(XMLSerializerTsrObject::XMLSerializer {})
 }
 
 pub(super) fn xml_serializer_serialize_to_string(
@@ -6457,7 +5445,7 @@ pub(super) fn node_serialize_to_string(
         });
     }
     let buf: SharedArray1 = shared_array1_new(Vec::<Option<Option<Vec<u16>>>>::new().as_slice());
-    let ref_node: Node = if __this.with(|o| *o.ref_node_type()) == Some(9.0) {
+    let ref_node: Node = if __this.node_type() == Some(9.0) {
         if __this
             .with(|o| {
                 o.ref_document_element()
@@ -6467,7 +5455,7 @@ pub(super) fn node_serialize_to_string(
             .unwrap_or(false)
         {
             __this
-                .with(|o| o.ref_document_element().clone())
+                .document_element()
                 .expect("value is not undefined")
                 .expect("value is not undefined")
         } else {
@@ -6476,8 +5464,8 @@ pub(super) fn node_serialize_to_string(
     } else {
         __this.clone()
     };
-    prefix = ref_node.with(|o| o.ref_prefix().clone());
-    let uri: Option<Vec<u16>> = ref_node.with(|o| o.ref_namespace_uri().clone());
+    prefix = ref_node.prefix();
+    let uri: Option<Vec<u16>> = ref_node.namespace_uri();
     if uri.as_deref().is_some_and(|text| !text.is_empty()) && !matches!(prefix, Some(Some(_))) {
         prefix = Some(node_lookup_prefix(
             &ref_node,
@@ -6538,7 +5526,7 @@ pub(super) fn need_namespace_define(
             .expect("value is not undefined")
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_prefix().clone())
+            .prefix()
             .expect("value is not undefined")
             .expect("value is not undefined")
     } else {
@@ -6549,7 +5537,7 @@ pub(super) fn need_namespace_define(
         .expect("value is not undefined")
         .as_ref()
         .expect("value is not undefined")
-        .with(|o| o.ref_namespace_uri().clone());
+        .namespace_uri();
     // According to [Namespaces in XML 1.0](https://www.w3.org/TR/REC-xml-names/#ns-using) ,
     // and more specifically https://www.w3.org/TR/REC-xml-names/#nsc-NoPrefixUndecl :
     // > In a namespace declaration for a prefix [...], the attribute value MUST NOT be empty.
@@ -6566,7 +5554,7 @@ pub(super) fn need_namespace_define(
     {
         return false;
     }
-    let mut i: f64 = visible_namespaces.with(|o| o.ref_items().len() as f64);
+    let mut i: f64 = visible_namespaces.len() as f64;
     while __tsr_int_ops::truthy(__tsr_int_ops::increment(&mut i, -1.0, false)) {
         let at_ns: f64 = i;
         // get namespace prefix
@@ -6671,10 +5659,7 @@ pub(super) fn serialize_to_string(
         .as_ref()
         .expect("value is not undefined")
         .split_cdata_sections;
-    let doc: Option<Node> = if node
-        .as_ref()
-        .expect("value is not undefined")
-        .with(|o| *o.ref_node_type())
+    let doc: Option<Node> = if node.as_ref().expect("value is not undefined").node_type()
         == Some(9.0)
         && node.is_some()
         && node
@@ -6686,12 +5671,12 @@ pub(super) fn serialize_to_string(
     } else {
         node.as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_owner_document().clone())
+            .owner_document()
     };
     let is_html: bool = doc
         .as_ref()
         .expect("value is not undefined")
-        .with(|o| o.ref_field_type().clone())
+        .field_type()
         .expect("value is not undefined")
         .as_slice()
         == js!("html");
@@ -6708,16 +5693,16 @@ pub(super) fn serialize_to_string(
             let namespaces: SharedArray3 = ctx.as_ref().expect("value is not undefined").ns.clone();
             // case ENTITY_NODE:
             // case NOTATION_NODE:
-            let switch26: Option<f64> = n.with(|o| *o.ref_node_type());
+            let switch26: Option<f64> = n.node_type();
             if switch26 == Some(1.0) {
-                let attrs: Option<Option<NamedNodeMap>> = n.with(|o| o.ref_attributes().clone());
+                let attrs: Option<Option<NamedNodeMap>> = n.attributes();
                 let len: f64 = attrs
                     .as_ref()
                     .expect("value is not undefined")
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| *o.ref_length());
-                let node_name: Option<Vec<u16>> = n.with(|o| o.ref_tag_name().clone());
+                    .length();
+                let node_name: Option<Vec<u16>> = n.tag_name();
                 let mut prefixed_node_name: Option<Vec<u16>> = node_name.clone();
                 if !is_html
                     && !n
@@ -6744,7 +5729,7 @@ pub(super) fn serialize_to_string(
                                 .expect("value is not undefined")
                                 .as_ref()
                                 .expect("value is not undefined")
-                                .with(|o| *o.ref_length())
+                                .length()
                         {
                             if ({
                                 let __tsr_object = named_node_map_item(
@@ -6757,7 +5742,7 @@ pub(super) fn serialize_to_string(
                                 )
                                 .expect("value is not undefined")
                                 .expect("value is not undefined");
-                                __tsr_object.with(|o| o.ref_name().clone())
+                                __tsr_object.name()
                             })
                             .as_deref()
                                 == Some(js!("xmlns"))
@@ -6773,7 +5758,7 @@ pub(super) fn serialize_to_string(
                                     )
                                     .expect("value is not undefined")
                                     .expect("value is not undefined");
-                                    __tsr_object.with(|o| o.ref_value().clone())
+                                    __tsr_object.value()
                                 };
                                 break;
                             }
@@ -6786,49 +5771,41 @@ pub(super) fn serialize_to_string(
                         .unwrap_or(false)
                     {
                         // lookup current default ns in visibleNamespaces
-                        {
-                            let mut nsi: i64 =
-                                namespaces.with(|o| o.ref_items().len() as i64) - 1_i64;
-                            while nsi >= 0_i64 {
-                                let at_ns_entry: f64 = nsi as f64;
-                                if namespaces.with(|o| {
+                        for nsi in (0..namespaces.len() as i64).rev() {
+                            let at_ns_entry: f64 = nsi as f64;
+                            if namespaces.with(|o| {
+                                __tsr_array_ops::at_ref(o.ref_items().as_slice(), at_ns_entry)
+                                    .expect("value is not undefined")
+                                    .prefix
+                                    .as_ref()
+                                    .map(|value| value.as_deref())
+                                    == Some(Some([].as_slice()))
+                            }) && namespaces
+                                .with(|o| {
                                     __tsr_array_ops::at_ref(o.ref_items().as_slice(), at_ns_entry)
-                                        .expect("value is not undefined")
-                                        .prefix
-                                        .as_ref()
-                                        .map(|value| value.as_deref())
-                                        == Some(Some([].as_slice()))
-                                }) && namespaces
-                                    .with(|o| {
-                                        __tsr_array_ops::at_ref(
-                                            o.ref_items().as_slice(),
-                                            at_ns_entry,
-                                        )
                                         .expect("value is not undefined")
                                         .namespace
                                         .clone()
-                                    })
-                                    .as_ref()
-                                    .map(|value| value.as_deref())
-                                    == Some(n.with(|o| o.ref_namespace_uri().clone()).as_deref())
-                                {
-                                    default_ns = Some(Some(
-                                        namespaces
-                                            .with(|o| {
-                                                __tsr_array_ops::at_ref(
-                                                    o.ref_items().as_slice(),
-                                                    at_ns_entry,
-                                                )
-                                                .expect("value is not undefined")
-                                                .namespace
-                                                .clone()
-                                            })
+                                })
+                                .as_ref()
+                                .map(|value| value.as_deref())
+                                == Some(n.namespace_uri().as_deref())
+                            {
+                                default_ns = Some(Some(
+                                    namespaces
+                                        .with(|o| {
+                                            __tsr_array_ops::at_ref(
+                                                o.ref_items().as_slice(),
+                                                at_ns_entry,
+                                            )
                                             .expect("value is not undefined")
-                                            .expect("value is not undefined"),
-                                    ));
-                                    break;
-                                }
-                                nsi -= 1_i64;
+                                            .namespace
+                                            .clone()
+                                        })
+                                        .expect("value is not undefined")
+                                        .expect("value is not undefined"),
+                                ));
+                                break;
                             }
                         }
                     }
@@ -6836,47 +5813,40 @@ pub(super) fn serialize_to_string(
                         default_ns.as_ref().map(|value| value.as_deref())
                             != Some((*o.ref_namespace_uri()).as_deref())
                     }) {
-                        {
-                            let mut nsi: i64 =
-                                namespaces.with(|o| o.ref_items().len() as i64) - 1_i64;
-                            while nsi >= 0_i64 {
-                                let ns_entry: Option<Record> = namespaces.with(|o| {
-                                    __tsr_array_ops::at(o.ref_items().as_slice(), nsi as f64)
-                                });
-                                if n.with(|o| {
-                                    ns_entry
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .namespace
-                                        .as_ref()
-                                        .map(|value| value.as_deref())
-                                        == Some((*o.ref_namespace_uri()).as_deref())
-                                }) {
-                                    if ns_entry
-                                        .as_ref()
-                                        .expect("value is not undefined")
-                                        .prefix
-                                        .as_ref()
-                                        .map(|chain33| {
-                                            chain33.as_deref().is_some_and(|text| !text.is_empty())
-                                        })
-                                        .unwrap_or(false)
-                                    {
-                                        prefixed_node_name = Some(join_text!(
-                                            ns_entry
-                                                .as_ref()
-                                                .expect("value is not undefined")
-                                                .prefix
-                                                .clone()
-                                                .expect("value is not undefined")
-                                                .expect("value is not undefined"),
-                                            js!(":"),
-                                            node_name.as_deref().unwrap_or(js!("undefined"))
-                                        ));
-                                    }
-                                    break;
+                        for nsi in (0..namespaces.len() as i64).rev() {
+                            let ns_entry: Option<Record> = namespaces.at(nsi as f64);
+                            if n.with(|o| {
+                                ns_entry
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .namespace
+                                    .as_ref()
+                                    .map(|value| value.as_deref())
+                                    == Some((*o.ref_namespace_uri()).as_deref())
+                            }) {
+                                if ns_entry
+                                    .as_ref()
+                                    .expect("value is not undefined")
+                                    .prefix
+                                    .as_ref()
+                                    .map(|chain33| {
+                                        chain33.as_deref().is_some_and(|text| !text.is_empty())
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    prefixed_node_name = Some(join_text!(
+                                        ns_entry
+                                            .as_ref()
+                                            .expect("value is not undefined")
+                                            .prefix
+                                            .clone()
+                                            .expect("value is not undefined")
+                                            .expect("value is not undefined"),
+                                        js!(":"),
+                                        node_name.as_deref().unwrap_or(js!("undefined"))
+                                    ));
                                 }
-                                nsi -= 1_i64;
+                                break;
                             }
                         }
                     }
@@ -6943,15 +5913,15 @@ pub(super) fn serialize_to_string(
                                         .expect("value is not undefined")
                                         .as_ref()
                                         .expect("value is not undefined")
-                                        .with(|o| o.ref_local_name().clone()),
+                                        .local_name(),
                                     namespace: attr
                                         .as_ref()
                                         .expect("value is not undefined")
                                         .as_ref()
                                         .expect("value is not undefined")
-                                        .with(|o| o.ref_value().clone()),
+                                        .value(),
                                 };
-                                child_namespaces.with_mut(|o| o.mut_items().push(arg0))
+                                child_namespaces.push(arg0)
                             };
                         } else if attr
                             .as_ref()
@@ -6968,9 +5938,9 @@ pub(super) fn serialize_to_string(
                                         .expect("value is not undefined")
                                         .as_ref()
                                         .expect("value is not undefined")
-                                        .with(|o| o.ref_value().clone()),
+                                        .value(),
                                 };
-                                child_namespaces.with_mut(|o| o.mut_items().push(arg0))
+                                child_namespaces.push(arg0)
                             };
                         }
                         i += 1.0;
@@ -7004,7 +5974,7 @@ pub(super) fn serialize_to_string(
                                     .expect("value is not undefined")
                                     .as_ref()
                                     .expect("value is not undefined")
-                                    .with(|o| o.ref_prefix().clone())
+                                    .prefix()
                                     .expect("value is not undefined")
                                     .expect("value is not undefined")
                             } else {
@@ -7015,10 +5985,10 @@ pub(super) fn serialize_to_string(
                                 .expect("value is not undefined")
                                 .as_ref()
                                 .expect("value is not undefined")
-                                .with(|o| o.ref_namespace_uri().clone());
+                                .namespace_uri();
                             add_serialized_attribute(
                                 buf,
-                                &Some(if !attr_prefix.as_slice().is_empty() {
+                                &Some(if !attr_prefix.is_empty() {
                                     join_text!(js!("xmlns:"), attr_prefix)
                                 } else {
                                     js!("xmlns").to_vec()
@@ -7031,7 +6001,7 @@ pub(super) fn serialize_to_string(
                                     prefix: Some(Some(attr_prefix.clone())),
                                     namespace: Some(uri.clone()),
                                 };
-                                child_namespaces.with_mut(|o| o.mut_items().push(arg0))
+                                child_namespaces.push(arg0)
                             };
                         }
                         // Apply nodeFilter and serialize the attribute.
@@ -7048,13 +6018,13 @@ pub(super) fn serialize_to_string(
                                     .expect("value is not undefined")
                                     .as_ref()
                                     .expect("value is not undefined")
-                                    .with(|o| o.ref_name().clone()),
+                                    .name(),
                                 &filtered_attr
                                     .as_ref()
                                     .expect("value is not undefined")
                                     .as_ref()
                                     .expect("value is not undefined")
-                                    .with(|o| o.ref_value().clone()),
+                                    .value(),
                                 require_well_formed,
                             )?;
                         }
@@ -7073,16 +6043,16 @@ pub(super) fn serialize_to_string(
                         })
                         .unwrap_or(false)
                     {
-                        n.with(|o| o.ref_prefix().clone())
+                        n.prefix()
                             .expect("value is not undefined")
                             .expect("value is not undefined")
                     } else {
                         vec![]
                     };
-                    let uri: Option<Vec<u16>> = n.with(|o| o.ref_namespace_uri().clone());
+                    let uri: Option<Vec<u16>> = n.namespace_uri();
                     add_serialized_attribute(
                         buf,
-                        &Some(if !node_prefix.as_slice().is_empty() {
+                        &Some(if !node_prefix.is_empty() {
                             join_text!(js!("xmlns:"), node_prefix)
                         } else {
                             js!("xmlns").to_vec()
@@ -7095,11 +6065,11 @@ pub(super) fn serialize_to_string(
                             prefix: Some(Some(node_prefix.clone())),
                             namespace: Some(uri.clone()),
                         };
-                        child_namespaces.with_mut(|o| o.mut_items().push(arg0))
+                        child_namespaces.push(arg0)
                     };
                 }
                 // in XML elements can be closed when they have no children
-                let mut can_close_tag: bool = !n.with(|o| o.ref_first_child().clone()).is_some();
+                let mut can_close_tag: bool = !n.first_child().is_some();
                 if can_close_tag
                     && (is_html
                         || n.with(|o| {
@@ -7110,20 +6080,14 @@ pub(super) fn serialize_to_string(
                     can_close_tag = is_html_void_element(&node_name);
                 }
                 if can_close_tag {
-                    {
-                        let arg0 = Some(Some(js!("/>").to_vec()));
-                        buf.with_mut(|o| o.mut_items().push(arg0))
-                    };
+                    buf.push(Some(Some(js!("/>").to_vec())));
                     // Self-closing: no children and no closing tag needed from exit.
                     return Ok(None);
                 }
-                {
-                    let arg0 = Some(Some(js!(">").to_vec()));
-                    buf.with_mut(|o| o.mut_items().push(arg0))
-                };
+                buf.push(Some(Some(js!(">").to_vec())));
                 // HTML raw text elements: serialize children as raw data without further descent.
                 if is_html && is_html_raw_text_element(&node_name) {
-                    let mut child: Option<Node> = n.with(|o| o.ref_first_child().clone());
+                    let mut child: Option<Node> = n.first_child();
                     while child.is_some() {
                         if node_get_data_dyn(child.as_ref().expect("value is not undefined"))
                             .map(|chain37| chain37.as_deref().is_some_and(|text| !text.is_empty()))
@@ -7133,7 +6097,7 @@ pub(super) fn serialize_to_string(
                                 let arg0 = node_get_data_dyn(
                                     child.as_ref().expect("value is not undefined"),
                                 );
-                                buf.with_mut(|o| o.mut_items().push(arg0))
+                                buf.push(arg0)
                             };
                         } else {
                             serialize_to_string(
@@ -7160,7 +6124,7 @@ pub(super) fn serialize_to_string(
                         child = child
                             .as_ref()
                             .expect("value is not undefined")
-                            .with(|o| o.ref_next_sibling().clone());
+                            .next_sibling();
                     }
                     {
                         let arg0 = Some(Some(js!("</").to_vec()));
@@ -7178,11 +6142,9 @@ pub(super) fn serialize_to_string(
                 }))
             } else if switch26 == Some(9.0) || switch26 == Some(11.0) {
                 if require_well_formed
-                    && n.with(|o| *o.ref_node_type())
-                        .expect("value is not undefined")
-                        == 9.0
+                    && n.node_type().expect("value is not undefined") == 9.0
                     && n.with(|o| matches!(o, NodeTsrObject::Document { .. }))
-                    && n.with(|o| o.ref_document_element().clone())
+                    && n.document_element()
                         .expect("value is not undefined")
                         .is_none()
                 {
@@ -7199,12 +6161,7 @@ pub(super) fn serialize_to_string(
                     tag: None,
                 }))
             } else if switch26 == Some(2.0) {
-                add_serialized_attribute(
-                    buf,
-                    &n.with(|o| o.ref_name().clone()),
-                    &n.with(|o| o.ref_value().clone()),
-                    require_well_formed,
-                )?;
+                add_serialized_attribute(buf, &n.name(), &n.value(), require_well_formed)?;
                 Ok(None)
             } else if switch26 == Some(3.0) {
                 // The ampersand character (&) and the left angle bracket (<) must not appear in their literal form,
@@ -7267,7 +6224,7 @@ pub(super) fn serialize_to_string(
                         output.extend_from_slice(&__tsr_text[copied.min(__tsr_text.len())..]);
                         output
                     }));
-                    buf.with_mut(|o| o.mut_items().push(arg0))
+                    buf.push(arg0)
                 };
                 Ok(None)
             } else if switch26 == Some(4.0) {
@@ -7348,7 +6305,6 @@ pub(super) fn serialize_to_string(
                             node_get_data_dyn(n)
                                 .expect("value is not undefined")
                                 .expect("value is not undefined")
-                                .as_slice()
                                 .len() as f64
                                 - 1.0,
                         )
@@ -7372,13 +6328,13 @@ pub(super) fn serialize_to_string(
                 };
                 Ok(None)
             } else if switch26 == Some(10.0) {
-                let pubid: Option<Vec<u16>> = n.with(|o| o.ref_public_id().clone());
-                let sysid: Option<Vec<u16>> = n.with(|o| o.ref_system_id().clone());
+                let pubid: Option<Vec<u16>> = n.public_id();
+                let sysid: Option<Vec<u16>> = n.system_id();
                 if require_well_formed {
                     if !__tsr_regex::test(
                         &__TSR_REGEX_2,
                         ({
-                            let byte_optional = n.with(|o| o.ref_name().clone());
+                            let byte_optional = n.name();
                             match byte_optional {
                                 Some(byte_value) => byte_value,
                                 None => js!("undefined").to_vec(),
@@ -7390,7 +6346,7 @@ pub(super) fn serialize_to_string(
                             Some(__tsr_union::NumberOrString::String(join_text!(
                                 js!("The doctype name \""),
                                 {
-                                    let byte_optional = n.with(|o| o.ref_name().clone());
+                                    let byte_optional = n.name();
                                     match byte_optional {
                                         Some(byte_value) => byte_value,
                                         None => js!("undefined").to_vec(),
@@ -7433,7 +6389,7 @@ pub(super) fn serialize_to_string(
                             .as_deref()
                             .is_some_and(|text| !text.is_empty())
                     }) && __tsr_text_ops::index_of(
-                        n.with(|o| o.ref_internal_subset().clone())
+                        n.internal_subset()
                             .expect("value is not undefined")
                             .as_slice(),
                         js!("]>"),
@@ -7451,7 +6407,7 @@ pub(super) fn serialize_to_string(
                 {
                     let arg0 = Some(Some(js!("<!DOCTYPE").to_vec()));
                     let arg1 = Some(Some(js!(" ").to_vec()));
-                    let arg2 = n.with(|o| o.ref_name().clone()).map(Some);
+                    let arg2 = n.name().map(Some);
                     buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
                 };
                 if pubid.as_deref().is_some_and(|text| !text.is_empty()) {
@@ -7489,25 +6445,19 @@ pub(super) fn serialize_to_string(
                 }) {
                     {
                         let arg0 = Some(Some(js!(" [").to_vec()));
-                        let arg1 = Some(Some(
-                            n.with(|o| o.ref_internal_subset().clone())
-                                .expect("value is not undefined"),
-                        ));
+                        let arg1 = Some(Some(n.internal_subset().expect("value is not undefined")));
                         let arg2 = Some(Some(js!("]").to_vec()));
                         buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
                     };
                 }
-                {
-                    let arg0 = Some(Some(js!(">").to_vec()));
-                    buf.with_mut(|o| o.mut_items().push(arg0))
-                };
+                buf.push(Some(Some(js!(">").to_vec())));
                 Ok(None)
             } else if switch26 == Some(7.0) {
                 if require_well_formed {
                     if !__tsr_regex::test(
                         &__TSR_REGEX_3,
                         ({
-                            let byte_optional = n.with(|o| o.ref_target().clone());
+                            let byte_optional = n.target();
                             match byte_optional {
                                 Some(byte_value) => byte_value,
                                 None => js!("undefined").to_vec(),
@@ -7515,9 +6465,7 @@ pub(super) fn serialize_to_string(
                         })
                         .as_slice(),
                     ) || __tsr_text_ops::change_case(
-                        n.with(|o| o.ref_target().clone())
-                            .expect("value is not undefined")
-                            .as_slice(),
+                        n.target().expect("value is not undefined").as_slice(),
                         false,
                     )
                     .as_slice()
@@ -7527,7 +6475,7 @@ pub(super) fn serialize_to_string(
                             Some(__tsr_union::NumberOrString::String(join_text!(
                                 js!("The processing instruction target \""),
                                 {
-                                    let byte_optional = n.with(|o| o.ref_target().clone());
+                                    let byte_optional = n.target();
                                     match byte_optional {
                                         Some(byte_value) => byte_value,
                                         None => js!("undefined").to_vec(),
@@ -7576,7 +6524,7 @@ pub(super) fn serialize_to_string(
                 }
                 {
                     let arg0 = Some(Some(js!("<?").to_vec()));
-                    let arg1 = n.with(|o| o.ref_target().clone()).map(Some);
+                    let arg1 = n.target().map(Some);
                     let arg2 = Some(Some(js!(" ").to_vec()));
                     let arg3 = node_get_data_dyn(n);
                     let arg4 = Some(Some(js!("?>").to_vec()));
@@ -7588,7 +6536,7 @@ pub(super) fn serialize_to_string(
                     && !__tsr_regex::test(
                         &__TSR_REGEX_2,
                         ({
-                            let byte_optional = n.with(|o| o.ref_node_name().clone());
+                            let byte_optional = n.node_name();
                             match byte_optional {
                                 Some(byte_value) => byte_value,
                                 None => js!("undefined").to_vec(),
@@ -7601,7 +6549,7 @@ pub(super) fn serialize_to_string(
                         Some(__tsr_union::NumberOrString::String(join_text!(
                             js!("The entity reference name \""),
                             {
-                                let byte_optional = n.with(|o| o.ref_node_name().clone());
+                                let byte_optional = n.node_name();
                                 match byte_optional {
                                     Some(byte_value) => byte_value,
                                     None => js!("undefined").to_vec(),
@@ -7614,7 +6562,7 @@ pub(super) fn serialize_to_string(
                 }
                 {
                     let arg0 = Some(Some(js!("&").to_vec()));
-                    let arg1 = n.with(|o| o.ref_node_name().clone()).map(Some);
+                    let arg1 = n.node_name().map(Some);
                     let arg2 = Some(Some(js!(";").to_vec()));
                     buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
                 };
@@ -7622,7 +6570,7 @@ pub(super) fn serialize_to_string(
             } else {
                 {
                     let arg0 = Some(Some(js!("??").to_vec()));
-                    let arg1 = n.with(|o| o.ref_node_name().clone()).map(Some);
+                    let arg1 = n.node_name().map(Some);
                     buf.with_mut(|o| o.mut_items().extend([arg0, arg1]))
                 };
                 Ok(None)

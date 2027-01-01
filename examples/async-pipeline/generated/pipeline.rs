@@ -132,45 +132,32 @@ impl EventLogTsrObject {
     }
 }
 
+#[allow(clippy::len_without_is_empty, clippy::wrong_self_convention)]
+impl Handle<EventLogTsrObject> {
+    pub fn events(&self) -> Vec<Vec<u16>> {
+        self.with(|o| o.ref_events().clone())
+    }
+}
+
 impl __tsr_object::Object for EventLogTsrObject {}
 
-#[allow(clippy::needless_late_init)]
-#[allow(
-    clippy::self_assignment,
-    clippy::assign_op_pattern,
-    clippy::misrefactored_assign_op,
-    clippy::manual_swap,
-    clippy::almost_swapped,
-    clippy::let_and_return
-)]
 fn event_log_new() -> EventLog {
-    let mut field_events: Vec<Vec<u16>>;
-    field_events = Vec::<Vec<u16>>::new();
-    let this: EventLog = Handle::new(EventLogTsrObject::EventLog {
-        events: field_events,
-    });
-    this
+    Handle::new(EventLogTsrObject::EventLog {
+        events: Vec::<Vec<u16>>::new(),
+    })
 }
 
 fn event_log_add(this: &EventLog, event: &Vec<u16>) {
-    {
-        let arg0 = event.clone();
-        this.with_mut(|o| o.mut_events().push(arg0))
-    };
+    this.with_mut(|o| o.mut_events().push(event.clone()));
 }
 
 fn event_log_format(this: &EventLog) -> Vec<u16> {
-    {
-        let mut out_1: Vec<Vec<u16>> = Vec::new();
-        for (index_1, item_1) in this
-            .with(|o| o.ref_events().clone())
-            .as_slice()
-            .iter()
-            .enumerate()
-        {
-            let event = item_1;
-            let index: f64 = index_1 as f64;
-            let value_1: Vec<u16> = join_text!(
+    this.events()
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            let index = index as f64;
+            join_text!(
                 __tsr_text_ops::pad(
                     __tsr_int_ops::number_text(index + 1.0).as_slice(),
                     2.0,
@@ -180,13 +167,11 @@ fn event_log_format(this: &EventLog) -> Vec<u16> {
                 .as_slice(),
                 js!(". "),
                 event
-            );
-            out_1.push(value_1);
-        }
-        out_1
-    }
-    .as_slice()
-    .join(js!("\n"))
+            )
+        })
+        .collect::<Vec<_>>()
+        .as_slice()
+        .join(js!("\n"))
 }
 
 fn sleep(ms: f64) -> Promise<()> {
@@ -253,9 +238,7 @@ fn count_words(log: &EventLog, name: Vec<u16>, text: Vec<u16>) -> Promise<f64> {
         __tsr_async::spawn(async move {
             let log = &own_log;
             __tsr_async::wait(Promise::resolved(())).await?;
-            let count: f64 = __tsr_text_ops::split(text.as_slice(), js!(" "), None)
-                .as_slice()
-                .len() as f64;
+            let count: f64 = __tsr_text_ops::split(text.as_slice(), js!(" "), None).len() as f64;
             event_log_add(
                 log,
                 &join_text!(
@@ -317,15 +300,12 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
             },
             Err,
         );
-        let counts: Vec<f64> = __tsr_async::wait(__tsr_async::all({
-            let mut out_5: Vec<Promise<f64>> = Vec::new();
-            for item_5 in SOURCES.as_slice().iter() {
-                let source = item_5;
-                let value_5: Promise<f64> = process(&log, source);
-                out_5.push(value_5);
-            }
-            out_5
-        }))
+        let counts: Vec<f64> = __tsr_async::wait(__tsr_async::all(
+            SOURCES
+                .iter()
+                .map(|source| process(&log, source))
+                .collect::<Vec<_>>(),
+        ))
         .await?;
         event_log_add(
             &log,
@@ -338,16 +318,7 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
                     .collect::<Vec<_>>()
                     .join(js!(" + ")),
                 js!(" = "),
-                __tsr_int_ops::number_text({
-                    let mut acc_7: f64 = 0.0;
-                    for &item_7 in counts.as_slice().iter() {
-                        let n = item_7;
-                        let sum: f64 = acc_7;
-                        let value_7: f64 = sum + n;
-                        acc_7 = value_7;
-                    }
-                    acc_7
-                }),
+                __tsr_int_ops::number_text(counts.iter().fold(0.0, |sum: f64, &n| sum + n)),
                 js!(" words")
             ),
         );

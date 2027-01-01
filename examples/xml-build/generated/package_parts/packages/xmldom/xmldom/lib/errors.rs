@@ -66,12 +66,8 @@ pub(super) fn ends_with_error(value: &Option<Vec<u16>>) -> bool {
     value.is_some()
         && __tsr_text_ops::substring(
             value.as_ref().expect("value is not undefined").as_slice(),
-            value
-                .as_ref()
-                .expect("value is not undefined")
-                .as_slice()
-                .len() as f64
-                - DOM_EXCEPTION_NAME.error.as_slice().len() as f64,
+            value.as_ref().expect("value is not undefined").len() as f64
+                - DOM_EXCEPTION_NAME.error.len() as f64,
             ::core::primitive::f64::INFINITY,
         )
         .as_slice()
@@ -82,19 +78,8 @@ pub(super) fn dom_exception_new(
     message_or_code: Option<__tsr_union::NumberOrString>,
     name_or_message: &Option<Vec<u16>>,
 ) -> JsError {
-    let mut field_name: Vec<u16>;
-    let mut field_message: Vec<u16>;
-    let mut field_own_message: bool;
-    #[allow(unused_assignments)]
-    let mut field_stack: Option<Vec<u16>> = None;
-    #[allow(unused_assignments)]
-    let mut field_cause: Option<Error> = None;
-    field_name = js!("Error").to_vec();
-    field_message = vec![];
-    field_own_message = false;
-    field_stack.take();
-    field_cause.take();
-    field_name = js!("DOMException").to_vec();
+    let mut field_message: Vec<u16> = vec![];
+    let mut field_name: Vec<u16> = js!("DOMException").to_vec();
     // support old way of passing arguments: first argument is a valid number
     if is_valid_dom_exception_code(message_or_code.clone()) {
         field_name = __tsr_array_ops::at(
@@ -120,14 +105,13 @@ pub(super) fn dom_exception_new(
             DOM_EXCEPTION_NAME.error.clone()
         };
     }
-    let this: JsError = Handle::new(JsErrorTsrObject::DOMException {
+    Handle::new(JsErrorTsrObject::DOMException {
         name: field_name,
         message: field_message,
-        tsr_own_message: field_own_message,
-        tsr_stack: field_stack,
-        tsr_cause: field_cause,
-    });
-    this
+        tsr_own_message: false,
+        tsr_stack: None,
+        tsr_cause: None,
+    })
 }
 
 pub(super) const DOM_EXCEPTION_HIERARCHY_REQUEST_ERR: f64 = 3.0;

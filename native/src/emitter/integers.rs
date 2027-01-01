@@ -15,7 +15,7 @@
 //! Anything not proved stays `f64`, so the output is bit-for-bit what JavaScript computes.
 
 use super::{Emitter, Result, Scopes, UNWRAP_MESSAGE, invalid};
-use crate::ir::{Assign, Binary, Expr, Extremum, Math, MathCall, Scalar, Stmt, Unary};
+use crate::ir::{Assign, Binary, Expr, Extremum, Math, MathCall, Scalar, Stmt, Target, Unary};
 use std::collections::{HashMap, HashSet};
 
 mod loops;
@@ -807,6 +807,46 @@ fn counter<'a>(name: &str, op: Assign, value: &Expr, test: &'a Expr) -> Option<W
             inclusive: op == Binary::Ge,
         }),
         _ => None,
+    }
+}
+
+/// Whether a loop whose body assigns `assigned` leaves this whole number as it is, where `quiet`
+/// says that it leaves what objects share as it is.
+fn still(
+    expr: &Expr,
+    assigned: &HashSet<&str>,
+    scope: &Scopes,
+    quiet: impl Fn() -> bool + Copy,
+) -> bool {
+    let kept = |name: &String| {
+        scope
+            .get(name)
+            .is_some_and(|local| !local.mutable && !assigned.contains(name.as_str()))
+    };
+    match strip(expr) {
+        number if literal(number).is_some() => true,
+        Expr::Variable { name } => scope.get(name).is_some() && !assigned.contains(name.as_str()),
+        Expr::Binary {
+            op: Binary::Add | Binary::Sub | Binary::Mul,
+            left,
+            right,
+        } => still(left, assigned, scope, quiet) && still(right, assigned, scope, quiet),
+        Expr::ByteLength { input } | Expr::ArrayLength { input } | Expr::TextLength { input } => {
+            match &**input {
+                Expr::Variable { name } => {
+                    kept(name) && scope.get(name).is_some_and(|local| !local.ty.is_class())
+                }
+                Expr::Load {
+                    target: Target::Field { object, field },
+                } => {
+                    field == "items"
+                        && matches!(&**object, Expr::Variable { name } if kept(name))
+                        && quiet()
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -1895,10 +1935,9 @@ impl Emitter<'_> {
                     _ => "!=",
                 };
                 let (a, b) = distinct(left.operand_as(IntTy::I64), right.operand_as(IntTy::I64));
-                Ok(Some((
-                    Scalar::Bool,
-                    wrap(format!("{a} {symbol} {b}"), false),
-                )))
+                let rust = super::length_comparison(&a, symbol, &b)
+                    .unwrap_or_else(|| format!("{a} {symbol} {b}"));
+                Ok(Some((Scalar::Bool, wrap(rust, false))))
             }
             Expr::Truthy { value } => {
                 if !self.worth(value, scope) {
@@ -1908,10 +1947,10 @@ impl Emitter<'_> {
                     return Ok(None);
                 };
                 let zero = format!("0_{}", value.ty.rust());
-                Ok(Some((
-                    Scalar::Bool,
-                    wrap(format!("{} != {zero}", value.operand()), false),
-                )))
+                let value = value.operand();
+                let rust = super::length_comparison(&value, "!=", &zero)
+                    .unwrap_or_else(|| format!("{value} != {zero}"));
+                Ok(Some((Scalar::Bool, wrap(rust, false))))
             }
             _ => {
                 let worth = match strip(expr) {
@@ -2008,6 +2047,110 @@ impl Emitter<'_> {
             local.ty.rust(),
             unparen(&value)
         )))
+    }
+
+    /// `0..items.len() as i64` for a `for` loop whose whole number goes up or down by one to an end
+    /// that stays the same while the loop runs, and that number's name and plan. The body cannot
+    /// change either.
+    pub(super) fn counting_range<'a>(
+        &self,
+        init: &'a Stmt,
+        test: &Expr,
+        update: &Stmt,
+        body: &[Stmt],
+        scope: &Scopes,
+    ) -> Result<Option<(&'a str, IntLocal, String)>> {
+        let (
+            Stmt::Let {
+                name, value: start, ..
+            },
+            Stmt::Assign {
+                name: changed,
+                op: step @ (Assign::Add | Assign::Sub),
+                value: by,
+            },
+            Expr::Binary { op, left, right },
+        ) = (init, update, strip(test))
+        else {
+            return Ok(None);
+        };
+        let Some(local) = self.planned_int(init) else {
+            return Ok(None);
+        };
+        let assigned = crate::effects::assigned_names(body);
+        let up = match (step, literal(by)) {
+            (Assign::Add, Some(1)) | (Assign::Sub, Some(-1)) => true,
+            (Assign::Add, Some(-1)) | (Assign::Sub, Some(1)) => false,
+            _ => return Ok(None),
+        };
+        if name != changed
+            || !is_name(strip(left), name)
+            || assigned.contains(name.as_str())
+            || crate::effects::expression_names(right).contains(name.as_str())
+            || !still(right, &assigned, scope, || {
+                crate::effects::is_quiet(body, &self.quiet)
+            })
+        {
+            return Ok(None);
+        }
+        let (Some(from), Some(to)) = (
+            self.int_expression(start, scope)?,
+            self.int_expression(right, scope)?,
+        ) else {
+            return Ok(None);
+        };
+        let above = Range::checked(i128::from(to.range.lo) + 1, i128::from(to.range.hi) + 1);
+        if !local.ty.holds(from.range)
+            || !local.ty.holds(to.range)
+            || !above.is_some_and(|above| local.ty.holds(above))
+        {
+            return Ok(None);
+        }
+        // (Clippy takes a range that is always empty for a mistake.)
+        if let (Some(from), Some(to)) = (from.literal, to.literal)
+            && (up && from >= to || !up && from < to + i64::from(*op == Binary::Gt))
+        {
+            return Ok(None);
+        }
+        let operand = |value: &Int| match value.literal {
+            Some(value) => value.to_string(),
+            None => value.as_ty(local.ty),
+        };
+        // (One side of a range of two numbers says their type.)
+        let typed = |low: &Int, high: &Int| match low.literal {
+            Some(_) if high.literal.is_some() => low.as_ty(local.ty),
+            _ => operand(low),
+        };
+        let range = match (up, op) {
+            (true, Binary::Lt) => format!("{}..{}", typed(&from, &to), operand(&to)),
+            (true, Binary::Le) => format!("{}..={}", typed(&from, &to), operand(&to)),
+            (false, Binary::Ge | Binary::Gt) => {
+                let low = match (op, to.literal) {
+                    (Binary::Ge, _) => typed(&to, &from),
+                    (_, Some(low)) => format!("{}_{}", low + 1, local.ty.rust()),
+                    _ => format!("{} + 1", to.operand_as(local.ty)),
+                };
+                match strip(start) {
+                    // `i = items.length - 1` counts the places of `items`.
+                    Expr::Binary {
+                        op: Binary::Sub,
+                        left: length,
+                        right: one,
+                    } if literal(one) == Some(1) => {
+                        let Some(length) = self
+                            .int_expression(length, scope)?
+                            .filter(|length| local.ty.holds(length.range))
+                        else {
+                            return Ok(None);
+                        };
+                        format!("({low}..{}).rev()", operand(&length))
+                    }
+                    _ => format!("({low}..={}).rev()", operand(&from)),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((name, local, range)))
     }
 
     /// A value stored into an integer local, converted to its type.

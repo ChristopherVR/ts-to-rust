@@ -1,3 +1,4 @@
+mod accessors;
 mod aliases;
 mod appends;
 mod bigints;
@@ -265,6 +266,8 @@ pub(crate) struct Emitter<'m> {
     captured: RefCell<Vec<HashSet<String>>>,
     /// Classes by name.
     classes: HashMap<&'m str, ClassInfo<'m>>,
+    /// See `effects::quiet_functions`.
+    quiet: HashSet<&'m str>,
     /// Class names in declaration order.
     class_order: Vec<&'m str>,
     /// The classes of each hierarchy by its root, in declaration order (see `hierarchy`).
@@ -698,6 +701,7 @@ impl<'m> Emitter<'m> {
             late_locals: RefCell::default(),
             caught: RefCell::default(),
             environments: classes::Environments::default(),
+            quiet: crate::effects::quiet_functions(module),
             promises: promise_state,
             loops,
             namespaces: namespace_state,
@@ -1294,6 +1298,7 @@ impl<'m> Emitter<'m> {
         emitter.output.borrow_mut().push_str(&value_keys);
         let uncaught_conflict = emitter.uses_global_name("__tsr_uncaught");
         let dict_helper = emitter.dict_helper;
+        let handles = emitter.handle_fields();
         let enabled = emitter.helper_fragments.into_inner();
         if dict_helper {
             emit_helper(
@@ -1440,6 +1445,7 @@ impl<'m> Emitter<'m> {
             output.insert_str(header, &line);
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
+        let output = accessors::with_methods(&output, &handles);
         // (By the names as emitted.)
         let stems: HashMap<&str, String> = emitter
             .files
@@ -2132,7 +2138,7 @@ impl<'m> Emitter<'m> {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
                     let value = fallen_off(*result);
                     let none = if self.current_fallible.get() {
-                        format!("::core::result::Result::Ok({value})")
+                        succeeded(value)
                     } else {
                         value.to_owned()
                     };
@@ -3177,6 +3183,20 @@ impl<'m> Emitter<'m> {
                 let stop = self.expression(value, scope)?;
                 self.line(depth, &format!("{};", stop.rust));
             }
+            Stmt::Expr {
+                value:
+                    value @ Expr::Mutate {
+                        target,
+                        op: crate::ir::Mutation::Increment,
+                        args,
+                    },
+            } => {
+                let change = match self.increment(target, args, scope)? {
+                    Some(change) => change,
+                    None => format!("{};", self.expression(value, scope)?.rust),
+                };
+                self.line(depth, &change);
+            }
             Stmt::Expr { value } => {
                 if !matches!(
                     value,
@@ -4093,6 +4113,40 @@ impl<'m> Emitter<'m> {
         {
             return invalid("for loop init and update must be declarations or assignments");
         }
+        if let ([init], Some(test), [update]) = (init, test, update)
+            && let Some((name, local, range)) =
+                self.counting_range(init, test, update, body, scope)?
+        {
+            scope.enter();
+            let outcome = (|| {
+                self.bind_local(
+                    scope,
+                    name,
+                    Local {
+                        ty: Scalar::F64,
+                        mutable: false,
+                        borrowed: false,
+                    },
+                )?;
+                scope.mark_int(name, local);
+                let used = crate::effects::used_names(body).contains(name)
+                    || crate::effects::nested_names(body).contains(name);
+                let counter = if used {
+                    self.emitted_name(name, scope).to_owned()
+                } else {
+                    "_".to_owned()
+                };
+                let start = self.output.borrow().len();
+                self.line(depth, &format!("for {counter} in {range} {{"));
+                self.loop_body(start, depth, Loop::Plain, labels, || {
+                    self.block(body, scope, result, depth, Loop::Plain)
+                })?;
+                self.line(depth, "}");
+                Ok(())
+            })();
+            scope.exit();
+            return outcome;
+        }
         self.line(depth, "{");
         scope.enter();
         let outcome = (|| {
@@ -4722,6 +4776,30 @@ impl<'m> Emitter<'m> {
             live,
             each,
         )?;
+        // A function takes an array or a string as a slice, which the chain does not make of it.
+        let sliced = self
+            .expression_type(input, scope)?
+            .element()
+            .is_some_and(|element| element.is_sequence() || element == Scalar::Text);
+        if !live
+            && let Some(chain) = iterator_chain(op, ty, result, label, &start, &body, |name| {
+                let whole = || {
+                    self.lent_text.iter().any(|(function, index)| {
+                        *index == 0 && self.emitted_name(function, scope) == name
+                    })
+                };
+                !scope.uses_emitted(name) && (!sliced || whole())
+            })
+        {
+            return Ok((
+                ty,
+                if receiver.is_empty() {
+                    chain
+                } else {
+                    format!("{{\n    {receiver}\n    {chain}\n}}")
+                },
+            ));
+        }
         let mut text = String::from("{\n");
         // Resolve the callback's array before evaluating a reducer's seed.
         if !receiver.is_empty() {
@@ -5424,7 +5502,7 @@ impl<'m> Emitter<'m> {
                 self.statements(body, &mut inner, result, 1, Loop::Outside)?;
                 let value = fallen_off(result);
                 let none = if fallible {
-                    format!("::core::result::Result::Ok({value})")
+                    succeeded(value)
                 } else {
                     value.to_owned()
                 };
@@ -6316,15 +6394,9 @@ impl<'m> Emitter<'m> {
         } else {
             String::new()
         };
-        let item = format!("__tsr_item_{label}");
+        let mut item = format!("__tsr_item_{label}");
         let position = format!("__tsr_index_{label}");
         let mut prologue = Vec::new();
-        // Copied elements are numbers or booleans; the others are borrowed from the array.
-        let element_value = if element.is_owned() {
-            format!("{item}.clone()")
-        } else {
-            item.clone()
-        };
         if let Some(name) = &callback.element
             && used.contains(name.as_str())
         {
@@ -6338,8 +6410,19 @@ impl<'m> Emitter<'m> {
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);
-            prologue.push(format!("let {emitted} = {item};"));
+            if live || in_place || mapping {
+                prologue.push(format!("let {emitted} = {item};"));
+            } else {
+                // The loop's own variable is the callback's parameter.
+                item = emitted.to_owned();
+            }
         }
+        // Copied elements are numbers or booleans; the others are borrowed from the array.
+        let element_value = if element.is_owned() {
+            format!("{item}.clone()")
+        } else {
+            item.clone()
+        };
         if let Some(name) = &callback.index
             && used.contains(name.as_str())
         {
@@ -6428,6 +6511,18 @@ impl<'m> Emitter<'m> {
             let view = match owner {
                 Some(name) => name,
                 None => self.array_view(input, scope)?,
+            };
+            // (A `Vec` lends its elements itself. Clippy asks for an array in place of `vec!`.)
+            let view = match view.strip_suffix(".as_slice()") {
+                Some(array)
+                    if is_path(array)
+                        || array.ends_with(')')
+                            && !array.ends_with(".iter()")
+                            && !array.starts_with(['(', '{']) =>
+                {
+                    array.to_owned()
+                }
+                _ => view,
             };
             (pattern, format!("{view}.iter()"))
         };
@@ -7300,7 +7395,7 @@ impl<'m> Emitter<'m> {
             value = inner.to_owned();
         }
         if self.current_fallible.get() {
-            Ok(format!("::core::result::Result::Ok({value})"))
+            Ok(succeeded(&value))
         } else {
             Ok(value)
         }
@@ -8486,7 +8581,9 @@ impl<'m> Emitter<'m> {
             // `x >= a && x < b` of plain operands is a range test (Clippy's
             // manual_range_contains); `||` of the negated tests stays as written (for NaN the
             // range form differs), with one operand hidden from the lint.
-            if let Some(rust) = range_test(&left, op, &right) {
+            if let Some(rust) = range_test(&left, op, &right)
+                .or_else(|| length_comparison(&left, &op.to_string(), &right))
+            {
                 return wrap(rust);
             }
             // A leading block (or `match`, `if`) in an ungrouped tail can be parsed as a
@@ -11624,7 +11721,7 @@ impl<'m> Emitter<'m> {
                     // (Not set, it reads as the same value.)
                     (defined, format!("{}.unwrap_or_default()", value.rust))
                 } else {
-                    (defined, format!("{}.expect({UNWRAP_MESSAGE})", value.rust))
+                    (defined, defined_value(&value.rust, defined))
                 }
             }
             Expr::Expect { value, error } => {
@@ -11687,8 +11784,12 @@ impl<'m> Emitter<'m> {
                     Scalar::Bool => value.rust,
                     ty if ty == Scalar::date() => format!("{}.is_truthy()", value.rust),
                     Scalar::F64 => {
-                        self.require_helpers(&["truthy"]);
-                        format!("self::{}::truthy({})", self.int_module(), value.rust)
+                        if let Some(rust) = length_comparison(&value.rust, "!=", "0") {
+                            rust
+                        } else {
+                            self.require_helpers(&["truthy"]);
+                            format!("self::{}::truthy({})", self.int_module(), value.rust)
+                        }
                     }
                     Scalar::OptionalNumber => {
                         self.require_helpers(&["truthy"]);
@@ -11755,6 +11856,32 @@ impl<'m> Emitter<'m> {
                 let value = self
                     .render_expression(value, scope, true)?
                     .expect(ty, "unary operand")?;
+                // `!items.length`: a length is no number here.
+                if *op == Unary::Not
+                    && let Some(rest) = without_parens(&value).strip_prefix('!')
+                    && rest.ends_with(".is_empty()")
+                    && length(&format!(
+                        "{}.len() as f64",
+                        rest.trim_end_matches(".is_empty()")
+                    ))
+                    .is_some()
+                {
+                    return Ok(Rendered {
+                        ty,
+                        rust: rest.to_owned(),
+                    });
+                }
+                if *op == Unary::Not
+                    && let Some(rest) = without_parens(&value).strip_prefix('!')
+                    && rest.ends_with("().is_empty())")
+                    && is_path(rest.split(".with(|o| o.ref_").next().unwrap_or_default())
+                    && rest.matches(".with(").count() == 1
+                {
+                    return Ok(Rendered {
+                        ty,
+                        rust: rest.to_owned(),
+                    });
+                }
                 let operator = if *op == Unary::Positive {
                     ""
                 } else if *op == Unary::Neg {
@@ -12644,16 +12771,8 @@ impl<'m> Emitter<'m> {
                     .expression(value, scope)?
                     .expect(Scalar::F64, "math argument")?;
                 let rust = if *name == Math::Round {
-                    let number = self.fresh_pattern_name("__tsr_round_number");
-                    let floor = self.fresh_pattern_name("__tsr_round_floor");
-                    // ECMA-262 Math.round: ties toward +infinity, and negative zero on [-0.5, 0).
-                    // Compare the fractional part instead of adding 0.5 before rounding.
-                    format!(
-                        "{{ let {number} = {arg}; if !{number}.is_finite() || {number} == 0.0 {{ {number} }} \
-                         else if (-0.5..0.0).contains(&{number}) {{ -0.0_f64 }} \
-                         else {{ let {floor} = {number}.floor(); \
-                         if {number} - {floor} < 0.5 {{ {floor} }} else {{ {floor} + 1.0 }} }} }}"
-                    )
+                    self.require_helpers(&["round"]);
+                    format!("self::{}::round({arg})", self.int_module())
                 } else if *name == Math::Sign {
                     // `signum` gives 1 for +0 and -1 for -0; JavaScript keeps the zero.
                     let number = self.fresh_pattern_name("__tsr_sign_number");
@@ -15284,4 +15403,463 @@ fn lent_text_params(module: &Module) -> HashSet<(&str, usize)> {
         }
     }
     lent
+}
+
+/// A loop that only gathers what one expression gives for each element, as the iterator chain a
+/// person would write: `names.iter().map(|name| ...).collect::<Vec<_>>()`. An expression that
+/// leaves the loop (`?`, `return`, `.await`) keeps the loop.
+fn iterator_chain(
+    op: &CallbackOp,
+    ty: Scalar,
+    result: Scalar,
+    label: usize,
+    start: &str,
+    body: &str,
+    function: impl Fn(&str) -> bool,
+) -> Option<String> {
+    // The line that opens the loop, which may hold callbacks of some statements itself.
+    let mut depth = 0usize;
+    let opened = body.match_indices('\n').find_map(|(end, _)| {
+        let from = body[..end].rfind('\n').map_or(0, |at| at + 1);
+        let mut at = from;
+        while at < end {
+            if let Some(next) = paths::skipped(body, at) {
+                at = next;
+                continue;
+            }
+            match body.as_bytes()[at] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            at += 1;
+        }
+        (depth == 1 && body[..end].ends_with(" {")).then_some(end)
+    })?;
+    let (head, body) = (body[..opened].trim(), &body[opened + 1..]);
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let [lines @ .., "}"] = lines.as_slice() else {
+        return None;
+    };
+    let (pattern, iterator) = head
+        .strip_prefix("for ")?
+        .strip_suffix(" {")?
+        .split_once(" in ")?;
+    let bound = format!("let __tsr_value_{label}: {result} = ");
+    let at = lines.iter().position(|line| line.starts_with(&bound))?;
+    // (A comment before the one expression goes in front of it.)
+    let (notes, prologue): (Vec<&str>, Vec<&str>) = lines[..at]
+        .iter()
+        .partition(|line| crate::comments::is_mark(line));
+    // A callback of some statements is a block, which ends where the `let` began.
+    let block;
+    let (value, after) = if lines[at].strip_prefix(&bound) == Some("{") {
+        let written: Vec<&str> = body.lines().skip(at).collect();
+        let pad = &written[0][..written[0].len() - written[0].trim_start().len()];
+        let end = written
+            .iter()
+            .position(|line| *line == format!("{pad}}};"))?;
+        // (Variables a callback changes stay with a loop, where that is plain to see.)
+        let changes = |line: &&str| {
+            let line = line.trim_start();
+            !line.starts_with("let ")
+                && !line.starts_with("//")
+                && line.contains("= ")
+                && line.ends_with(';')
+        };
+        if written[1..end].iter().any(changes) {
+            return None;
+        }
+        block = format!("{{\n{}\n{pad}}}", written[1..end].join("\n"));
+        (block.as_str(), &lines[at + end + 1..])
+    } else {
+        let value = lines[at].strip_prefix(&bound)?.strip_suffix(';')?;
+        if value.contains(';') {
+            return None;
+        }
+        (without_parens(value), &lines[at + 1..])
+    };
+    let leaves = |text: &str| {
+        text.contains('?')
+            || text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| {
+                    matches!(
+                        word,
+                        "return"
+                            | "break"
+                            | "continue"
+                            | "await"
+                            | "Arc"
+                            | "Box"
+                            | "panic"
+                            | "__tsr_catch"
+                    )
+                })
+    };
+    // `polygons.map(polygon => turned(polygon))`, where the function may throw: the first error
+    // ends the collecting, as it ends the loop.
+    let (value, fallible) = match value.strip_suffix('?') {
+        Some(call) if matches!(op, CallbackOp::Map | CallbackOp::MapDense) => (call, true),
+        _ => (value, false),
+    };
+    if leaves(value) || iterator.contains('?') || iterator.starts_with('{') {
+        return None;
+    }
+    let accumulator = format!("__tsr_acc_{label}");
+    // What is bound before the value: the index as a number, and a reducer's total.
+    let mut index = None;
+    let mut total = None;
+    for line in prologue {
+        let (name, given) = line
+            .strip_prefix("let ")?
+            .strip_suffix(';')?
+            .split_once(" = ")?;
+        if given == accumulator {
+            total = Some(name.to_owned());
+        } else if given == format!("__tsr_index_{label} as f64") {
+            index = Some(name.to_owned());
+        } else {
+            return None;
+        }
+    }
+    let uses = |name: &str, text: &str| {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == name)
+    };
+    // The pattern of an element alone, or after its index.
+    let element = match pattern.strip_prefix(&format!("(__tsr_index_{label}, ")) {
+        Some(rest) => rest.strip_suffix(')')?,
+        None => pattern,
+    };
+    let name = element.trim_start_matches('&');
+    let shown = if uses(name, value) { element } else { "_" };
+    let pick = |by_reference: bool| {
+        let lent = |pattern: &str| {
+            if by_reference && pattern != "_" {
+                format!("&{pattern}")
+            } else {
+                pattern.to_owned()
+            }
+        };
+        match &index {
+            Some(name) => {
+                let plain = name.split(':').next().unwrap_or(name);
+                // (Said once, the index is made a number there.)
+                if !value.starts_with("{\n")
+                    && let [before, after] = value.split(plain).collect::<Vec<_>>()[..]
+                    && !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                    && !after
+                        .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '(' | ':'))
+                    && !value.contains(['|', '"'])
+                {
+                    // (`Cell { x, y }` names the field and what it is.)
+                    let mut open = Vec::new();
+                    for c in before.chars() {
+                        match c {
+                            '(' | '[' | '{' => open.push(c),
+                            ')' | ']' | '}' => drop(open.pop()),
+                            _ => {}
+                        }
+                    }
+                    let field = open.last() == Some(&'{')
+                        && before.trim_end().ends_with(['{', ','])
+                        && after.trim_start().starts_with([',', '}']);
+                    let field = if field {
+                        format!("{plain}: ")
+                    } else {
+                        String::new()
+                    };
+                    return (
+                        lent(&format!("({plain}, {shown})")),
+                        format!("{before}{field}({plain} as f64){after}"),
+                    );
+                }
+                (
+                    lent(&format!("({plain}, {shown})")),
+                    match value.strip_prefix("{\n") {
+                        // (A block of its own takes the index in.)
+                        Some(rest) => format!("{{\nlet {plain} = {plain} as f64;\n{rest}"),
+                        None => format!("{{ let {plain} = {plain} as f64; {value} }}"),
+                    },
+                )
+            }
+            None => (lent(shown), value.to_owned()),
+        }
+    };
+    let out = format!("__tsr_out_{label}");
+    let gathered = format!("__tsr_value_{label}");
+    let copied = if element.starts_with('&') {
+        "copied"
+    } else {
+        "cloned"
+    };
+    let owned = if copied == "copied" {
+        name.to_owned()
+    } else {
+        format!("{name}.clone()")
+    };
+    let alone = pattern == element;
+    // `Vec<_>`: the elements' type is what the callback gives, where that says it.
+    let collected = |value: &str| {
+        let text = ty.to_string();
+        if fallible {
+            return "collect::<::core::result::Result<::std::vec::Vec<_>, _>>()?".to_owned();
+        }
+        let unclear = ["None", "Vec::new", "vec![", "into(", "default()"];
+        if text.starts_with("::std::vec::Vec<") && !unclear.iter().any(|part| value.contains(part))
+        {
+            "collect::<::std::vec::Vec<_>>()".to_owned()
+        } else {
+            format!("collect::<{text}>()")
+        }
+    };
+    // `|name| f(name)` is `f`.
+    let closure = |pattern: &str, value: &str| {
+        let called = value.strip_suffix(&format!("({pattern})"));
+        match called {
+            Some(name) if is_path(name) && is_path(pattern) && function(name) => name.to_owned(),
+            _ => format!("|{pattern}| {value}"),
+        }
+    };
+    let chain = match op {
+        // `items.map(item => item)` copies the array.
+        CallbackOp::Map | CallbackOp::MapDense
+            if alone && value == owned && !fallible && iterator.ends_with(".iter()") =>
+        {
+            format!("{}.to_vec()", iterator.strip_suffix(".iter()")?)
+        }
+        CallbackOp::Map | CallbackOp::MapDense if after == [format!("{out}.push({gathered});")] => {
+            let (pattern, value) = pick(false);
+            format!(
+                "{iterator}.map({}).{}",
+                closure(&pattern, &value),
+                collected(&value)
+            )
+        }
+        CallbackOp::Filter
+            if alone
+                && after
+                    == [
+                        format!("if {gathered} {{"),
+                        format!("{out}.push({owned});"),
+                        "}".to_owned(),
+                    ] =>
+        {
+            let (pattern, value) = pick(true);
+            format!(
+                "{iterator}.filter(|{pattern}| {value}).{copied}().{}",
+                collected("")
+            )
+        }
+        CallbackOp::FlatMap
+            if after == [format!("{out}.extend({gathered});")]
+                && value != name
+                && value != owned =>
+        {
+            let (pattern, value) = pick(false);
+            format!(
+                "{iterator}.flat_map({}).{}",
+                closure(&pattern, &value),
+                collected(&value)
+            )
+        }
+        CallbackOp::Some | CallbackOp::Every => {
+            let (pattern, value) = pick(false);
+            let method = if *op == CallbackOp::Some {
+                "any"
+            } else {
+                "all"
+            };
+            // `numbers.some(n => n === limit)`
+            let sought = value
+                .strip_prefix(&format!("{name} == "))
+                .or_else(|| value.strip_suffix(&format!(" == {name}")))
+                .filter(|sought| *op == CallbackOp::Some && is_path(sought) && *sought != name)
+                .filter(|_| alone && copied == "copied");
+            match (sought, iterator.strip_suffix(".iter()")) {
+                (Some(sought), Some(array)) => format!("{array}.contains(&{sought})"),
+                _ => format!("{iterator}.{method}({})", closure(&pattern, &value)),
+            }
+        }
+        CallbackOp::Find | CallbackOp::FindLast
+            if alone
+                && after.get(1)
+                    == Some(
+                        &format!("{out} = ::core::option::Option::Some({owned});").as_str(),
+                    ) =>
+        {
+            let (pattern, value) = pick(true);
+            format!("{iterator}.find(|{pattern}| {value}).{copied}()")
+        }
+        CallbackOp::FindIndex if alone => {
+            let (pattern, value) = pick(false);
+            format!(
+                "{iterator}.position({}).map_or(-1.0, |at| at as f64)",
+                closure(&pattern, &value)
+            )
+        }
+        CallbackOp::Reduce | CallbackOp::ReduceRight => {
+            let (pattern, value) = pick(false);
+            let initial = start
+                .strip_prefix(&format!("let mut {accumulator}: {result} = "))?
+                .strip_suffix(';')?;
+            let total = total?;
+            if initial.contains(['?', ';']) {
+                return None;
+            }
+            // `tests.reduce((all, test) => all && test, true)`
+            let name = total.split(':').next()?.trim_start_matches("mut ");
+            let (method, joined, other) = if initial == "true" {
+                ("all", " && ", " || ")
+            } else {
+                ("any", " || ", " && ")
+            };
+            let rest = value
+                .strip_prefix(&format!("{name}{joined}"))
+                .filter(|_| matches!(initial, "true" | "false") && *op == CallbackOp::Reduce)
+                .filter(|rest| !uses(name, rest) && !rest.contains(other));
+            match rest {
+                Some(rest) => {
+                    let rest = without_parens(rest);
+                    format!("{iterator}.{method}(|{pattern}| {rest})")
+                }
+                None => format!("{iterator}.fold({initial}, |{total}, {pattern}| {value})"),
+            }
+        }
+        _ => return None,
+    };
+    if notes.is_empty() {
+        return Some(chain);
+    }
+    let place = chain[iterator.len().min(chain.len())..]
+        .find("| ")
+        .map(|at| iterator.len() + at + 2);
+    Some(match place.map(|place| chain.split_at(place)) {
+        Some((before, after)) if after.starts_with(value) => format!(
+            "{before}{{\n{}\n{value}\n}}{}",
+            notes.join("\n"),
+            &after[value.len()..]
+        ),
+        _ => format!("{} {chain}", notes.join(" ")),
+    })
+}
+
+/// Whether the Rust is a name, a path or a number: `limit`, `self::__tsr_text_ops::trim`, `2.0`.
+fn is_path(rust: &str) -> bool {
+    !rust.is_empty()
+        && rust
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.'))
+}
+
+/// `strip_outer_parens`, but for a tuple.
+fn without_parens(rust: &str) -> &str {
+    let inner = strip_outer_parens(rust);
+    if has_top_level_comma(inner) {
+        rust
+    } else {
+        inner
+    }
+}
+
+/// `Ok(value)`, or the `Result` itself where `value` is a list collected from a callback that may
+/// fail, with its `?`.
+fn succeeded(value: &str) -> String {
+    match value.strip_suffix('?') {
+        Some(result)
+            if result.ends_with(".collect::<::core::result::Result<::std::vec::Vec<_>, _>>()")
+                && !result.contains('?')
+                && !result.starts_with('{') =>
+        {
+            result.to_owned()
+        }
+        _ => format!("::core::result::Result::Ok({value})"),
+    }
+}
+
+/// The value an optional expression holds: `items[i as usize]` for the element of an array at a
+/// whole number, which stops the program too where there is none.
+fn defined_value(rust: &str, ty: Scalar) -> String {
+    let element = rust
+        .strip_prefix("self::__tsr_array_ops::at(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.split_once(", "))
+        .map(|(items, index)| (items.strip_suffix(".as_slice()").unwrap_or(items), index))
+        .filter(|(items, _)| is_path(items) && !items.contains(':'))
+        .and_then(|(items, index)| {
+            let digits = index.strip_suffix("_f64");
+            if let Some(digits) = digits.filter(|digits| {
+                digits.len() < 10 && digits.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                return Some(format!("{items}[{digits}]"));
+            }
+            // (No array has an element at what a negative number is as a `usize`.)
+            let whole = index
+                .strip_prefix("::core::primitive::f64::from(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .or_else(|| index.strip_suffix(" as f64"))?;
+            let whole = without_parens(whole);
+            is_path(whole).then(|| format!("{items}[{whole} as usize]"))
+        });
+    match element {
+        Some(element) if ty.is_owned() => format!("{element}.clone()"),
+        Some(element) => element,
+        None => format!("{rust}.expect({UNWRAP_MESSAGE})"),
+    }
+}
+
+/// The length `value` is, converted to the numbers of JavaScript: `items.len()` for
+/// `items.len() as f64`.
+fn length(value: &str) -> Option<&str> {
+    let value = without_parens(value);
+    let value = value
+        .strip_suffix(" as f64")
+        .or_else(|| value.strip_suffix(" as i64"))?;
+    // One expression with its method calls, not `first + items.len()`.
+    let mut depth = 0usize;
+    for byte in value.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            b'"' | b'\'' => return None,
+            _ if depth > 0
+                || byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'.' | b':') => {}
+            _ => return None,
+        }
+    }
+    (value.ends_with(".len()") || value.contains(".with(|o| o.ref_") && value.ends_with(".len())"))
+        .then_some(value)
+}
+
+/// A comparison of a length with a whole number or another length as Rust has it:
+/// `items.is_empty()`, `items.len() > 2`.
+fn length_comparison(left: &str, op: &str, right: &str) -> Option<String> {
+    if !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+        return None;
+    }
+    let left = length(left)?;
+    if let Some(right) = length(right) {
+        return Some(format!("{left} {op} {right}"));
+    }
+    let number = right
+        .strip_suffix("_f64")
+        .or_else(|| right.strip_suffix("_i64"))
+        .unwrap_or(right);
+    if number.len() > 9 || number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let empty = match (op, number) {
+        ("==" | "<=", "0") | ("<", "1") => true,
+        ("!=" | ">", "0") | (">=", "1") => false,
+        // (Always so, or never.)
+        (_, "0") => return None,
+        _ => return Some(format!("{left} {op} {number}")),
+    };
+    let negate = if empty { "" } else { "!" };
+    Some(match left.strip_suffix(".len())") {
+        Some(held) => format!("{negate}{held}.is_empty())"),
+        None => format!("{negate}{}.is_empty()", left.strip_suffix(".len()")?),
+    })
 }

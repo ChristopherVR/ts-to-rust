@@ -84,6 +84,23 @@ pub(super) fn number_text(value: f64) -> ::std::vec::Vec<u16> {
     text.encode_utf16().collect()
 }
 
+/// `Math.round`: a half goes up, and what rounds to zero from below is -0.
+pub(super) fn round(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        value
+    } else if (-0.5..0.0).contains(&value) {
+        -0.0
+    } else {
+        // (Adding 0.5 first would round the sum.)
+        let floor = value.floor();
+        if value - floor < 0.5 {
+            floor
+        } else {
+            floor + 1.0
+        }
+    }
+}
+
 /// `i++` / `i--` (the old value) and `++i` / `--i` (the new value) as expressions.
 pub(super) fn increment(place: &mut f64, delta: f64, prefix: bool) -> f64 {
     let old = *place;

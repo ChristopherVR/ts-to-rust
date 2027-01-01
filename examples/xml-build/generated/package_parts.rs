@@ -16,7 +16,7 @@
     clippy::enum_variant_names,
     clippy::ineffective_bit_mask,
     clippy::large_enum_variant,
-    clippy::let_and_return,
+    clippy::len_without_is_empty,
     clippy::let_unit_value,
     clippy::manual_clamp,
     clippy::manual_range_contains,
@@ -53,6 +53,7 @@
     clippy::useless_let_if_seq,
     clippy::useless_vec,
     clippy::while_immutable_condition,
+    clippy::wrong_self_convention,
     dead_code,
     path_statements,
     unreachable_patterns,
@@ -218,6 +219,20 @@ impl JsErrorTsrObject {
     }
 }
 
+impl Handle<JsErrorTsrObject> {
+    pub fn name(&self) -> Vec<u16> {
+        self.with(|o| o.ref_name().clone())
+    }
+
+    pub fn message(&self) -> Vec<u16> {
+        self.with(|o| o.ref_message().clone())
+    }
+
+    pub fn tsr_cause(&self) -> Option<Error> {
+        self.with(|o| o.ref_tsr_cause().clone())
+    }
+}
+
 impl __tsr_object::Object for JsErrorTsrObject {}
 
 const CONTENT_TYPES_NS: &[u16] =
@@ -242,7 +257,7 @@ pub fn content_types(parts: &[Part]) -> Result<Vec<u16>, Error> {
         Some(None),
     )?;
     let types: Node = doc
-        .with(|o| o.ref_document_element().clone())
+        .document_element()
         .expect("value is not undefined")
         .expect("value is not undefined");
     let defaults: Vec<Vec<Vec<u16>>> = vec![
@@ -253,9 +268,8 @@ pub fn content_types(parts: &[Part]) -> Result<Vec<u16>, Error> {
         vec![js!("xml").to_vec(), js!("application/xml").to_vec()],
     ];
     for entry0 in defaults.as_slice().iter() {
-        let extension: Vec<u16> = __tsr_array_ops::at(entry0, 0.0).expect("value is not undefined");
-        let content_type: Vec<u16> =
-            __tsr_array_ops::at(entry0, 1.0).expect("value is not undefined");
+        let extension: Vec<u16> = entry0[0].clone();
+        let content_type: Vec<u16> = entry0[1].clone();
         let entry: Node = document_create_element_ns(
             &doc,
             &Some(CONTENT_TYPES_NS.to_vec()),
@@ -291,7 +305,7 @@ pub fn package_relationships(main_part: Vec<u16>, title: Vec<u16>) -> Result<Vec
         Some(None),
     )?;
     let root: Node = doc
-        .with(|o| o.ref_document_element().clone())
+        .document_element()
         .expect("value is not undefined")
         .expect("value is not undefined");
     node_append_child(
@@ -302,12 +316,11 @@ pub fn package_relationships(main_part: Vec<u16>, title: Vec<u16>) -> Result<Vec
         vec![OFFICE_DOCUMENT.to_vec(), main_part.clone()],
         vec![CORE_PROPERTIES.to_vec(), js!("/docProps/core.xml").to_vec()],
     ];
-    for (index_0, item_0) in targets.as_slice().iter().enumerate() {
-        let entry = item_0;
+    for (index_0, entry) in targets.iter().enumerate() {
         let index: f64 = index_0 as f64;
         {
-            let type_: Vec<u16> = __tsr_array_ops::at(entry, 0.0).expect("value is not undefined");
-            let target: Vec<u16> = __tsr_array_ops::at(entry, 1.0).expect("value is not undefined");
+            let type_: Vec<u16> = entry[0].clone();
+            let target: Vec<u16> = entry[1].clone();
             let relationship: Node = document_create_element_ns(
                 &doc,
                 &Some(RELATIONSHIPS_NS.to_vec()),
@@ -384,7 +397,7 @@ pub fn document_part(paragraphs: f64) -> Result<Vec<u16>, Error> {
         &js!("w:body").to_vec(),
     )?;
     node_append_child(
-        &doc.with(|o| o.ref_document_element().clone())
+        &doc.document_element()
             .expect("value is not undefined")
             .expect("value is not undefined"),
         &body,
@@ -405,43 +418,39 @@ pub fn document_part(paragraphs: f64) -> Result<Vec<u16>, Error> {
                     __tsr_int_ops::number_text(i * 7919.0 % 1000000.0)
                 ),
             )?;
-            {
-                let mut r: i32 = 0_i32;
-                while i64::from(r) < 3_i64 {
-                    let run: Node = document_create_element_ns(
-                        &doc,
-                        &Some(WORDPROCESSING_NS.to_vec()),
-                        &js!("w:r").to_vec(),
-                    )?;
-                    let text: Node = document_create_element_ns(
-                        &doc,
-                        &Some(WORDPROCESSING_NS.to_vec()),
-                        &js!("w:t").to_vec(),
-                    )?;
-                    if i64::from(r) == 1_i64 {
-                        element_set_attribute(
-                            &text,
-                            js!("xml:space").to_vec(),
-                            &js!("preserve").to_vec(),
-                        )?;
-                    }
-                    node_append_child(
+            for r in 0_i32..3 {
+                let run: Node = document_create_element_ns(
+                    &doc,
+                    &Some(WORDPROCESSING_NS.to_vec()),
+                    &js!("w:r").to_vec(),
+                )?;
+                let text: Node = document_create_element_ns(
+                    &doc,
+                    &Some(WORDPROCESSING_NS.to_vec()),
+                    &js!("w:t").to_vec(),
+                )?;
+                if i64::from(r) == 1 {
+                    element_set_attribute(
                         &text,
-                        &document_create_text_node(
-                            &doc,
-                            &Some(join_text!(
-                                js!("Paragraph "),
-                                __tsr_int_ops::number_text(i),
-                                js!(", run "),
-                                __tsr_int_ops::number_text(f64::from(r)),
-                                js!(": <tags> & \"quotes\" ")
-                            )),
-                        )?,
+                        js!("xml:space").to_vec(),
+                        &js!("preserve").to_vec(),
                     )?;
-                    node_append_child(&run, &text)?;
-                    node_append_child(&paragraph, &run)?;
-                    r += 1_i32;
                 }
+                node_append_child(
+                    &text,
+                    &document_create_text_node(
+                        &doc,
+                        &Some(join_text!(
+                            js!("Paragraph "),
+                            __tsr_int_ops::number_text(i),
+                            js!(", run "),
+                            __tsr_int_ops::number_text(f64::from(r)),
+                            js!(": <tags> & \"quotes\" ")
+                        )),
+                    )?,
+                )?;
+                node_append_child(&run, &text)?;
+                node_append_child(&paragraph, &run)?;
             }
             node_append_child(&body, &paragraph)?;
             i += 1.0;
@@ -984,12 +993,8 @@ pub mod __tsr_union;
 
 /// What a `throw` of an instance of an error class throws: the error, holding the object.
 fn __tsr_error_of(thrown: JsError) -> Error {
-    let __tsr_cause = thrown.with(|o| o.ref_tsr_cause().clone());
-    let error = Error::object(
-        thrown.with(|o| o.ref_name().clone()),
-        thrown.with(|o| o.ref_message().clone()),
-        thrown,
-    );
+    let __tsr_cause = thrown.tsr_cause();
+    let error = Error::object(thrown.name(), thrown.message(), thrown);
     match __tsr_cause {
         Some(cause) => error.with_cause(cause),
         None => error,

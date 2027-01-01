@@ -4,20 +4,13 @@
 
 // Shapes the TypeScript had, which Rust's tools would remark on.
 #![allow(
-    clippy::almost_swapped,
-    clippy::assign_op_pattern,
-    clippy::branches_sharing_code,
     clippy::duplicated_attributes,
-    clippy::manual_clamp,
-    clippy::manual_swap,
     clippy::match_single_binding,
-    clippy::misrefactored_assign_op,
     clippy::no_effect,
     clippy::only_used_in_recursion,
     clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::redundant_closure_call,
-    clippy::self_assignment,
     clippy::unnecessary_operation,
     clippy::unnecessary_to_owned,
     clippy::useless_vec,
@@ -183,56 +176,68 @@ impl TextStatsTsrObject {
     }
 }
 
+#[allow(clippy::len_without_is_empty, clippy::wrong_self_convention)]
+impl Handle<TextStatsTsrObject> {
+    pub fn counts(&self) -> Map<Vec<u16>, f64> {
+        self.with(|o| o.ref_counts().clone())
+    }
+
+    pub fn lines(&self) -> f64 {
+        self.with(|o| *o.ref_lines())
+    }
+
+    pub fn blank_lines(&self) -> f64 {
+        self.with(|o| *o.ref_blank_lines())
+    }
+
+    pub fn words(&self) -> f64 {
+        self.with(|o| *o.ref_words())
+    }
+
+    pub fn characters(&self) -> f64 {
+        self.with(|o| *o.ref_characters())
+    }
+
+    pub fn longest_line(&self) -> Vec<u16> {
+        self.with(|o| o.ref_longest_line().clone())
+    }
+
+    pub fn set_longest_line(&self, value: Vec<u16>) {
+        self.with_mut(|o| *o.mut_longest_line() = value);
+    }
+}
+
 impl __tsr_object::Object for TextStatsTsrObject {}
 
-#[allow(clippy::needless_late_init)]
-#[allow(clippy::let_and_return)]
 pub fn text_stats_new() -> TextStats {
-    let mut field_counts: Map<Vec<u16>, f64>;
-    let mut field_lines: i32;
-    let mut field_blank_lines: i32;
-    let mut field_words: i32;
-    let mut field_characters: i32;
-    let mut field_longest_line: Vec<u16>;
-    field_counts = Map::<Vec<u16>, f64>::new();
-    field_lines = 0_i32;
-    field_blank_lines = 0_i32;
-    field_words = 0_i32;
-    field_characters = 0_i32;
-    field_longest_line = vec![];
-    let this: TextStats = Handle::new(TextStatsTsrObject::TextStats {
-        counts: field_counts,
-        lines: f64::from(field_lines),
-        blank_lines: f64::from(field_blank_lines),
-        words: f64::from(field_words),
-        characters: f64::from(field_characters),
-        longest_line: field_longest_line,
-    });
-    this
+    Handle::new(TextStatsTsrObject::TextStats {
+        counts: Map::<Vec<u16>, f64>::new(),
+        lines: 0.0,
+        blank_lines: 0.0,
+        words: 0.0,
+        characters: 0.0,
+        longest_line: vec![],
+    })
 }
 
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(clippy::never_loop)]
 pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     this.with_mut(|o| {
+        *o.mut_lines() += 1.0;
         {
-            let value = (*o.ref_lines()) + 1.0;
-            *o.mut_lines() = value;
-        }
-        {
-            let value = (*o.ref_characters()) + line.as_slice().len() as f64;
-            *o.mut_characters() = value;
+            let __tsr_value = (*o.ref_characters()) + line.len() as f64;
+            *o.mut_characters() = __tsr_value;
         }
     });
     if __tsr_text_ops::trimmed(line.as_slice(), true, true) == [].as_slice() {
         this.with_mut(|o| {
-            let value = (*o.ref_blank_lines()) + 1.0;
-            *o.mut_blank_lines() = value;
+            *o.mut_blank_lines() += 1.0;
         });
         return;
     }
-    if line.as_slice().len() as f64 > this.with(|o| o.ref_longest_line().len() as f64) {
-        this.with_mut(|o| *o.mut_longest_line() = line.clone());
+    if line.len() > this.with(|o| o.ref_longest_line().len()) {
+        this.set_longest_line(line.clone());
     }
     let mut capture_0: Vec<u16> = Vec::new();
     for match_ in __tsr_regex::matches(
@@ -245,10 +250,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
             &capture_0
         };
         this.with_mut(|o| {
-            {
-                let value = (*o.ref_words()) + 1.0;
-                *o.mut_words() = value;
-            }
+            *o.mut_words() += 1.0;
             o.mut_counts().update_ref(word.as_slice(), |__tsr_entry| {
                 __tsr_entry.unwrap_or(0.0) + 1.0
             });
@@ -257,6 +259,13 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
 }
 
 #[allow(
+    clippy::self_assignment,
+    clippy::assign_op_pattern,
+    clippy::misrefactored_assign_op,
+    clippy::manual_swap,
+    clippy::almost_swapped,
+    clippy::manual_clamp,
+    clippy::branches_sharing_code,
     clippy::useless_let_if_seq,
     unreachable_patterns,
     clippy::single_match,
@@ -269,7 +278,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
 )]
 pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
     let mut entries: Vec<WordCount> = Vec::<WordCount>::new();
-    for (word, &count) in this.with(|o| o.ref_counts().clone()).iter() {
+    for (word, &count) in this.counts().iter() {
         entries.push(WordCount {
             word: word.clone(),
             count,
@@ -315,63 +324,34 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
     __tsr_array_ops::slice(entries.as_slice(), 0.0, limit)
 }
 
-#[allow(
-    clippy::nonminimal_bool,
-    clippy::overly_complex_bool_expr,
-    clippy::neg_cmp_op_on_partial_ord
-)]
 pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
-    let average: f64 = this.with(|o| *o.ref_words())
-        / __tsr_int_ops::max([
-            1.0,
-            this.with(|o| *o.ref_lines()) - this.with(|o| *o.ref_blank_lines()),
-        ]);
+    let average: f64 = this.words() / __tsr_int_ops::max([1.0, this.lines() - this.blank_lines()]);
     vec![
         join_text!(
             js!("lines:          "),
-            __tsr_int_ops::number_text(this.with(|o| *o.ref_lines())),
+            __tsr_int_ops::number_text(this.lines()),
             js!(" ("),
-            __tsr_int_ops::number_text(this.with(|o| *o.ref_blank_lines())),
+            __tsr_int_ops::number_text(this.blank_lines()),
             js!(" blank)")
         ),
         join_text!(
             js!("words:          "),
-            __tsr_int_ops::number_text(this.with(|o| *o.ref_words())),
+            __tsr_int_ops::number_text(this.words()),
             js!(" ("),
             __tsr_int_ops::number_text(this.with(|o| o.ref_counts().size())),
             js!(" distinct)")
         ),
         join_text!(
             js!("characters:     "),
-            __tsr_int_ops::number_text(this.with(|o| *o.ref_characters()))
+            __tsr_int_ops::number_text(this.characters())
         ),
         join_text!(
             js!("words per line: "),
-            __tsr_int_ops::number_text(
-                ({
-                    let round_number = average * 100.0;
-                    if !round_number.is_finite() || round_number == 0.0 {
-                        round_number
-                    } else if (-0.5..0.0).contains(&round_number) {
-                        -0.0
-                    } else {
-                        let round_floor = round_number.floor();
-                        if round_number - round_floor < 0.5 {
-                            round_floor
-                        } else {
-                            round_floor + 1.0
-                        }
-                    }
-                }) / 100.0
-            )
+            __tsr_int_ops::number_text(__tsr_int_ops::round(average * 100.0) / 100.0)
         ),
         join_text!(
             js!("longest line:   \""),
-            __tsr_text_ops::trimmed(
-                this.with(|o| o.ref_longest_line().clone()).as_slice(),
-                true,
-                true
-            ),
+            __tsr_text_ops::trimmed(this.longest_line().as_slice(), true, true),
             js!("\"")
         ),
     ]
@@ -379,42 +359,29 @@ pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
     .join(js!("\n"))
 }
 
-#[allow(clippy::same_item_push)]
 pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
     let stats: TextStats = text_stats_new();
     for line in __tsr_text_ops::split_prefixed(text.as_slice(), 13, 10).map(<[u16]>::to_vec) {
         text_stats_add_line(&stats, line);
     }
     let width: f64 = {
-        let values_1: Vec<f64> = {
-            let mut out_4: Vec<f64> = Vec::new();
-            for item_4 in text_stats_top_words(&stats, limit).as_slice().iter() {
-                let entry = item_4;
-                let value_4: f64 = entry.word.as_slice().len() as f64;
-                out_4.push(value_4);
-            }
-            out_4
-        };
-        let source_1 = values_1.as_slice();
-        let mut acc_1: f64 = f64::NEG_INFINITY;
-        for &item_1 in source_1.iter() {
-            let item = item_1;
-            let extremum: f64 = acc_1;
-            let value_1: f64 = __tsr_int_ops::max([extremum, item]);
-            acc_1 = value_1;
-        }
-        acc_1
-    };
-    let rows: Vec<Vec<u16>> = {
-        let mut out_5: Vec<Vec<u16>> = Vec::new();
-        for (index_5, item_5) in text_stats_top_words(&stats, limit)
-            .as_slice()
+        let values_1: Vec<f64> = text_stats_top_words(&stats, limit)
             .iter()
-            .enumerate()
-        {
-            let entry = item_5;
-            let index: f64 = index_5 as f64;
-            let value_5: Vec<u16> = join_text!(
+            .map(|entry| entry.word.len() as f64)
+            .collect::<Vec<_>>();
+        let source_1 = values_1.as_slice();
+        source_1
+            .iter()
+            .fold(f64::NEG_INFINITY, |extremum: f64, &item| {
+                __tsr_int_ops::max([extremum, item])
+            })
+    };
+    let rows: Vec<Vec<u16>> = text_stats_top_words(&stats, limit)
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let index = index as f64;
+            join_text!(
                 __tsr_text_ops::pad(
                     __tsr_int_ops::number_text(index + 1.0).as_slice(),
                     2.0,
@@ -426,11 +393,9 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
                 __tsr_text_ops::pad(entry.word.as_slice(), width, &[32], false),
                 js!("  "),
                 __tsr_int_ops::number_text(entry.count)
-            );
-            out_5.push(value_5);
-        }
-        out_5
-    };
+            )
+        })
+        .collect::<Vec<_>>();
     join_text!(
         text_stats_summary(&stats).as_slice(),
         js!("\n\ntop "),

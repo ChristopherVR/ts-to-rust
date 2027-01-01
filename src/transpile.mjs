@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { shortenConstructor } from './constructors.mjs';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
@@ -11106,6 +11107,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const outer = unshared(conditionalTypes.get(node));
         if (elementOf(outer) && !tupleOf(outer)) type = outer;
       }
+      // `[[1, 2], []]`: the empty list (`never[]` too) is one of what the list around it holds.
+      const listed = list => {
+        const own = unshared(valueType(checker.getTypeAtLocation(list)) ?? '');
+        if (elementOf(own)) return own;
+        const outer = ts.isArrayLiteralExpression(list.parent) ? listed(list.parent) : undefined;
+        const inner = outer && !tupleOf(outer) ? unshared(elementOf(outer)) : '';
+        return elementOf(inner) ? inner : undefined;
+      };
+      if (!elementOf(type)) type = listed(node) ?? type;
       if (!elementOf(type) && node.elements.length > 0 && !node.elements.some(ts.isOmittedExpression)) {
         // E.g. `[...Object.values(record), x]` where TS types `Object.values(iface)` as `any[]`,
         // but lowering each element yields a uniform concrete element type.
@@ -36779,6 +36789,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       ctorState = undefined;
       currentThis = savedThis;
     }
+    shortenConstructor(body, new Set(fieldLocals.values()), new Set(params.map(param => param.name)));
     emitFunction(binding.name, params, binding.result, body, Boolean(info.exported));
     markSource(emitted.at(-1), info.ctor);
   }

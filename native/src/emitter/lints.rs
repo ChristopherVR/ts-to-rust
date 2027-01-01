@@ -69,6 +69,28 @@ fn emit_allows(result: &mut String, mut lints: Vec<&'static str>) {
     }
 }
 
+/// Whether a closure of `item` only calls something with what it is given: `|b| map(b)`, where
+/// `map` is a parameter that is used again.
+fn calls_alone(item: &str) -> bool {
+    item.match_indices("(|").any(|(at, _)| {
+        let Some((name, body)) = item[at + 2..].split_once("| ") else {
+            return false;
+        };
+        // (Parentheses around the call, or what it calls, are left out later.)
+        let body = body.trim_start_matches('(');
+        let called = body
+            .bytes()
+            .take_while(|byte| super::paths::part_of_name(*byte))
+            .count();
+        called > 0
+            && body[called..]
+                .trim_start_matches(')')
+                .strip_prefix('(')
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with(')'))
+    })
+}
+
 /// `x` of the text `call x )` where the closing parenthesis ends the whole text.
 pub(super) fn sole_argument<'a>(text: &'a str, call: &str) -> Option<&'a str> {
     let inner = text.strip_prefix(call)?.strip_suffix(')')?;
@@ -228,6 +250,13 @@ fn shapes(item: &str) -> Vec<&'static str> {
     if item.contains("': ") || item.contains("'__tsr_") {
         lints.push("unused_labels");
     }
+    // (An array the program writes out is empty or not for good.)
+    if item.contains(".is_empty()") && [": [", "= ["].iter().any(|form| item.contains(form)) {
+        lints.push("clippy::const_is_empty");
+    }
+    if item.contains(".is_empty() {") && item.contains(".pop().expect(") {
+        lints.push("clippy::manual_while_let_some");
+    }
     if item.contains("match ") {
         lints.extend([
             "unreachable_patterns",
@@ -241,7 +270,7 @@ fn shapes(item: &str) -> Vec<&'static str> {
             "clippy::redundant_pattern_matching",
         ]);
     }
-    if item.contains("move |") || item.contains("|__") {
+    if item.contains("move |") || item.contains("|__") || calls_alone(item) {
         lints.extend([
             "clippy::redundant_closure",
             "clippy::redundant_closure_call",

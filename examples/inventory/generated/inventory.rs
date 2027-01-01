@@ -5,27 +5,20 @@
 
 // Shapes the TypeScript had, which Rust's tools would remark on.
 #![allow(
-    clippy::almost_swapped,
-    clippy::assign_op_pattern,
-    clippy::branches_sharing_code,
     clippy::duplicated_attributes,
     clippy::enum_variant_names,
     clippy::large_enum_variant,
-    clippy::let_and_return,
-    clippy::manual_clamp,
-    clippy::manual_swap,
+    clippy::len_without_is_empty,
     clippy::match_single_binding,
-    clippy::misrefactored_assign_op,
-    clippy::needless_late_init,
     clippy::neg_cmp_op_on_partial_ord,
     clippy::no_effect,
     clippy::only_used_in_recursion,
     clippy::ptr_arg,
     clippy::same_item_push,
-    clippy::self_assignment,
     clippy::unnecessary_operation,
     clippy::unnecessary_to_owned,
     clippy::useless_vec,
+    clippy::wrong_self_convention,
     dead_code,
     path_statements,
     unused_assignments,
@@ -208,6 +201,20 @@ impl JsErrorTsrObject {
     }
 }
 
+impl Handle<JsErrorTsrObject> {
+    pub fn name(&self) -> Vec<u16> {
+        self.with(|o| o.ref_name().clone())
+    }
+
+    pub fn message(&self) -> Vec<u16> {
+        self.with(|o| o.ref_message().clone())
+    }
+
+    pub fn tsr_cause(&self) -> Option<Error> {
+        self.with(|o| o.ref_tsr_cause().clone())
+    }
+}
+
 impl __tsr_object::Object for JsErrorTsrObject {}
 
 /// A shared handle to an instance of a class in the `Item` hierarchy.
@@ -301,6 +308,32 @@ impl ItemTsrObject {
     }
 }
 
+impl Handle<ItemTsrObject> {
+    pub fn sku(&self) -> Vec<u16> {
+        self.with(|o| o.ref_sku().clone())
+    }
+
+    pub fn name(&self) -> Vec<u16> {
+        self.with(|o| o.ref_name().clone())
+    }
+
+    pub fn unit_cents(&self) -> f64 {
+        self.with(|o| *o.ref_unit_cents())
+    }
+
+    pub fn quantity(&self) -> f64 {
+        self.with(|o| *o.ref_quantity())
+    }
+
+    pub fn author(&self) -> Vec<u16> {
+        self.with(|o| o.ref_author().clone())
+    }
+
+    pub fn best_before(&self) -> Date {
+        self.with(|o| o.ref_best_before().clone())
+    }
+}
+
 impl __tsr_object::Object for ItemTsrObject {}
 
 /// A shared handle to an instance of a class in the `Inventory` hierarchy.
@@ -338,38 +371,30 @@ impl InventoryTsrObject {
     }
 }
 
+impl Handle<InventoryTsrObject> {
+    pub fn items(&self) -> Map<Vec<u16>, Item> {
+        self.with(|o| o.ref_items().clone())
+    }
+
+    pub fn movements(&self) -> Vec<Movement> {
+        self.with(|o| o.ref_movements().clone())
+    }
+}
+
 impl __tsr_object::Object for InventoryTsrObject {}
 
 const DAY_MS: f64 = 86400000.0;
 
 pub fn inventory_error_new(message: Vec<u16>) -> JsError {
-    let mut field_name: Vec<u16>;
-    let mut field_message: Vec<u16>;
-    let mut field_own_message: bool;
-    #[allow(unused_assignments)]
-    let mut field_cause: Option<Error> = None;
-    field_name = js!("Error").to_vec();
-    field_message = vec![];
-    field_own_message = false;
-    field_cause.take();
-    field_message = message.clone();
-    field_own_message = true;
-    field_name = js!("InventoryError").to_vec();
-    let this: JsError = Handle::new(JsErrorTsrObject::InventoryError {
-        name: field_name,
-        message: field_message,
-        tsr_own_message: field_own_message,
-        tsr_cause: field_cause,
-    });
-    this
+    Handle::new(JsErrorTsrObject::InventoryError {
+        name: js!("InventoryError").to_vec(),
+        message,
+        tsr_own_message: true,
+        tsr_cause: None,
+    })
 }
 
 pub fn out_of_stock_error_new(sku: Vec<u16>, requested: f64, available: f64) -> JsError {
-    let mut field_name: Vec<u16>;
-    let mut field_message: Vec<u16>;
-    let mut field_own_message: bool;
-    #[allow(unused_assignments)]
-    let mut field_cause: Option<Error> = None;
     let message_1: Vec<u16> = join_text!(
         sku.as_slice(),
         js!(": requested "),
@@ -378,26 +403,17 @@ pub fn out_of_stock_error_new(sku: Vec<u16>, requested: f64, available: f64) -> 
         __tsr_int_ops::number_text(available),
         js!(" in stock")
     );
-    field_name = js!("Error").to_vec();
-    field_message = vec![];
-    field_own_message = false;
-    field_cause.take();
-    field_message = message_1.clone();
-    field_own_message = true;
-    field_name = js!("InventoryError").to_vec();
-    field_name = js!("OutOfStockError").to_vec();
-    let this: JsError = Handle::new(JsErrorTsrObject::OutOfStockError {
-        name: field_name,
-        message: field_message,
-        tsr_own_message: field_own_message,
-        tsr_cause: field_cause,
-    });
-    this
+    Handle::new(JsErrorTsrObject::OutOfStockError {
+        name: js!("OutOfStockError").to_vec(),
+        message: message_1,
+        tsr_own_message: true,
+        tsr_cause: None,
+    })
 }
 
 /// Unit price in cents on the given day.
 pub fn item_price_on(this: &Item, __day: Date) -> f64 {
-    this.with(|o| *o.ref_unit_cents())
+    this.unit_cents()
 }
 
 pub fn book_new(
@@ -407,28 +423,13 @@ pub fn book_new(
     quantity: f64,
     author: Vec<u16>,
 ) -> Item {
-    let mut field_sku: Vec<u16>;
-    let mut field_name: Vec<u16>;
-    let mut field_unit_cents: f64;
-    let mut field_quantity: f64;
-    let mut field_author: Vec<u16>;
-    let sku_2: Vec<u16> = sku.clone();
-    let name_2: Vec<u16> = name.clone();
-    let unit_cents_2: f64 = unit_cents;
-    let quantity_2: f64 = quantity;
-    field_sku = sku_2.clone();
-    field_name = name_2.clone();
-    field_unit_cents = unit_cents_2;
-    field_quantity = quantity_2;
-    field_author = author.clone();
-    let this: Item = Handle::new(ItemTsrObject::Book {
-        sku: field_sku,
-        name: field_name,
-        unit_cents: field_unit_cents,
-        quantity: field_quantity,
-        author: field_author,
-    });
-    this
+    Handle::new(ItemTsrObject::Book {
+        sku,
+        name,
+        unit_cents,
+        quantity,
+        author,
+    })
 }
 
 pub fn book_get_category(_this: &Item) -> Vec<u16> {
@@ -442,28 +443,13 @@ pub fn perishable_new(
     quantity: f64,
     best_before: Date,
 ) -> Item {
-    let mut field_sku: Vec<u16>;
-    let mut field_name: Vec<u16>;
-    let mut field_unit_cents: f64;
-    let mut field_quantity: f64;
-    let mut field_best_before: Date;
-    let sku_3: Vec<u16> = sku.clone();
-    let name_3: Vec<u16> = name.clone();
-    let unit_cents_3: f64 = unit_cents;
-    let quantity_3: f64 = quantity;
-    field_sku = sku_3.clone();
-    field_name = name_3.clone();
-    field_unit_cents = unit_cents_3;
-    field_quantity = quantity_3;
-    field_best_before = best_before.clone();
-    let this: Item = Handle::new(ItemTsrObject::Perishable {
-        sku: field_sku,
-        name: field_name,
-        unit_cents: field_unit_cents,
-        quantity: field_quantity,
-        best_before: field_best_before,
-    });
-    this
+    Handle::new(ItemTsrObject::Perishable {
+        sku,
+        name,
+        unit_cents,
+        quantity,
+        best_before,
+    })
 }
 
 pub fn perishable_get_category(_this: &Item) -> Vec<u16> {
@@ -473,55 +459,35 @@ pub fn perishable_get_category(_this: &Item) -> Vec<u16> {
 /// Half price within three days of the best-before date, free (to clear) after it.
 #[allow(clippy::manual_midpoint, clippy::manual_div_ceil)]
 pub fn perishable_price_on(this: &Item, day: Date) -> f64 {
-    let days_left: f64 =
-        ((this.with(|o| o.ref_best_before().clone()).time() - day.time()) / DAY_MS).floor();
+    let days_left: f64 = ((this.best_before().time() - day.time()) / DAY_MS).floor();
     if days_left < 0.0 {
         return 0.0;
     }
     if days_left <= 3.0 {
-        return {
-            let round_number = this.with(|o| *o.ref_unit_cents()) / 2.0;
-            if !round_number.is_finite() || round_number == 0.0 {
-                round_number
-            } else if (-0.5..0.0).contains(&round_number) {
-                -0.0
-            } else {
-                let round_floor = round_number.floor();
-                if round_number - round_floor < 0.5 {
-                    round_floor
-                } else {
-                    round_floor + 1.0
-                }
-            }
-        };
+        return __tsr_int_ops::round(this.unit_cents() / 2.0);
     }
-    this.with(|o| *o.ref_unit_cents())
+    this.unit_cents()
 }
 
 pub fn inventory_new() -> Inventory {
-    let mut field_items: Map<Vec<u16>, Item>;
-    let mut field_movements: Vec<Movement>;
-    field_items = Map::<Vec<u16>, Item>::new();
-    field_movements = Vec::<Movement>::new();
-    let this: Inventory = Handle::new(InventoryTsrObject::Inventory {
-        items: field_items,
-        movements: field_movements,
-    });
-    this
+    Handle::new(InventoryTsrObject::Inventory {
+        items: Map::<Vec<u16>, Item>::new(),
+        movements: Vec::<Movement>::new(),
+    })
 }
 
 #[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 pub fn inventory_add(this: &Inventory, item: &Item, at: Date) -> Result<(), Error> {
-    if __tsr_object::operand(item.with(|o| o.ref_sku().clone()).as_slice(), |__tsr_key| {
+    if __tsr_object::operand(item.sku().as_slice(), |__tsr_key| {
         this.with(|o| o.ref_items().has(__tsr_key))
     }) {
         return Err(__tsr_error_of(inventory_error_new(join_text!(
             js!("duplicate SKU "),
-            item.with(|o| o.ref_sku().clone())
+            item.sku()
         ))));
     }
     {
-        let arg0 = item.with(|o| o.ref_sku().clone());
+        let arg0 = item.sku();
         let arg1 = item.clone();
         this.with_mut(|o| {
             o.mut_items().set(arg0, arg1);
@@ -529,8 +495,8 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: Date) -> Result<(), Erro
     };
     {
         let arg0 = Movement {
-            sku: item.with(|o| o.ref_sku().clone()),
-            change: item.with(|o| *o.ref_quantity()),
+            sku: item.sku(),
+            change: item.quantity(),
             at: at.clone(),
         };
         this.with_mut(|o| o.mut_movements().push(arg0))
@@ -560,30 +526,16 @@ pub fn inventory_take(this: &Inventory, sku: Vec<u16>, count: f64, at: Date) -> 
             join_text!(js!("invalid count "), __tsr_int_ops::number_text(count)),
         ));
     }
-    if count
-        > item
-            .as_ref()
-            .expect("value is not undefined")
-            .with(|o| *o.ref_quantity())
-    {
+    if count > item.as_ref().expect("value is not undefined").quantity() {
         return Err(__tsr_error_of(out_of_stock_error_new(
             sku.clone(),
             count,
-            item.as_ref()
-                .expect("value is not undefined")
-                .with(|o| *o.ref_quantity()),
+            item.as_ref().expect("value is not undefined").quantity(),
         )));
     }
-    {
-        let __tsr_value = item
-            .as_ref()
-            .expect("value is not undefined")
-            .with(|o| *o.ref_quantity())
-            - count;
-        item.as_ref()
-            .expect("value is not undefined")
-            .with_mut(|o| *o.mut_quantity() = __tsr_value);
-    }
+    item.as_ref()
+        .expect("value is not undefined")
+        .with_mut(|o| *o.mut_quantity() -= count);
     {
         let arg0 = Movement {
             sku: sku.clone(),
@@ -597,27 +549,27 @@ pub fn inventory_take(this: &Inventory, sku: Vec<u16>, count: f64, at: Date) -> 
 
 pub fn inventory_value_on(this: &Inventory, day: Date) -> f64 {
     let mut cents: f64 = 0.0;
-    for item in this.with(|o| o.ref_items().clone()).values() {
-        cents += item_price_on_dyn(item, day.clone()) * item.with(|o| *o.ref_quantity());
+    for item in this.items().values() {
+        cents += item_price_on_dyn(item, day.clone()) * item.quantity();
     }
     cents
 }
 
-#[allow(clippy::needless_range_loop)]
+#[allow(
+    clippy::manual_clamp,
+    clippy::branches_sharing_code,
+    clippy::needless_range_loop
+)]
 pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> {
     let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
-    for item in this.with(|o| o.ref_items().clone()).values() {
+    for item in this.items().values() {
         let extra: Vec<u16> = if item.with(|o| matches!(o, ItemTsrObject::Book { .. })) {
-            join_text!(
-                js!(", \"author\": \""),
-                item.with(|o| o.ref_author().clone()),
-                js!("\"")
-            )
+            join_text!(js!(", \"author\": \""), item.author(), js!("\""))
         } else if item.with(|o| matches!(o, ItemTsrObject::Perishable { .. })) {
             join_text!(
                 js!(", \"bestBefore\": \""),
                 __tsr_text_ops::slice(
-                    item.with(|o| o.ref_best_before().clone())
+                    item.best_before()
                         .to_json()
                         .ok_or_else(|| Error::new(
                             "RangeError",
@@ -634,11 +586,11 @@ pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> 
         };
         lines.push(join_text!(
             js!("    { \"sku\": \""),
-            item.with(|o| o.ref_sku().clone()),
+            item.sku(),
             js!("\", \"category\": \""),
             item_get_category_dyn(item),
             js!("\", \"quantity\": "),
-            __tsr_int_ops::number_text(item.with(|o| *o.ref_quantity())),
+            __tsr_int_ops::number_text(item.quantity()),
             js!(", "),
             join_text!(
                 js!("\"price\": "),
@@ -650,8 +602,7 @@ pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> 
     }
     let history: Vec<Vec<u16>> = {
         let mut out_0: Vec<Vec<u16>> = Vec::new();
-        for item_0 in this.with(|o| o.ref_movements().clone()).as_slice().iter() {
-            let m = item_0;
+        for m in this.movements().iter() {
             let value_0: Vec<u16> = join_text!(
                 js!("    \""),
                 m.at.to_json().ok_or_else(|| Error::new(
@@ -824,18 +775,12 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
                         .value
                         .as_deref()
                         .and_then(|value| value.downcast_ref::<JsError>())
-                        .map_or_else(
-                            || reason.name(),
-                            |object| object.with(|o| o.ref_name().clone()),
-                        ),
+                        .map_or_else(|| reason.name(), |object| object.name()),
                     &reason
                         .value
                         .as_deref()
                         .and_then(|value| value.downcast_ref::<JsError>())
-                        .map_or_else(
-                            || reason.message(),
-                            |object| object.with(|o| o.ref_message().clone()),
-                        ),
+                        .map_or_else(|| reason.message(), |object| object.message()),
                 )
             }));
         }
@@ -852,18 +797,12 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
                     .value
                     .as_deref()
                     .and_then(|value| value.downcast_ref::<JsError>())
-                    .map_or_else(
-                        || reason.name(),
-                        |object| object.with(|o| o.ref_name().clone()),
-                    ),
+                    .map_or_else(|| reason.name(), |object| object.name()),
                 &reason
                     .value
                     .as_deref()
                     .and_then(|value| value.downcast_ref::<JsError>())
-                    .map_or_else(
-                        || reason.message(),
-                        |object| object.with(|o| o.ref_message().clone()),
-                    ),
+                    .map_or_else(|| reason.message(), |object| object.message()),
             )
         }));
     }
@@ -906,12 +845,8 @@ pub mod __tsr_error;
     clippy::redundant_pattern_matching
 )]
 fn __tsr_error_of(thrown: JsError) -> Error {
-    let __tsr_cause = thrown.with(|o| o.ref_tsr_cause().clone());
-    let error = Error::object(
-        thrown.with(|o| o.ref_name().clone()),
-        thrown.with(|o| o.ref_message().clone()),
-        thrown,
-    );
+    let __tsr_cause = thrown.tsr_cause();
+    let error = Error::object(thrown.name(), thrown.message(), thrown);
     match __tsr_cause {
         Some(cause) => error.with_cause(cause),
         None => error,

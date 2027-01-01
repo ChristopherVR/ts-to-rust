@@ -14,7 +14,7 @@
 
 use super::{ClassInfo, Emitter, Global, Result, Scopes, identifier, invalid, standardized_name};
 use crate::ir::{Expr, InspectClass, Module, Mutation, Scalar, Target};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// A resolved load or store target: the statements that evaluate the object, the receiver
@@ -25,6 +25,51 @@ struct Place {
     receiver: String,
     ty: Scalar,
     accessor: Option<String>,
+    /// What the prelude's only statement gives the receiver's name to, if it can be written as
+    /// the receiver itself.
+    object: Option<String>,
+}
+
+impl Place {
+    /// The place without the local that holds its object, where nothing else is evaluated before
+    /// the lock is taken: `a.with(|o| o.ref_b().clone()).with(...)`.
+    fn direct(mut self) -> Self {
+        if self.prelude.len() == 1
+            && let Some(object) = self.object.take()
+        {
+            self.prelude.clear();
+            self.receiver = object;
+        }
+        self
+    }
+}
+
+/// Whether the Rust is a path with calls and fields after it, so that a method call may follow.
+fn is_chain(rust: &str) -> bool {
+    if !rust.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':')
+        || rust.contains(['"', '\''])
+        || [
+            "if ", "match ", "unsafe ", "loop ", "return ", "break ", "move ",
+        ]
+        .iter()
+        .any(|word| rust.starts_with(word))
+    {
+        return false;
+    }
+    let mut depth = 0_usize;
+    for c in rust.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => match depth.checked_sub(1) {
+                Some(less) => depth = less,
+                None => return false,
+            },
+            _ if depth > 0 || c.is_alphanumeric() => {}
+            '_' | '.' | ':' | '?' | '!' => {}
+            _ => return false,
+        }
+    }
+    depth == 0
 }
 
 /// Owned function values on reference cycles. A closure captures copies of its locals; when
@@ -112,8 +157,35 @@ impl<'m> Emitter<'m> {
         let mut emitted_fields: HashMap<(&str, &str), String> = HashMap::new();
         let mut seen: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut ir_names: HashMap<&str, HashSet<&str>> = HashMap::new();
+        // What a handle shares is `items` or `entries`, or another name if objects have a field of
+        // that name.
+        let is_shared = |class: &crate::ir::Class| {
+            class.base.is_none()
+                && class.fields.len() == 1
+                && class.fields[0].name == "items"
+                && shared_kind(&class.name).is_some()
+        };
+        let free = |names: [&'static str; 3]| {
+            names
+                .into_iter()
+                .find(|name| {
+                    !module.classes.iter().any(|class| {
+                        !is_shared(class)
+                            && class
+                                .fields
+                                .iter()
+                                .any(|field| standardized_name(&field.name, false) == *name)
+                    })
+                })
+                .unwrap_or(names[0])
+        };
+        let (items, entries) = (
+            free(["items", "elements", "contents"]),
+            free(["entries", "members", "held"]),
+        );
         for class in &module.classes {
             let root = chains[class.name.as_str()][0].name.as_str();
+            let shared = is_shared(class);
             for field in &class.fields {
                 if matches!(field.ty, Scalar::Bytes | Scalar::DataView) {
                     return invalid("class fields cannot hold borrowed byte views");
@@ -145,6 +217,13 @@ impl<'m> Emitter<'m> {
                     .join("_");
                 if emitted.is_empty() || identifier(&emitted).is_err() {
                     emitted.insert_str(0, "field_");
+                }
+                if shared {
+                    emitted = match shared_kind(&class.name) {
+                        Some("array") => items,
+                        _ => entries,
+                    }
+                    .to_owned();
                 }
                 while !names.insert(emitted.clone()) {
                     emitted.push('_');
@@ -459,19 +538,43 @@ impl<'m> Emitter<'m> {
                 )
                 .expect("writing to a String");
             }
-            if let (Some(kind), [(field, _)]) = (shared, self.classes[root].chain.as_slice()) {
+            if let (Some(kind), [(field, emitted)]) = (shared, self.classes[root].chain.as_slice())
+            {
                 writeln!(
                     text,
-                    "\n#[allow(dead_code)]\nimpl self::__tsr_object::Handle<{object}> {{\n    /// A new shared {kind} of `items`.\n    pub fn of(items: {}) -> Self {{\n        Self::new({object}::{root} {{ items }})\n    }}\n}}",
+                    "\n#[allow(dead_code)]\nimpl self::__tsr_object::Handle<{object}> {{\n    /// A new shared {kind} of `{emitted}`.\n    pub fn of({emitted}: {}) -> Self {{\n        Self::new({object}::{root} {{ {emitted} }})\n    }}\n}}",
                     field.ty
                 )
                 .expect("writing to a String");
             }
+            text.push_str(&super::accessors::mark(root));
             text.push_str(&self.object_impl(root, &variants, &cycles));
             self.in_file(root, &mut text, start);
         }
         self.output.borrow_mut().push_str(&text);
         Ok(())
+    }
+
+    /// The fields of each hierarchy, for the methods of its handle.
+    pub(super) fn handle_fields(&self) -> BTreeMap<String, super::accessors::Class> {
+        let mut classes: BTreeMap<String, super::accessors::Class> = BTreeMap::new();
+        for name in &self.class_order {
+            let info = &self.classes[name];
+            let inherited = info.base.map_or(0, |base| self.classes[base].chain.len());
+            classes
+                .entry(info.root.clone())
+                .or_insert_with(|| super::accessors::Class {
+                    fields: Vec::new(),
+                    array: self.shared_collection(&info.root) == Some("array"),
+                })
+                .fields
+                .extend(
+                    info.chain[inherited..]
+                        .iter()
+                        .map(|(field, emitted)| (emitted.clone(), field.ty)),
+                );
+        }
+        classes
     }
 
     /// The class hierarchies each hierarchy's fields can reach, directly or through arrays,
@@ -958,6 +1061,7 @@ impl<'m> Emitter<'m> {
                     receiver: self.emitted_globals[name.as_str()].clone(),
                     ty: *ty,
                     accessor: None,
+                    object: None,
                 }),
                 _ => invalid(format!("unknown static field {name}")),
             },
@@ -967,12 +1071,15 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("field {field} read from non-object {ty}"));
                 };
                 let (field_ty, emitted, _) = self.class_field(&root, field)?;
+                let mut direct = None;
                 let (prelude, receiver) = match self.place(object, scope)? {
                     Some((place, _)) => (Vec::new(), place),
                     None => {
                         let temp = self.fresh_local_name("__tsr_object", scope);
                         let value = self.expression(object, scope)?.rust;
-                        (vec![format!("let {temp} = {value};")], temp)
+                        let statement = format!("let {temp} = {value};");
+                        direct = Some(value).filter(|value| is_chain(value));
+                        (vec![statement], temp)
                     }
                 };
                 Ok(Place {
@@ -980,6 +1087,7 @@ impl<'m> Emitter<'m> {
                     receiver,
                     ty: field_ty,
                     accessor: Some(emitted),
+                    object: direct,
                 })
             }
         }
@@ -1004,7 +1112,7 @@ impl<'m> Emitter<'m> {
 
     /// A read of a field: `object.with(|o| o.ref_x().clone())`.
     pub(super) fn load(&self, target: &Target, scope: &Scopes) -> Result<(Scalar, String)> {
-        let place = self.place_of(target, scope)?;
+        let place = self.place_of(target, scope)?.direct();
         let copy = |value: &str| {
             if place.ty.is_owned() {
                 format!("{value}.clone()")
@@ -1036,7 +1144,10 @@ impl<'m> Emitter<'m> {
         read: impl FnOnce(&str) -> String,
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
-        let place = self.place_of(target, scope)?;
+        let mut place = self.place_of(target, scope)?;
+        if operands.is_empty() {
+            place = place.direct();
+        }
         let mut body = match &place.accessor {
             Some(field) if self.holds(&place) => read(&format!("o.ref_{field}()")),
             Some(field) => format!(
@@ -1064,10 +1175,16 @@ impl<'m> Emitter<'m> {
     /// `object.with(|o| o.ref_x().len() as f64)`: the length of a field's array, string or
     /// collection read under the lock instead of copying the value out.
     pub(super) fn load_len(&self, target: &Target, method: &str, scope: &Scopes) -> Result<String> {
-        let place = self.place_of(target, scope)?;
+        let place = self.place_of(target, scope)?.direct();
         let read = match &place.accessor {
             Some(field) if self.holds(&place) => format!("o.ref_{field}().{method}"),
-            Some(field) => format!("{}.with(|o| o.ref_{field}().{method})", place.receiver),
+            Some(field) => match method.split_once(" as ") {
+                Some((method, number)) => format!(
+                    "({}.with(|o| o.ref_{field}().{method}) as {number})",
+                    place.receiver
+                ),
+                None => format!("{}.with(|o| o.ref_{field}().{method})", place.receiver),
+            },
             None => format!("{}.with(|v| v.{method})", place.receiver),
         };
         Ok(wrap_prelude(&place.prelude, read))
@@ -1108,6 +1225,7 @@ impl<'m> Emitter<'m> {
             place.prelude.push(format!("let {temp} = {index};"));
             temp
         };
+        let place = place.direct();
         let read = match &place.accessor {
             Some(field) => format!(
                 "{}.with(|o| self::{module}::{function}(o.ref_{field}().as_slice(), {temp}){convert})",
@@ -1121,10 +1239,64 @@ impl<'m> Emitter<'m> {
         Ok(wrap_prelude(&place.prelude, read))
     }
 
+    /// `object.total += n` of numbers: one change, where `n` only reads locals.
+    fn compound(
+        &self,
+        place: &Place,
+        held: bool,
+        value: &Expr,
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        let Expr::Binary { op, left, right } = value else {
+            return Ok(None);
+        };
+        let sign = match op {
+            crate::ir::Binary::Add => "+",
+            crate::ir::Binary::Sub => "-",
+            crate::ir::Binary::Mul => "*",
+            crate::ir::Binary::Div => "/",
+            _ => return Ok(None),
+        };
+        let (Some(field), Expr::Load { .. }) = (&place.accessor, &**left) else {
+            return Ok(None);
+        };
+        if place.ty != Scalar::F64
+            || !place.prelude.is_empty()
+            || !(Self::only_reads_locals(right, scope)
+                || held && matches!(**right, Expr::Load { .. }))
+        {
+            return Ok(None);
+        }
+        let read = self.expression(left, scope)?;
+        let right = self.expression(right, scope)?;
+        let current = if held {
+            format!("*o.ref_{field}()")
+        } else {
+            format!("{}.with(|o| *o.ref_{field}())", place.receiver)
+        };
+        if read.ty != Scalar::F64
+            || right.ty != Scalar::F64
+            || read.rust != current
+            // (Another field read under the same lock is a number, read before the change.)
+            || names(&right.rust, "o") && !right.rust.starts_with("*o.ref_")
+        {
+            return Ok(None);
+        }
+        let change = format!("*o.mut_{field}() {sign}= {}", right.rust);
+        Ok(Some(if held {
+            format!("{change};")
+        } else {
+            format!("{}.with_mut(|o| {change});", place.receiver)
+        }))
+    }
+
     /// `object.x = value`: the value is evaluated first, then written under a brief lock.
     pub(super) fn store(&self, target: &Target, value: &Expr, scope: &Scopes) -> Result<String> {
         let mut place = self.place_of(target, scope)?;
         let held = self.holds(&place);
+        if let Some(change) = self.compound(&place, held, value, scope)? {
+            return Ok(change);
+        }
         let rendered = self
             .owned_value(value, scope)?
             .expect(place.ty, "stored value")?;
@@ -1143,6 +1315,7 @@ impl<'m> Emitter<'m> {
             place.prelude.push(format!("let {temp} = {rendered};"));
             temp
         };
+        let place = place.direct();
         // The closures' parameters must not hide a variable the value names.
         let parameter = |short: &'static str, long: &'static str| {
             let mut words = value.split(|c: char| !c.is_alphanumeric() && c != '_');
@@ -1171,6 +1344,57 @@ impl<'m> Emitter<'m> {
         })
     }
 
+    /// Whether evaluating `value` only reads locals: it takes no lock, throws nothing and changes
+    /// nothing, so that it may stand inside the change it is an argument of.
+    fn only_reads_locals(value: &Expr, scope: &Scopes) -> bool {
+        match value {
+            Expr::Literal { .. }
+            | Expr::NonFinite { .. }
+            | Expr::TextLiteral { .. }
+            | Expr::Undefined { .. } => true,
+            Expr::Variable { name } => scope.get(name).is_some(),
+            Expr::Some { value } => Self::only_reads_locals(value, scope),
+            _ => false,
+        }
+    }
+
+    /// `object.count++` whose value nothing uses: `object.with_mut(|o| *o.mut_count() += 1.0);`.
+    pub(super) fn increment(
+        &self,
+        target: &Target,
+        args: &[Expr],
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        let [Expr::Literal { value: delta, .. }, _] = args else {
+            return Ok(None);
+        };
+        let place = self.place_of(target, scope)?;
+        let Ok(delta) = delta.parse::<f64>() else {
+            return Ok(None);
+        };
+        if place.ty != Scalar::F64 {
+            return Ok(None);
+        }
+        let held = self.holds(&place);
+        let place = place.direct();
+        let sign = if delta < 0.0 { "-" } else { "+" };
+        let change = match &place.accessor {
+            Some(field) => format!("*o.mut_{field}() {sign}= {:?}", delta.abs()),
+            None => format!("*v {sign}= {:?}", delta.abs()),
+        };
+        let binding = if place.accessor.is_some() { "o" } else { "v" };
+        let change = if held {
+            change
+        } else {
+            format!("{}.with_mut(|{binding}| {change})", place.receiver)
+        };
+        Ok(Some(if place.prelude.is_empty() {
+            format!("{change};")
+        } else {
+            format!("{{ {} {change}; }}", place.prelude.join(" "))
+        }))
+    }
+
     /// An in-place change of a collection held in a field: arguments first, then one lock.
     pub(super) fn mutate(
         &self,
@@ -1188,6 +1412,17 @@ impl<'m> Emitter<'m> {
             place.prelude.push(format!("let {name} = {rust};"));
             temps.push(name.clone());
             name
+        };
+        // Arguments that only read locals are written where they are used. (The parameter of the
+        // closure must not hide one.)
+        let binding = if place.accessor.is_some() { "o" } else { "v" };
+        let plain = args.iter().all(|arg| Self::only_reads_locals(arg, scope));
+        let mut argument = |rust: String, place: &mut Place| {
+            if plain && !names(&rust, binding) {
+                rust
+            } else {
+                temp(rust, place)
+            }
         };
         let (result, call) = match (op, args) {
             (Mutation::Assign, [value])
@@ -1226,7 +1461,7 @@ impl<'m> Emitter<'m> {
                     let value = self
                         .owned_value(value, scope)?
                         .expect(element, "pushed element")?;
-                    values.push(temp(value, &mut place));
+                    values.push(argument(value, &mut place));
                 }
                 match values.as_slice() {
                     [value] => (Scalar::Void, format!("push({value})")),
@@ -1238,7 +1473,9 @@ impl<'m> Emitter<'m> {
                     return invalid("set requires a Map field");
                 };
                 // A string local the value does not assign is read where the entry is stored.
-                let borrowed = self.borrowed_key(key_ty, key, &[value], scope)?;
+                let borrowed = self
+                    .borrowed_key(key_ty, key, &[value], scope)?
+                    .filter(|view| held || !names(view, binding));
                 if held
                     && let Some(view) = &borrowed
                     && let Some(read) = super::locks::same_entry(target, key, value)
@@ -1260,13 +1497,13 @@ impl<'m> Emitter<'m> {
                     Some(_) => String::new(),
                     None => {
                         let key = self.expression(key, scope)?.expect(key_ty, "Map key")?;
-                        temp(key, &mut place)
+                        argument(key, &mut place)
                     }
                 };
                 let value = self
                     .owned_value(value, scope)?
                     .expect(value_ty, "Map value")?;
-                let value = temp(value, &mut place);
+                let value = argument(value, &mut place);
                 match borrowed {
                     Some(view) => (Scalar::Void, format!("set_ref({view}, {value});")),
                     None => (Scalar::Void, format!("set({key}, {value});")),
@@ -1276,11 +1513,14 @@ impl<'m> Emitter<'m> {
                 let Some(key_ty) = ty.map_key().filter(|_| ty.is_set()) else {
                     return invalid("add requires a Set field");
                 };
-                if let Some(view) = self.borrowed_key(key_ty, value, &[], scope)? {
+                if let Some(view) = self
+                    .borrowed_key(key_ty, value, &[], scope)?
+                    .filter(|view| held || !names(view, binding))
+                {
                     (Scalar::Void, format!("add_ref({view});"))
                 } else {
                     let value = self.expression(value, scope)?.expect(key_ty, "Set value")?;
-                    let value = temp(value, &mut place);
+                    let value = argument(value, &mut place);
                     (Scalar::Void, format!("add({value});"))
                 }
             }
@@ -1314,11 +1554,11 @@ impl<'m> Emitter<'m> {
                         .expression(key, scope)?
                         .expect(Scalar::Text, "dictionary key")?,
                 };
-                let key = temp(key, &mut place);
+                let key = argument(key, &mut place);
                 let value = self
                     .owned_value(value, scope)?
                     .expect(value_ty, "dictionary value")?;
-                let value = temp(value, &mut place);
+                let value = argument(value, &mut place);
                 match number {
                     // `this[i] = value`: an array index is stored as an integer.
                     Some((_, text)) => {
@@ -1698,6 +1938,7 @@ impl<'m> Emitter<'m> {
                     ),
                     _ => return invalid("unsupported in-place array change"),
                 };
+                let place = place.direct();
                 let closure = match &place.accessor {
                     Some(field) => format!("|o| {{ let v = o.mut_{field}(); {body} }}"),
                     None => format!("|v| {{ {body} }}"),
@@ -1707,6 +1948,7 @@ impl<'m> Emitter<'m> {
             }
             _ => return invalid("unsupported in-place change of a field"),
         };
+        let place = place.direct();
         let target = match &place.accessor {
             Some(field) => format!("o.mut_{field}()"),
             None => "v".to_owned(),
@@ -1760,21 +2002,12 @@ impl<'m> Emitter<'m> {
     /// What `class` is called, if it is one of the classes the front end makes for the arrays and
     /// dictionaries that several variables share: all it has is `items`.
     fn shared_collection(&self, class: &str) -> Option<&'static str> {
-        let (kind, number) = [
-            ("SharedArray", "array"),
-            ("SharedDict", "dictionary"),
-            ("SharedMap", "`Map`"),
-            ("SharedSet", "`Set`"),
-        ]
-        .into_iter()
-        .find_map(|(prefix, kind)| Some((kind, class.strip_prefix(prefix)?)))?;
+        let kind = shared_kind(class)?;
         let info = self.classes.get(class)?;
-        (!number.is_empty()
-            && number.bytes().all(|byte| byte.is_ascii_digit())
-            && info.root == class
+        (info.root == class
             && self.hierarchy(class).len() == 1
-            && matches!(info.chain.as_slice(), [(field, emitted)]
-                if emitted == "items" && field.presence.is_none()))
+            && matches!(info.chain.as_slice(), [(field, _)]
+                if field.name == "items" && field.presence.is_none()))
         .then_some(kind)
     }
 
@@ -1818,7 +2051,8 @@ impl<'m> Emitter<'m> {
             format!("{{ {} }}", values.join(", "))
         };
         let made = if self.shared_collection(class).is_some() {
-            let value = values[0].strip_prefix("items: ").unwrap_or(&values[0]);
+            let named = format!("{}: ", info.chain[0].1);
+            let value = values[0].strip_prefix(&named).unwrap_or(&values[0]);
             format!("self::{class}::of({value})")
         } else {
             format!("self::__tsr_object::Handle::new({root}TsrObject::{class} {body})")
@@ -2241,6 +2475,12 @@ impl Emitter<'_> {
     }
 }
 
+/// Whether the Rust names a variable that the parameter of a closure changing an object hides.
+pub(super) fn names(rust: &str, parameter: &str) -> bool {
+    rust.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| word == parameter)
+}
+
 fn wrap_prelude(prelude: &[String], value: String) -> String {
     if prelude.is_empty() {
         value
@@ -2253,7 +2493,7 @@ fn wrap_prelude(prelude: &[String], value: String) -> String {
 pub(super) const OBJECT_MODULE: &str = include_str!("../object_runtime.rs");
 
 /// Whether Clippy may call a type written `ty` complex: each path counts ten times its nesting.
-fn complex(ty: &str) -> bool {
+pub(super) fn complex(ty: &str) -> bool {
     let mut depth = 1;
     let mut score = 0;
     let mut path = false;
@@ -2273,4 +2513,17 @@ fn complex(ty: &str) -> bool {
         path = false;
     }
     score > 200
+}
+
+/// What the class of this name shares, if the compiler made it to share a collection.
+fn shared_kind(class: &str) -> Option<&'static str> {
+    let (kind, number) = [
+        ("SharedArray", "array"),
+        ("SharedDict", "dictionary"),
+        ("SharedMap", "`Map`"),
+        ("SharedSet", "`Set`"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| Some((kind, class.strip_prefix(prefix)?)))?;
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(kind)
 }

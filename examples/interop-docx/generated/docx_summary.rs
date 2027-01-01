@@ -165,15 +165,9 @@ fn texts(
 }
 
 #[allow(
-    clippy::self_assignment,
-    clippy::assign_op_pattern,
-    clippy::misrefactored_assign_op,
-    clippy::manual_swap,
-    clippy::almost_swapped,
     clippy::let_unit_value,
     clippy::unit_arg,
     clippy::unit_cmp,
-    clippy::useless_let_if_seq,
     clippy::nonminimal_bool,
     clippy::overly_complex_bool_expr,
     clippy::same_item_push,
@@ -201,7 +195,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
             })
         })?;
         lines.push(join_text!(
-            __tsr_int_ops::number_text(parts.as_slice().len() as f64).as_slice(),
+            __tsr_int_ops::number_text(parts.len() as f64).as_slice(),
             js!(" parts")
         ));
         for name in parts.as_slice().iter() {
@@ -215,7 +209,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                 js!("  "),
                 name,
                 js!(" ("),
-                __tsr_int_ops::number_text(text.as_slice().len() as f64),
+                __tsr_int_ops::number_text(text.len() as f64),
                 js!(" characters)")
             ));
         }
@@ -312,51 +306,37 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                     texts(cat.clone(), &CHART.to_vec(), &js!("v").to_vec())?;
                 let values: Vec<f64> = {
                     let mut out_0: Vec<f64> = Vec::new();
-                    for item_0 in texts(val.clone(), &CHART.to_vec(), &js!("v").to_vec())?
+                    for text in texts(val.clone(), &CHART.to_vec(), &js!("v").to_vec())?
                         .as_slice()
                         .iter()
                     {
-                        let text = item_0;
                         let value_0: f64 = __tsr_text_ops::to_number(text.as_slice());
                         out_0.push(value_0);
                     }
                     out_0
                 };
-                let total: f64 = {
-                    let mut acc_1: f64 = 0.0;
-                    for &item_1 in values.as_slice().iter() {
-                        let value = item_1;
-                        let sum: f64 = acc_1;
-                        let value_1: f64 = sum + value;
-                        acc_1 = value_1;
-                    }
-                    acc_1
-                };
+                let total: f64 = values.iter().fold(0.0, |sum: f64, &value| sum + value);
                 lines.push(join_text!(
                     js!("series "),
                     name,
                     js!(": "),
-                    {
-                        let mut out_3: Vec<Vec<u16>> = Vec::new();
-                        for (index_3, item_3) in categories.as_slice().iter().enumerate() {
-                            let c = item_3;
-                            let k: f64 = index_3 as f64;
-                            let value_3: Vec<u16> = {
-                                join_text!(c.as_slice(), js!("="), {
-                                    let byte_optional = __tsr_array_ops::at(values.as_slice(), k)
-                                        .map(__tsr_int_ops::number_text);
-                                    match byte_optional {
-                                        Some(byte_value) => byte_value,
-                                        None => js!("undefined").to_vec(),
-                                    }
-                                })
-                            };
-                            out_3.push(value_3);
-                        }
-                        out_3
-                    }
-                    .as_slice()
-                    .join(js!(", ")),
+                    categories
+                        .iter()
+                        .enumerate()
+                        .map(|(k, c)| {
+                            let k = k as f64;
+                            join_text!(c.as_slice(), js!("="), {
+                                let byte_optional = __tsr_array_ops::at(values.as_slice(), k)
+                                    .map(__tsr_int_ops::number_text);
+                                match byte_optional {
+                                    Some(byte_value) => byte_value,
+                                    None => js!("undefined").to_vec(),
+                                }
+                            })
+                        })
+                        .collect::<Vec<Vec<u16>>>()
+                        .as_slice()
+                        .join(js!(", ")),
                     js!(" (total "),
                     __tsr_int_ops::number_text(total),
                     js!(")")
@@ -420,7 +400,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
         })?;
         lines.push(join_text!(
             js!("rewritten: "),
-            __tsr_int_ops::number_text(bytes.as_slice().len() as f64),
+            __tsr_int_ops::number_text(bytes.len() as f64),
             js!(" bytes, "),
             __tsr_int_ops::number_text(count.get()),
             js!(" entries")

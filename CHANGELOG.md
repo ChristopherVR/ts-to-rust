@@ -23,6 +23,14 @@ release workflow uses it as the GitHub release notes.
   - Parentheses that change nothing are left out: `p.x >= r.x && p.x <= r.x + r.width`.
   - An `if` that is all an `else` has is `else if`, `Math.max(a, b)` is a call of one `max([a, b])` instead of its whole
     comparison each time, and numbers such as `0.5` and `1e-9` lose their type too where something else gives it.
+  - Fields of objects are read and written by methods, `item.quantity()` and `item.set_quantity(2.0)`, instead of a closure
+    that takes the object's lock. Shared arrays have `at`, `item`, `len`, `is_empty` and `push`. The field that holds what a
+    shared array is made of is now `items`, and that of a shared dictionary, `Map` or `Set` is `entries`: Rust code that used
+    the old accessor has to change.
+  - Callbacks of `map`, `filter`, `some`, `reduce` and others are iterator chains, and a callback that may throw collects into
+    a `Result`. Loops that count are `for i in 0..n` and `(0..n).rev()` where their end stays the same.
+  - `items.length === 0` is `items.is_empty()`, `items[0]!` is `items[0]`, and constructors make the object in one expression
+    where each field gets one value. `Math.round` is one call.
   - An array several variables share is made with `SharedArray1::of(vec![x, y])`, and `point[0]` of one reads the element in
     one line.
   - The keys of dictionaries and the code that writes JSON say their text, `js!("adj")`, instead of a list of numbers.
