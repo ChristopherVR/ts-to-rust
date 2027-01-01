@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareStrings, workspace } from './support/compare.mjs';
+import { compareStrings, success, workspace } from './support/compare.mjs';
+import { dependencies, runRustMain, workspace as hostWorkspace } from './support/host.mjs';
 
 // Unions of object types whose objects the program changes, or whose members' fields do not fit one
 // record: each member is an object of a class of its own, under one root.
@@ -503,11 +504,55 @@ function f(x: S): string { change(x); const { id, ...rest } = x; change(x); retu
 export function main(): string { return f({ k: 'a', n: 1, id: 'x' }) + f({ id: 'y', s: 't', k: 'b' }); }
 `, ['main']));
 
+const PAIRS = `
+type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string; list: string[] };
+type B = Extract<S, { k: 'b' }>;
+function change(x: S): void { x.id += '!'; }
+function a(n: number): S { return { k: 'a', n, id: 'a' + n }; }
+function b(s: string): S { return { k: 'b', s, id: s, list: [s, 'z'] }; }
+function len(x: B): number { const { s, list } = x; return s.length + list.length; }
+function both(x: S, y: S): string {
+  change(x); if (x.k !== 'b' && y.k !== 'b') return 'none';
+  const [one, other, swapped] = x.k === 'b' ? [x, y, false] : [y, x, true]; const held = one as B; held.s += 'z'; change(other);
+  return len(held) + held.s + (other.k === 'a' ? other.n : other.s) + swapped + (held === one) + (one as B).list.join();
+}
+function pair(x: B, y: S): [B, S] { return [x, y]; }
+function pairs(x: S, y: S): string {
+  change(x); if (x.k !== 'b') return 'none'; const [one, other] = pair(x, y); one.s += '?';
+  const mixed: [B, number] = [x, 3]; const [c, n] = mixed; const same: [B, B] = [x, x]; same[1].s += '+';
+  const [p, q] = y.k === 'b' ? [y, x] : [x, y]; change(p);
+  return one.s + c.s + n + other.id + p.id + q.id + (same[0] === x) + JSON.stringify(same);
+}
+function narrowed(x: S): string { const all = [x]; if (x.k !== 'b') { const { n } = x; return String(n + all.length); } const { s, list } = x; return s + list.length; }
+export function main(): string {
+  return [both(a(1), b('q')), both(b('q'), a(1)), both(b('q'), b('r')), both(a(1), a(2)), pairs(b('m'), a(4)), pairs(b('m'), b('o')), pairs(a(1), a(2)), narrowed(a(5)), narrowed(b('w'))].join('\\n');
+}
+`;
+test('pairs of narrowed objects, and objects asserted to be of a member', t => compareStrings(t, PAIRS, ['main']));
+test('an assertion of a member stops the program where the object is of another one', t => {
+  const space = hostWorkspace(t);
+  space.write('entry.ts', "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n"
+    + "function f(x: S): string { change(x); return (x as Extract<S, { k: 'b' }>).s; }\n"
+    + "export function right(): string { return f({ k: 'b', s: 'yes', id: 'i' }); }\nexport function wrong(): string { return f({ k: 'a', n: 1, id: 'i' }); }\n");
+  success(space.compile());
+  const run = runRustMain(space.read('generated.rs'), dependencies(space), `#[allow(dead_code, unused_imports)]
+mod generated;
+fn main() {
+    println!("{}", String::from_utf16_lossy(&generated::right()));
+    std::panic::set_hook(Box::new(|info| println!("{info}")));
+    assert!(std::panic::catch_unwind(generated::wrong).is_err());
+}
+`);
+  const [right, ...stopped] = success(run).split(/\r?\n/u);
+  assert.equal(right, 'yes');
+  assert.match(stopped.join(' '), /asserted to be .* is of another member of its union/u);
+});
+
 test('forms of changed unions that are not exact are refused', async t => {
   const S = "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n";
   const REFUSED = [
     ['a guard that takes a member for one with more required properties', `${S}const isB = (x: S): x is Extract<S, { k: 'b' }> => x.id > 'b';\nexport function f(x: S): string { change(x); return isB(x) ? x.s : ''; }`, /s may be missing here: the type guard on line 3/u],
-    ['an assertion of a member with more required properties', `${S}export function f(x: S): string { change(x); return (x as Extract<S, { k: 'b' }>).s; }`, /s may be missing here: the type assertion/u],
+    ['an assertion of a member with more required properties that a catch clause could see fail', `${S}export function f(x: S): string { change(x); try { return (x as Extract<S, { k: 'b' }>).s; } catch { return ''; } }`, /s may be missing here: the type assertion/u],
     ['a dynamic value', `${S}function show(x: unknown): string { return typeof x === 'object' && x !== null && 'item' in x ? JSON.stringify(x.item) : ''; }\nexport function f(x: Extract<S, { k: 'a' }>): string { change(x); return show({ item: x }); }`, /cannot become a dynamically typed value/u],
   ];
   for (const [name, source, message] of REFUSED) {

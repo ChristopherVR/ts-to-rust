@@ -97,7 +97,9 @@ An object keeps the properties it was made with, whatever TypeScript takes it fo
 
 Object rest (`const { id, ...rest } = block`) gives an object of the remaining properties of the member the source is, which can be asserted to be of the union again (`rest as Block`) or spread into one.
 
-Fail at conversion: reading a property that the member TypeScript sees always has from an object that may be of a member without it (the message names the guard or the assertion), reading one it never has (`picture?: never`) from an object that may have it all the same, and an object of it held by a value that becomes dynamic (`unknown`).
+A type assertion to a member (`line as Extract<Piece, { kind: 'line' }>`) whose object may be of another one is tested when it runs, where the program then reads a property that other member lacks: the program stops if the object is of another member, as it does for a failed non-null assertion (Node.js continues with `undefined`).
+
+Fail at conversion: reading a property that the member TypeScript sees always has from an object that may be of a member without it, because of a type guard, a changed discriminant, or an assertion that a `catch` clause could see fail (the message names it), reading one it never has (`picture?: never`) from an object that may have it all the same, and an object of it held by a value that becomes dynamic (`unknown`).
 
 ## Object literals with getters and setters
 

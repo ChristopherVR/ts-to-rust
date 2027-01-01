@@ -23,7 +23,7 @@ const K = ts.SyntaxKind;
 const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
 const ADDING = new Set(['push', 'unshift']);
 
-export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typeAt, optionsAt, mayBeEmpty, stripParens,
+export function createTupleArrays({ checker, fail, ownedType, rooted, toFunc, hasFn, typeAt, optionsAt, mayBeEmpty, stripParens,
   unionAt, unionNarrowed, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, valueType, coerce,
   sourceFiles }) {
   const required = flag => Boolean(flag & ts.ElementFlags.Required);
@@ -42,7 +42,7 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
   };
   // Whether the element types differ, `undefined` aside.
   const mixed = tuple => guarded(tuple, () => new Set(checker.getTypeArguments(tuple)
-    .map(item => ownedType(checker.getNonNullableType(item)))).size > 1) ?? true;
+    .map(item => rooted(ownedType(checker.getNonNullableType(item))))).size > 1) ?? true;
 
   // The element types of a tuple, which decide its representation: literal types as their base
   // types, so that `['a', 1]` and `[string, number]` are one kind.
@@ -120,7 +120,7 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
       if (all.length < 2 || !all.every(part => checker.isTupleType(part))) return undefined;
       // (Tuples of one shape, such as the rows of an `as const` table, stay one record.)
       const shapes = all.some(open) ? undefined : guarded(type,
-        () => new Set(all.map(part => checker.getTypeArguments(part).map(item => ownedType(item)).join(';'))));
+        () => new Set(all.map(part => checker.getTypeArguments(part).map(item => rooted(ownedType(item))).join(';'))));
       return !shapes || shapes.size > 1 || all.some(chosenClosed) ? all : undefined;
     }
     if (!checker.isTupleType(type)) return undefined;

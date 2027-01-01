@@ -1134,3 +1134,65 @@ export function rowGridLoopReorders(): string { return [String(rowGridLoopReorde
 export function run(): string { return [fieldMadeAnotherWay(), guardedWriteAfterPop(), fraction(), fromEndArrayTooShort(), fromEndArrayEmpty(), fromEndAfterPop(), remainderLengthArrayEmpty(), remainderValueNegative(), decrementArrayEmpty(), subtractionLargerThanLengthShown(), fractionCallerPasses(), indexExportedFunctionTakes(), rowGridLoopReorders()].join('\\n@@'); }
 `;
 test('writes and lengths not shown in bounds match Node', t => compareStrings(t, UNSHOWN, ['run']));
+
+// `Math.floor(x)` may be infinite or NaN: a test against the length rules both out.
+const SHORTENED = `
+const LIMITS = [2.7, 0, -3, 9, NaN, Infinity, -Infinity, 1];
+function rows(): (string | undefined)[] { return ['a', 'b', 'c', 'd']; }
+function floored(list: (string | undefined)[], room: number): string { const count = Math.max(1, Math.floor((room + 0.5) / 1)); if (list.length > count) { list.length = count; } return list.join() + list.length; }
+function rounded(list: (string | undefined)[], room: number): string { const count = Math.max(0, Math.round(room)); if (list.length > count) list.length = count; return list.join() + list.length; }
+function least(list: (string | undefined)[], room: number): string { const count = Math.min(Math.ceil(Math.abs(room)), 3); if (count < list.length) list.length = count; return list.join() + list.length; }
+export function run(): string { return LIMITS.map(room => [floored(rows(), room), rounded(rows(), room), least(rows(), room)].join(' ')).join('|'); }
+`;
+test('a rounded number tested against the length shortens the array', t => compareStrings(t, SHORTENED, ['run']));
+test('a length that the test does not show to be whole is refused', t => rejects(t, [
+  ['a number that may have a fraction', 'export function g(rows: number[][], n: number): string { const row = rows[0]!; const m = Math.max(0, n); if (row.length > m) row.length = m; return rows.join(); }',
+    /a length change that may grow the array or set an invalid length is unsupported/u],
+  ['a number assigned after the test', 'export function g(rows: number[][], n: number): string { const row = rows[0]!; let m = Math.max(0, Math.floor(n)); if (row.length > m) { m = n; row.length = m; } return rows.join(); }',
+    /a length change that may grow the array or set an invalid length is unsupported/u],
+]));
+
+const RENAMED = `
+interface P { x: number }
+function mk(x: number): P { return { x }; }
+export function passes(): string {
+  let output = [1, 2, 3, 4, 5]; const log: string[] = [];
+  for (let i = 0; i < 3; i++) { const input = output; output = []; for (const n of input) if (n > i + 1) output.push(n * 2); input.push(i); log.push(input.join('-')); }
+  return log.join('|') + output.join();
+}
+export function objects(): string {
+  let output = [mk(1), mk(2), mk(3)]; const first = output[0]!;
+  for (let i = 0; i < 2; i++) { const input = output; output = []; for (let j = 0; j < input.length; j++) { const p = input[j]!; p.x += 1; if (p.x > 2) output.push(p); } }
+  first.x = 50; return JSON.stringify(output) + first.x;
+}
+`;
+const CHAINED = `
+export function chained(): string {
+  const a = [1, 2, 3], b = [4, 5, 6]; const out: string[] = [];
+  for (let i = 0; i < a.length; i++) { const j = (i + 1) % a.length; a[i] = b[j] = a[i]! + b[j]!; out.push(a.join() + b.join()); }
+  return out.join('|');
+}
+`;
+const SHARED = `
+interface P { x: number }
+function mk(x: number): P { return { x }; }
+export function sharedChain(): string {
+  const a = [mk(1), mk(2), mk(3)], b = [mk(4), mk(5), mk(6)];
+  for (let i = 0; i < a.length; i++) { const j = (i + 1) % a.length; if (i === 1) { a[i] = b[j] = mk(9); a[i]!.x = 7; } }
+  return JSON.stringify([a, b]) + (a[1] === b[2]);
+}
+export function fromSet(): string { const s = new Set(['q', 'r', 's']); s.delete('q'); const [one, , three] = s; const [all] = new Set<number>(); return String(one) + three + all; }
+export function mapPairs(): string { const m = new Map([[1, 2], [3, 4]]); const pairs = [...m]; const kept = pairs[0]!; kept[1] = 9; return JSON.stringify(pairs) + m.get(1); }
+`;
+test('an array handed to another name matches Node', t => compareStrings(t, RENAMED, ['passes', 'objects']));
+test('chained element writes match Node', t => compareStrings(t, CHAINED, ['chained']));
+test('chained writes of one object, destructured sets and spread maps match Node', t => compareStrings(t, SHARED, ['sharedChain', 'fromSet', 'mapPairs']));
+
+const SEARCHED = `
+class E { readonly cuts: { n: number }[] = [{ n: 1 }, { n: 2 }, { n: 3 }]; readonly seen: number[] = [];
+  note(n: number): void { this.seen.push(n); this.cuts.push({ n: n + 10 }); }
+  search(): string { const hit = this.cuts.find(item => { this.note(item.n); return item.n === 9; }); const at = this.cuts.findIndex(item => { if (item.n === 2) this.cuts.pop(); return item.n === 12; });
+    return this.seen.join() + String(hit?.n) + at + this.cuts.length; } }
+export function run(): string { return new E().search(); }
+`;
+test('a callback of find that changes the shared array it reads matches Node', t => compareStrings(t, SEARCHED, ['run']));

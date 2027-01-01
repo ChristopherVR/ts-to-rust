@@ -32,7 +32,7 @@ export function restKeepsMember(checker, type, names) {
   });
 }
 
-export function createMemberViews({ checker, sourceFiles, partOf, stripAssertions }) {
+export function createMemberViews({ checker, sourceFiles, partOf, stripAssertions, checked = new Set() }) {
   const F = ts.TypeFlags;
   const partsOf = type => !type ? [] : type.isUnion() ? type.types : [type];
   const membersOf = type => [...new Set(partsOf(type).map(partOf).filter(Boolean))];
@@ -277,7 +277,8 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
             && checker.getTypePredicateOfSignature?.(signature);
           if (predicate?.type) guard(declaration, predicate.type);
         } else if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && !ts.isConstTypeReference(node.type)) {
-          flow(defined(checker.getTypeAtLocation(node.expression)), defined(checker.getTypeAtLocation(node)), node, !fresh(node.expression), true);
+          // (One the program tests when it runs gives objects of its own member only.)
+          if (!checked.has(node)) flow(defined(checker.getTypeAtLocation(node.expression)), defined(checker.getTypeAtLocation(node)), node, !fresh(node.expression), true);
         } else if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
             && ts.isPropertyAccessExpression(stripAssertions(node.left))) {
           const target = stripAssertions(node.left);

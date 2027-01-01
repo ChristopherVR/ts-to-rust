@@ -1205,6 +1205,8 @@ function lowerFrom(kinds, source, program, project, options) {
   // Local functions and function parameters that a closure and the code around it both call:
   // owned function values, which each holds (see `failOwned`).
   const ownedFunctions = new Set();
+  // Type assertions to a member of a union that are tested when they run (see `checkView`).
+  const checkedAssertions = new Set();
   // A JavaScript package may throw data without a corresponding local throw.
   let dataReasons = Boolean(options.interopPackages?.length);
   // The member names of the classes not extending Error whose objects are thrown or rejected
@@ -1263,7 +1265,7 @@ function lowerFrom(kinds, source, program, project, options) {
     // others are still lowered, so that one lowering finds what all of them need.
     const needed = [];
     try {
-      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, literalDicts, identityRequest: { known: identities, wanted } },
+      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
       // (Without the bodies that were left, what was lowered is not the program.)
       if (needed.length) throw needed[0];
@@ -1306,6 +1308,10 @@ function lowerFrom(kinds, source, program, project, options) {
       }
       if (error?.ownedFunction && !ownedFunctions.has(error.ownedFunction)) {
         ownedFunctions.add(error.ownedFunction);
+        continue;
+      }
+      if (error?.checkedAssertion && !checkedAssertions.has(error.checkedAssertion)) {
+        checkedAssertions.add(error.checkedAssertion);
         continue;
       }
       if (error === HIDDEN_FIELDS) continue;
@@ -1575,7 +1581,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), literalDicts = false, bufferUnions = new Set() } = {},
+function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), checkedAssertions = new Set(), literalDicts = false, bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
   const confinedHandles = new Map();
@@ -1800,7 +1806,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Tuples with optional or rest elements, held as arrays (src/tuple-arrays.mjs).
   const tupleArrays = createTupleArrays({ checker, fail, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, hasFn,
-    ownedType: type => ownedType(type), toFunc: type => toFunc(type), typeAt: node => typeAt(node), valueType: type => valueType(type),
+    ownedType: type => ownedType(type), rooted: type => rooted(type), toFunc: type => toFunc(type), typeAt: node => typeAt(node), valueType: type => valueType(type),
     optionsAt: node => optionsAt(node), mayBeEmpty: type => mayBeEmpty(type), stripParens: node => stripParens(node),
     unionAt: type => unionAt(type), unionNarrowed: (value, target, node) => unionNarrowed(value, target, node),
     coerce: (value, target, node) => coerce(value, target, node),
@@ -1877,12 +1883,15 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
     const targets = importedOrder();
     const { order: imported, late } = targets.length ? closedImports({ targets, staticModules, checker, canonical, commonjs, fail,
+      requests: module => [...imports(module), ...module.statements.map(statement => ts.isImportEqualsDeclaration(statement)
+        && ts.isExternalModuleReference(statement.moduleReference) && dependencies.get(statement.moduleReference.expression)).filter(Boolean)],
       isLibrary: file => Boolean(file) && program.isSourceFileDefaultLibrary(file),
       evaluate(target, files) {
         // (The program is lowered several times: what loading the module does stays the same.)
         if (!importLoads.has(program)) importLoads.set(program, new Map());
         const known = importLoads.get(program);
-        if (!known.has(target)) known.set(target, createModuleEvaluator(program, checker, target, files)(target, undefined));
+        if (!known.has(target)) known.set(target, createModuleEvaluator(program, checker, target, files,
+          [...modules.keys()].filter(module => !files.has(module)))(target, undefined));
         return known.get(target);
       } }) : { order: [], late: new Map() };
     const lateModules = new Set([...late.values()].flat());
@@ -2064,6 +2073,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   const unionRecordParts = new Map();
   const unionRecordMembers = new Map();
   const viewedMembers = new Map();
+  const testedAssertions = new Set();
   let memberTests;
   // The class of a member of a union held as objects, and of a member whose class is not made yet
   // the root it will be under.
@@ -3388,7 +3398,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
       // A `void` element (`Promise.all([f(), g()])` of promises of nothing) holds `undefined`.
       // A function element is an owned function value (`Object.entries` of a namespace's functions).
-      const field = element.flags === ts.TypeFlags.Void ? 'unit' : toFunc(ownedType(element));
+      const field = element.flags === ts.TypeFlags.Void ? 'unit' : toFunc(rooted(ownedType(element)));
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) return undefined;
       fields.push({ name: '_' + index, type: field });
     }
@@ -3945,7 +3955,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const held = ownedType(checker.getIndexTypeOfType(type, ts.IndexKind.Number));
         if (recordOf(held)) return arrayOf(held);
       }
-      const elements = new Set(items.map(ownedType));
+      // (A member of a union held as objects is the object it is in the union: `[x, y]` with `x` narrowed.)
+      const elements = new Set(items.map(item => rooted(ownedType(item))));
       // A literal Promise.reject has type Promise<never>. It can occupy any
       // settled result slot because it never supplies a fulfilled value.
       if (elements.size === 2 && [...elements].every(item => settledTypes.has(item))) {
@@ -9778,10 +9789,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const byValue = method !== 'map' && callback && !ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback);
         const takes = byValue && typeAt(callback).getCallSignatures()[0]?.parameters[0];
         const present = byValue && !(takes && checker.getTypeOfSymbolAtLocation(takes, callback).isUnion()
-          && checker.getTypeOfSymbolAtLocation(takes, callback).types.some(part => part.flags & ts.TypeFlags.Undefined));
+          && checker.getTypeOfSymbolAtLocation(takes, callback).types.some(part => part.flags & ts.TypeFlags.Undefined))
+          // (So is a callback written here whose parameter is a plain name, where no catch clause could see it stop.)
+          || method !== 'map' && !byValue && callback && element && ts.isIdentifier(element.name) && !element.initializer
+            && !checker.getTypeAtLocation(element.name).isUnion() && !elementOf(info.items.type).startsWith('optional')
+            && !insideCaughtBlock(call) && !caughtCalls(call);
         if (present) presentFinds.add(call);
         else presentFinds.delete(call);
-        const allowed = method === 'map' ? dense || holes.liveMap(call) : byValue ? present || !elementOf(info.items.type).startsWith('optional')
+        const allowed = method === 'map' ? dense || holes.liveMap(call) : present ? true : byValue ? present || !elementOf(info.items.type).startsWith('optional')
           : callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && !elementOf(info.items.type).startsWith('optional')
             && (!element || ts.isIdentifier(element.name) && checker.getTypeAtLocation(element.name).isUnion()
               && checker.getTypeAtLocation(element.name).types.some(part => part.flags & ts.TypeFlags.Undefined));
@@ -11968,8 +11983,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       // Type assertions are erased at runtime; the value must already have a compatible type.
       const claimed = assertedInstance(node, locals);
       if (claimed) return claimed;
-      const value = expression(node.expression, locals);
+      let value = expression(node.expression, locals);
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
+      if (checkedAssertions.has(node)) value = testedAssertion(node, value);
       // `undefined as void`: the gap of an array (src/gap-arrays.mjs).
       if (value.type === 'undefined' && checker.getTypeAtLocation(node).flags & ts.TypeFlags.Void) return value;
       // `x as never`, for a function whose parameter is typed `never`: the value, as a dynamic one.
@@ -15785,11 +15801,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
               && !exactCopy(part, item.expression)) {
             failShared(item, shareableKind(source), 'inserting elements of a collection array would share them in JavaScript');
           }
-          if (source && part.type !== type && (definedOf(element) === source || source === DYN || !isCollection(source))) {
+          if (source && part.type !== type && (definedOf(element) === source || source === DYN || !isCollection(source)
+              // (`[...map]` where the program shares such arrays: the pairs are made here.)
+              || part.ir.kind !== 'variable' && sharedCollectionOf(element)?.sharedCollection === source)) {
             const name = '__tsr_item' + chainCount++;
             let value;
             try {
-              value = coerce({ type: source, ir: { kind: 'variable', name } }, element, item);
+              const read = { kind: 'variable', name };
+              value = coerce({ type: source, ir: elementOf(source) ? { kind: 'arrayconcat', type: source, parts: [read] } : read }, element, item);
             } catch (error) {
               if (source === DYN || Object.keys(error).length) throw error;
               fail(item, `spread of ${part.type} into ${type} is unsupported`);
@@ -25773,9 +25792,18 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
       const keyText = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
       if (keyText === undefined) fail(item, 'record destructuring needs a plain property name');
-      const field = fields.find(candidate => candidate.name === keyText);
+      let field = fields.find(candidate => candidate.name === keyText);
       if (!field) fail(item, 'unknown record field ' + keyText);
-      const read = recordRead(field, source);
+      let read = recordRead(field, source);
+      // A field only some members of a union have, of an object narrowed to one of them: it is there, as in `piece.u`.
+      if (ts.isIdentifier(item.name) && !item.initializer && definedOf(field.type)
+          && !(isCollection(definedOf(field.type)) && (temporary || sharedRecordOf(expr.type)))) {
+        const present = narrowRead({ type: field.type, ir: read }, item.name);
+        if (present.type === definedOf(field.type)) {
+          field = { ...field, type: present.type };
+          read = present.ir;
+        }
+      }
       if (sharedRecordOf(expr.type) && (isCollection(definedOf(field.type) ?? field.type) || hasFn(field.type))) {
         const member = sharedRecords.get(sharedRecordOf(expr.type)).members.get(field.name);
         const symbol = checker.getSymbolAtLocation(item.name);
@@ -25945,7 +25973,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (target && declared !== element && recordOf(declared) && unionMembersOf.has(recordOf(element))
           && unionMembersOf.get(recordOf(element)).some(member => checker.isTypeAssignableTo(checker.getTypeAtLocation(target), member))) declared = element;
       if (!declared) fail(item, 'unsupported destructured binding type');
-      if (declared === element) {
+      // (A member of a union held as objects is the object the element holds.)
+      if (declared === element || rooted(declared) === element) {
         // Only a required tuple element is always there (with noUncheckedIndexedAccess on, the
         // checker types nothing else as defined). With it off the
         // checker types any array element as defined, but the array may be shorter, and then
@@ -25955,7 +25984,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           // A nested pattern of a missing element would throw a TypeError in JavaScript.
           fail(item, 'a nested pattern of an array element needs a default value (the element may be missing)');
         }
-        if (!optionsAt(item).noUncheckedIndexedAccess && !(checker.isTupleType(whole) && position < whole.target.minLength)) {
+        if (!optionsAt(item).noUncheckedIndexedAccess && !(whole.isUnion() ? whole.types : [whole]).every(part => checker.isTupleType(part) && position < part.target.minLength)) {
           fail(item, 'destructured array element may be missing (JavaScript then reads undefined), but its checked type '
             + typeName(checker.getTypeAtLocation(item.name)) + ' excludes undefined (noUncheckedIndexedAccess is off); give it a default value or check the length');
         }
@@ -26339,6 +26368,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (ts.isObjectBindingPattern(decl.name) && stepOf(expr.type)) return destructure(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<readresult>') return readResultPattern(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<cryptokeypair>') return keyPairPattern(decl.name, expr, mutable, locals);
+      // `const [first] = set`: the values in order, read before any default runs.
+      if (ts.isArrayBindingPattern(decl.name) && setOf(unshared(expr.type)) && decl.name.elements.every(item => ts.isOmittedExpression(item) || !item.initializer)) {
+        return arrayPattern(decl, iterableArray(decl.initializer, locals), mutable, locals);
+      }
       if (ts.isArrayBindingPattern(decl.name)) {
         const viewed = views.elementAt(expr, 0);
         if (mutable || decl.type || expr.type !== 'bytes' && !viewed || !ts.isIdentifier(decl.initializer))
@@ -26373,6 +26406,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (isCollection(expr.type)) {
         const init = stripAssertions(decl.initializer);
         const aliased = !mutable && ts.isIdentifier(init) && locals.get(checker.getSymbolAtLocation(init));
+        if (aliased && aliased.type === expr.type && ts.isIdentifier(decl.name) && handedOver(decl, init, aliased)) {
+          // `const input = output; output = [];`: the array has the new name alone from there on.
+          const local = bindLocal(decl.name, { type: expr.type, mutable: pushedArrays.has(checker.getSymbolAtLocation(decl.name)) }, locals);
+          return [{ kind: 'let', name: local.name, type: local.type, mutable: local.mutable, value: { kind: 'take', name: expr.ir.name } }];
+        }
         if (aliased && aliased.type === expr.type && !aliased.viewOf && ts.isIdentifier(decl.name)) {
           // `const view = items`: the same array under another name, read only, so every use
           // reads the original as JavaScript does.
@@ -26581,6 +26619,19 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       value: cell ? { kind: 'cellnew', value } : value }];
   }
 
+  // Whether the statement after the declaration `decl` of a name for the array `name` holds gives `name` a new one.
+  function handedOver(decl, name, local) {
+    const statement = decl.parent.parent;
+    if (!ts.isVariableStatement(statement) || decl.parent.declarations.length !== 1 || !ts.isBlock(statement.parent)
+        || !elementOf(local.type) || !local.mutable || local.cell || local.parameter || local.loopBorrow || local.viewOf) return false;
+    const symbol = checker.getSymbolAtLocation(name);
+    const next = statement.parent.statements[statement.parent.statements.indexOf(statement) + 1];
+    const update = next && ts.isExpressionStatement(next) && stripParens(next.expression);
+    return Boolean(update && ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken && ts.isIdentifier(update.left)
+      && checker.getSymbolAtLocation(update.left) === symbol && ts.isArrayLiteralExpression(update.right) && !update.right.elements.length
+      && symbol.valueDeclaration && ts.isVariableDeclaration(symbol.valueDeclaration) && !iterating.has(symbol));
+  }
+
   // `x = value` of an array, typed array, dictionary, Map or Set `let`: the local takes the new
   // value whole (a fresh one, or a local at its last use). Nothing may still refer to the old
   // value: no alias or view of the local, no closure using it, no loop iterating it.
@@ -26685,6 +26736,20 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     let receiver = stripParens(target.expression);
     if (ts.isNonNullExpression(receiver)) receiver = stripParens(receiver.expression);
     return ts.isIdentifier(receiver) || receiver.kind === K.ThisKeyword;
+  }
+
+  // `a[i]` of local names that `value` does not assign: the element is the same one after it has run.
+  function steadyElement(target, value, locals) {
+    target = stripParens(target);
+    if (!ts.isElementAccessExpression(target) || q(target)) return false;
+    const steady = node => {
+      const symbol = ts.isIdentifier(node) && checker.getSymbolAtLocation(node);
+      const local = symbol && locals.get(symbol);
+      return local && !local.cell && !assignedIn(symbol, value) ? local : undefined;
+    };
+    const index = stripParens(target.argumentExpression);
+    const list = steady(stripParens(target.expression))?.type;
+    return Boolean(list && elementOf(sharedCollectionOf(list)?.sharedCollection ?? list)) && (ts.isNumericLiteral(index) || steady(index)?.type === 'f64');
   }
 
   // When writing several dictionaries in one chain, a key must still
@@ -26891,7 +26956,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const setter = chain.some(link => ts.isPropertyAccessExpression(stripParens(link.left)) && !runsNoCode(link.left));
       const replaced = chain.filter(link => !keepsReceiver(link.left, update.right, locals, setter))
         .map(link => stripParens(link.left).expression);
-      if (chain.every(link => simpleTarget(link.left, locals)) && replaced.every(node => ts.isIdentifier(stripAssertions(node)))
+      if (chain.every(link => simpleTarget(link.left, locals) || steadyElement(link.left, update.right, locals)) && replaced.every(node => ts.isIdentifier(stripAssertions(node)))
           || keyedChain(chain, locals)) {
         if (replaced.length) {
           const objects = replaced.map(node => [node, definedReceiver(expression(node, locals), node)]);
@@ -32254,7 +32319,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       parts.set(part, info?.root.unionRoot && info.unionType ? info : undefined);
       return parts.get(part);
     };
-    const views = createMemberViews({ checker, sourceFiles: () => [...modules.keys()], partOf, stripAssertions });
+    const views = createMemberViews({ checker, sourceFiles: () => [...modules.keys()], partOf, stripAssertions, checked: checkedAssertions });
     memberTests = createMemberTests({ checker, sourceFiles: () => [...modules.keys()], stripAssertions, outcomes: views.outcomes });
     const rests = views.find(members, (from, to, node) => {
       if (!taken.has(to)) taken.set(to, new Map());
@@ -32436,10 +32501,52 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (!as || !mayBeUndefined(type)) return;
     const property = recordProperty(as.unionType, key);
     if (!property || property.flags & ts.SymbolFlags.Optional || mayBeEmpty(checker.getTypeOfSymbol(property))) return;
+    // (`(x as Line).points[0]`: JavaScript throws there, which ends the program as the missing value does here.)
+    if (throwsMissing(node) && !insideCaughtBlock(node) && !caughtCalls(node)) return;
     const reason = viewedMembers.get(as.name).reasons.get(info);
     const at = reason && ts.getLineAndCharacterOfPosition(reason.getSourceFile(), reason.getStart());
+    // An assertion that says so is tested when it runs, as one of a caught value to a class is, where no catch clause can see it.
+    if (reason && !checkedAssertions.has(reason) && testable(reason)) {
+      try {
+        fail(node, `the assertion of ${as.tsName} is tested when it runs`);
+      } catch (error) {
+        throw Object.assign(error, { checkedAssertion: reason });
+      }
+    }
     fail(node, `${key} may be missing here: ${at ? `the ${ts.isFunctionLike(reason) ? 'type guard' : ts.isBinaryExpression(reason) ? 'write' : 'type assertion'} on line ${at.line + 1} of ${reason.getSourceFile().fileName}` : 'the program'}`
       + ` can take an object of ${info.tsName} for one of ${as.tsName}, which always has it`);
+  }
+  // Whether `node` asserts one object of a union held as objects to be of some of its members.
+  function testable(node) {
+    if (!ts.isAsExpression(node) && !ts.isTypeAssertionExpression(node) || insideCaughtBlock(node) || caughtCalls(node)) return false;
+    const [from, to] = [node.expression, node].map(part => {
+      const type = checker.getNonNullableType(checker.getTypeAtLocation(part));
+      const roots = new Set((type.isUnion() ? type.types : [type]).map(member => unionPart(member)?.root));
+      return roots.size === 1 ? [...roots][0] : undefined;
+    });
+    return Boolean(from?.unionRoot && from === to);
+  }
+  // The value of an assertion that is tested: it stops the program where the object is of another member.
+  function testedAssertion(node, value) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    const infos = [...new Set((type.isUnion() ? type.types : [type]).map(unionPart))];
+    if (definedOf(value.type) && !definedOf(valueType(checker.getTypeAtLocation(node)))) value = { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
+    if (value.type !== classType(infos[0].root)) fail(node, `this assertion to ${typeName(type)} may be of an object of another member, and cannot be tested; test the object before it`);
+    const name = '__tsr_asserted' + chainCount++;
+    const object = { kind: 'variable', name };
+    const ir = infos.reduce((no, info) => ({ kind: 'conditional', test: { kind: 'instanceof', value: object, class: info.name }, yes: object, no }),
+      { kind: 'stopped', type: value.type, message: `a value asserted to be ${typeName(type)} is of another member of its union (Node.js continues with it)` });
+    testedAssertions.add(node);
+    return { type: value.type, ir: wrapBindings([{ kind: 'bind', name, value: value.ir }], ir) };
+  }
+  // Whether the value `node` reads is used at once by code that throws a TypeError where it is undefined.
+  function throwsMissing(node) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) || ts.isNonNullExpression(use.parent) || ts.isSatisfiesExpression(use.parent)) use = use.parent;
+    const { parent } = use;
+    if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) || ts.isCallExpression(parent)) return parent.expression === use && !parent.questionDotToken;
+    if (ts.isVariableDeclaration(parent)) return parent.initializer === use && !ts.isIdentifier(parent.name);
+    return ts.isSpreadElement(parent) || ts.isForOfStatement(parent) && parent.expression === use;
   }
   // The properties that the two literals of a conditional spread name, in an order that evaluates the
   // values of either in its own.
@@ -37227,6 +37334,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   };
   emitPending();
   if (needed.length) throw needed[0];
+  for (const node of checkedAssertions) {
+    if (!testedAssertions.has(node)) fail(node, 'this assertion may be of an object of another member of its union, and cannot be tested here; test the object before it');
+  }
   const moduleSymbol = checker.getSymbolAtLocation(source);
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {

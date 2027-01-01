@@ -332,8 +332,9 @@ const TIMERS = `
 }
 `;
 
+// (`failed`: takes the error that ended the load and the module whose own code threw it.)
 const LOADER = `
-(function (sources, links, entry, asyncFiles, views, lenient) {
+(function (sources, links, entry, asyncFiles, views, lenient, failed) {
   'use strict';
   const cache = new Map();
   function load(file) {
@@ -352,7 +353,12 @@ const LOADER = `
       const exported = load(target);
       return views[file]?.[specifier] ? __tsr_early.view(exported, views[file][specifier]) : exported;
     };
-    factory.call(undefined, module.exports, require, module);
+    try {
+      factory.call(undefined, module.exports, require, module);
+    } catch (error) {
+      if (failed.error !== error) Object.assign(failed, { error, file });
+      throw error;
+    }
     return module.exports;
   }
   load(entry);
@@ -464,7 +470,7 @@ function declareLexicalExports(output, lexical) {
 // `entry` in a fresh deterministic context, after `prelude` has run there. `views`: file ->
 // specifier -> the names the file imports (see `importViews`). `lenient`: importing a module
 // that is not there is no error until the program uses it.
-export function runModules(sources, links, entry, prelude = '', asyncFiles = [], views = {}, lenient = false) {
+export function runModules(sources, links, entry, prelude = '', asyncFiles = [], views = {}, lenient = false, failed = {}) {
   // With async modules (`asyncFiles`), the context runs its own promise jobs after each evaluation.
   const globals = Object.create(null);
   globals.TextDecoder = globalThis.TextDecoder;
@@ -474,7 +480,7 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [],
   // Only the async loader drains the realm's job queue under the VM timeout.
   const setup = asyncFiles.length ? HARDEN + EARLY_USES + TIMERS : HARDEN + EARLY_USES + 'delete globalThis.Promise;\n';
   vm.runInContext(setup + prelude, context, { timeout: TIME_BUDGET_MS });
-  context.__tsr_args = [sources, links, entry, asyncFiles, views, lenient];
+  context.__tsr_args = [sources, links, entry, asyncFiles, views, lenient, failed];
   if (asyncFiles.length) {
     const started = Date.now();
     const timeout = () => Math.max(1, TIME_BUDGET_MS - (Date.now() - started));
@@ -795,7 +801,9 @@ function classObjectsOf(file, f) {
   return objects;
 }
 
-export function createModuleEvaluator(program, checker, source, modules) {
+// (`unloaded`: modules of the program that the JavaScript TypeScript emits does not load, such as the one
+// of types alone in `export * from './model'`. A file compiled on its own still names them: they are empty.)
+export function createModuleEvaluator(program, checker, source, modules, unloaded = []) {
   let loaded;
   function loadAll(lenient = false) {
     if (loaded && !lenient) return loaded;
@@ -803,20 +811,26 @@ export function createModuleEvaluator(program, checker, source, modules) {
     const sources = Object.create(null);
     const links = Object.create(null);
     const options = program.getCompilerOptions();
+    const known = unloaded.length ? new Set([...modules, ...unloaded]) : modules;
     for (const module of modules) {
       const file = module.fileName;
       sources[file] = transpileForEvaluation(evaluatedTexts.get(program)?.get(file) ?? module.text, file,
         module === source && scriptEntry(source, checker) ? { ...options, mainModule: true } : options);
-      links[file] = moduleLinks(module, checker, modules);
+      links[file] = moduleLinks(module, checker, known);
+    }
+    for (const { fileName } of unloaded) {
+      sources[fileName] = '';
+      links[fileName] = Object.create(null);
     }
     const asyncFiles = [...modules].filter(awaitsAtTopLevel).map(module => module.fileName);
     let result;
+    const failed = {};
     try {
-      result = runModules(sources, links, source.fileName, '', asyncFiles, importViews(modules, links), lenient);
+      result = runModules(sources, links, source.fileName, '', asyncFiles, importViews(modules, links), lenient, failed);
       // Promises may keep an error no `catch` sees.
       if (asyncFiles.length) result.early = undefined;
     } catch (error) {
-      result = { error: String(error?.message ?? error) || 'module evaluation failed' };
+      result = { error: String(error?.message ?? error) || 'module evaluation failed', ...failed.file && failed.error === error ? { file: failed.file } : {} };
     }
     if (!lenient) loaded = result;
     return result;
@@ -824,7 +838,7 @@ export function createModuleEvaluator(program, checker, source, modules) {
 
   // The final value of module constant `name` declared in `module`, or `{ error }`.
   function valueOf(module, name, exported, state = loadAll()) {
-    if (state.error) return { error: state.error };
+    if (state.error) return state.file ? { error: state.error, file: state.file } : { error: state.error };
     const record = state.cache.get(module.fileName);
     if (!record) return { error: 'module not loaded' };
     if (name === undefined) return {};

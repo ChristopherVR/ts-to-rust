@@ -8,7 +8,17 @@ release workflow uses it as the GitHub release notes.
 - Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,
   or change a module the program has loaded (`registerLoader(load)`). It runs when Node.js runs it, as the `import()` loads
   the module. Conversion failed for it before, and still does for CommonJS code.
-- `(await import('./other.js')).change();` can be a statement.
+  Only the code that must wait does: the rest of what the `import()` loads runs in `init()`, as before.
+- `(await import('./other.js')).change();` can be a statement, and the arrays, `Map`s and dictionaries of a module can be
+  read through it: `(await import('./other.js')).NAMES.join()`.
+- `if (lines.length > count) lines.length = count` converts where `count` is `Math.floor(x)`, `Math.max(1, Math.round(x))`
+  and the like: the test rules out a number that is not a length.
+- Objects of a union whose objects change can be paired (`const [line, other] = a.kind === 'line' ? [a, b] : [b, a]`), and a
+  property only some members have can be destructured where TypeScript narrowed the object to one of them.
+- `(line as Extract<Piece, { kind: 'line' }>).points` converts where an object of another member may be asserted: the program
+  stops there if one is, as it does for a failed `x!`. Inside `try` with `catch` it is refused, as before.
+- `const input = output; output = [];`, `ends[i] = starts[j] = value;`, `const [first] = set` and `[...map]` of a program that
+  shares arrays convert, and so does `find` with a callback that changes the shared array it reads.
 - `{ prepare: undefined as (() => Promise<void>) | undefined }` converts in every place, also with `null`.
 - `const load = async () => (await import('./lazy.js')).N` is no longer refused as a use of `N` before its declaration runs.
 - A module can be given where an object of some of its exports is expected: `new Checker(await import('./layout.js'))` of an

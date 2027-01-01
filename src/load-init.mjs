@@ -479,11 +479,13 @@ export function createLoadPlan({ modules, order, imported, late, imports, waitin
  * code only makes values of those modules: it uses no host API, clock or random number, throws
  * nothing, and of a module something else loads too it uses only what nothing changes
  * (src/unchanged-constants.mjs). `late`: the others, by the module an `import()` names, which run when
- * it loads them (`importRun`). Load code with CommonJS modules cannot, and fails.
+ * it loads them (`importRun`), with the modules that import one of them, and those that use what one of
+ * them may have changed. Code of a CommonJS module cannot run then, and fails.
  */
-export function closedImports({ targets, staticModules, checker, canonical, isLibrary, evaluate, commonjs, fail }) {
+export function closedImports({ targets, staticModules, checker, canonical, isLibrary, evaluate, requests, commonjs, fail }) {
   const order = [];
   const loadedBy = new Map();
+  const reaches = new Map();
   for (const { target, modules } of targets) {
     for (const module of modules) {
       if (staticModules.has(module)) continue;
@@ -495,11 +497,9 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
   const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size
     && [...loadedBy.get(one)].every(target => loadedBy.get(other).has(target));
   const unchanged = createUnchangedConstants({ checker, modules: new Set([...staticModules, ...order]), canonical, isLibrary });
-  // The modules that run when an `import()` loads them, as what they do can be told.
-  const late = new Set();
-  const LATE = new Error('runs when it is loaded');
+  // The modules that run when an `import()` loads them, as what they do can be told, with why.
+  const late = new Map();
   const refuse = (node, why) => {
-    if (!refuse.list.some(commonjs)) throw LATE;
     try {
       fail(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules `
         + 'run in init(): Node.js runs it when the import() loads the module');
@@ -510,18 +510,25 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
     }
   };
   const runningOf = list => list.filter(module => !staticModules.has(module) && loadCode(module).length);
-  const check = ({ target, modules: list }) => {
-    const running = runningOf(list);
+  // Adds the modules of a load that have to run late. `strict`: one of them does, so that code which uses what
+  // another module of the same load may have changed has to run in its turn.
+  const check = ({ target, modules: list }, strict) => {
+    const running = runningOf(list).filter(module => !late.has(module));
     if (!running.length) return;
-    refuse.list = running;
+    const defer = (module, node, why) => { if (!late.has(module)) late.set(module, { node, why }); };
     // (Load code reaches the objects of the modules it imports alone.)
     const modules = new Map(list.map((module, index) => [module, index]));
     const effects = createLoadEffects({ checker, modules, canonical });
-    const effect = findLoadEffect({ modules: new Map(running.map(module => [module, 0])), all: modules, checker, canonical, effects,
+    const effectOf = some => findLoadEffect({ modules: new Map(some.map(module => [module, 0])), all: modules, checker, canonical, effects,
       made: madeFunctions({ checker, modules, canonical }), errors: false });
-    if (effect) refuse(effect.node, 'does something the outside can see (a host API, the clock, a random number, an error or asynchronous work)');
+    if (effectOf(running)) {
+      for (const module of running) {
+        const effect = effectOf([module]);
+        if (effect) defer(module, effect.node, 'does something the outside can see (a host API, the clock, a random number, an error or asynchronous work)');
+      }
+    }
     for (const module of running) {
-      const other = owner => owner !== module && modules.has(owner) && !sameLoad(owner, module);
+      const other = owner => owner !== module && modules.has(owner) && (strict || !sameLoad(owner, module));
       // (What a module takes apart, `export const { list } = made`, is no single constant.)
       const seen = new Set();
       const taken = node => {
@@ -530,7 +537,7 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
         let holder = element;
         while (holder && !ts.isVariableDeclaration(holder) && !ts.isFunctionLike(holder)) holder = holder.parent;
         if (holder && ts.isVariableDeclaration(holder) && ts.isSourceFile(holder.parent.parent.parent)) {
-          refuse(node, `uses ${element.name.getText()} of a module something else loads`);
+          defer(module, node, `uses ${element.name.getText()} of a module something else loads`);
         }
       };
       // (`new Map([['sha1', verifier('sha1')]])`: a function the code only makes uses nothing yet.)
@@ -550,37 +557,58 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
               || constant && checker.getTypeAtLocation(declaration).flags & ts.TypeFlags.Primitive && literalInitializer(declaration.initializer, () => false)) continue;
           // (`init()` runs the code of a module the program loads itself after this.)
           if (constant && !staticModules.has(owner) && unchanged(declaration)) continue;
-          refuse(code, `uses ${declaration.name.getText()} of a module something else loads`);
+          defer(module, code, `uses ${declaration.name.getText()} of a module something else loads`);
         }
       }
     }
-    const { error } = evaluate(target, new Set(list));
-    if (error) refuse(target, `could not be shown to run without an error (${error})`);
+    fails({ target, modules: list }, defer);
   };
-  for (const entry of targets) {
-    try {
-      check(entry);
-    } catch (error) {
-      if (error !== LATE) throw error;
-      for (const module of runningOf(entry.modules)) late.add(module);
+  // Defers the modules whose code throws as it runs here, or may. Those that do not load one of them are run apart.
+  const ran = new Set();
+  const fails = ({ target, modules: list }, defer) => {
+    for (let root = target; root;) {
+      const files = root === target ? list : reached(root, list);
+      const { error, file } = evaluate(root, new Set(files));
+      const threw = error && file && files.find(module => module.fileName === file);
+      if (!error) for (const module of files) ran.add(module);
+      else if (threw && !staticModules.has(threw)) defer(threw, threw, `could not be shown to run without an error (${error})`);
+      else for (const module of files) if (!ran.has(module) && !staticModules.has(module)) defer(module, root, `could not be shown to run without an error (${error})`);
+      // (What imports a late one is late, whatever it does.)
+      root = runningOf(list).findLast(module => !ran.has(module) && !reached(module, list).some(other => late.has(other)));
     }
-  }
-  // (Those loaded with one of them run with it.)
-  for (let size = -1; size !== late.size;) {
+  };
+  for (const entry of targets) check(entry, false);
+  for (let size = 0; size !== late.size;) {
     size = late.size;
-    for (const { modules } of targets) {
-      const running = runningOf(modules);
-      if (!running.some(module => late.has(module))) continue;
-      refuse.list = running;
-      if (running.some(commonjs)) refuse(running.find(commonjs), 'is loaded with code that has to run then');
-      for (const module of running) late.add(module);
+    for (const entry of targets) {
+      if (!entry.modules.some(module => late.has(module))) continue;
+      check(entry, true);
+      // (One that imports a late one runs after it: `modules` has what each imports before it, cycles aside.)
+      for (let more = true; more;) {
+        more = false;
+        for (const module of runningOf(entry.modules)) {
+          const first = !late.has(module) && reached(module, entry.modules).find(other => late.has(other));
+          if (!first) continue;
+          late.set(module, late.get(first));
+          more = true;
+        }
+      }
     }
   }
+  for (const [module, { node, why }] of late) if (commonjs(module)) refuse(node, why);
   return { order: order.filter(module => !late.has(module)),
-    late: new Map(targets.map(({ target, modules }) => [target, runningOf(modules)]).filter(([, running]) => running.some(module => late.has(module)))) };
+    late: new Map(targets.map(({ target, modules }) => [target, runningOf(modules).filter(module => late.has(module))]).filter(([, running]) => running.length)) };
+
+  // The modules `module` loads, directly or not.
+  function reached(module, among) {
+    if (!reaches.has(module)) {
+      const seen = new Set([module]);
+      for (const next of seen) for (const other of requests(next)) seen.add(other);
+      reaches.set(module, seen);
+    }
+    return among.filter(other => reaches.get(module).has(other));
+  }
 }
-
-
 
 /**
  * Moves the large values the load assigns into functions of their own. A Rust function holds stack

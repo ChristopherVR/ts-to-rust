@@ -1773,6 +1773,13 @@ pub(crate) enum Expr {
         value: Box<Expr>,
         error: Box<Expr>,
     },
+    /// Where the program stops with `message` instead of giving a value of `type`: an assertion
+    /// (`x as Line`) of an object of another member of its union.
+    Stopped {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        message: String,
+    },
     /// `undefined` where an optional of `type` is expected; `annotated` names the type in
     /// the Rust code, for a value whose use does not fix it.
     Undefined {

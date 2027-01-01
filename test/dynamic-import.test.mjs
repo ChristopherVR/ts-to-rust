@@ -1317,6 +1317,51 @@ export const count = (): number => loaded;
 ` }],
 ]) test('code that an import() runs uses ' + label, t => traces(t, entry, modules, ['run']));
 
+// `export *` of a module that only has types is one the JavaScript TypeScript emits does not have.
+test('code an import() loads may export all of a module of types', t => traces(t, LAZY.replace('f()', 'run()').replace('number', 'string').replace(').N;', ').N.join();'), {
+  'lazy.ts': "export * from './model.js';\nimport type { Entry } from './model.js';\nconst entries: Entry[] = [{ id: 'a' }, { id: 'b' }];\nexport const N = entries.map(entry => entry.id);\n",
+  'model.ts': 'export interface Entry { id: string }\n' }, ['run']));
+
+// Code that nothing outside can see may run first, unless other code of that load changes what it uses.
+const MIXED = `import { log } from './log.js';
+export const started = Date.now();
+export async function run(): Promise<string> {
+  log.push('a');
+  const { SUMMARY } = await import('./entry-of.js');
+  return SUMMARY + ' ' + log.join();
+}
+`;
+const LIST = "export const list: string[] = ['one'];\nexport const SIZES = new Map([['a', 1], ['b', 2]]);\n";
+for (const [label, modules] of [
+  ['a table beside it', { 'entry-of.ts': "import './late.js';\nimport { SIZES } from './list.js';\nimport { KEYS } from './keys.js';\nexport const SUMMARY = KEYS + SIZES.size;\n",
+    'keys.ts': "import { SIZES } from './list.js';\nexport const KEYS = [...SIZES.keys()].join('');\n" }],
+  ['a list it changes before another module reads it', {
+    'entry-of.ts': "import './late.js';\nimport { COUNT } from './count.js';\nexport const SUMMARY = 'count ' + COUNT;\n",
+    'count.ts': "import { list } from './list.js';\nexport const COUNT = list.length;\n" }],
+  ['a list another module changes after it reads it', {
+    'entry-of.ts': "import { SEEN } from './late.js';\nimport { COUNT } from './count.js';\nexport const SUMMARY = SEEN + ' ' + COUNT;\n",
+    'count.ts': "import { list } from './list.js';\nlist.push('three', 'four');\nexport const COUNT = list.length;\n" }],
+  ['a module that imports it', {
+    'entry-of.ts': "import { TWICE } from './twice.js';\nexport const SUMMARY = TWICE.join();\n",
+    'twice.ts': "import { SEEN } from './late.js';\nexport const TWICE = [SEEN, SEEN].map(text => text + '!');\n" }],
+]) {
+  test('code that an import() runs, with ' + label, t => traces(t, MIXED, { 'log.ts': 'export const log: string[] = [];', 'list.ts': LIST,
+    'late.ts': "import { log } from './log.js';\nimport { list } from './list.js';\nlog.push('late');\nexport const SEEN = 'seen ' + list.length;\nlist.push('two');\n", ...modules }, ['run']));
+}
+test('a list, a Map and a dictionary of what an import() gives are read at once', t => traces(t, `
+export async function run(): Promise<string> {
+  const joined = (await import('./lazy.js')).NAMES.join('-');
+  const sizes = (await import('./lazy.js')).NAMES.map(name => name.length).join();
+  const first = (await import('./lazy.js')).NAMES[0];
+  const found = (await import('./lazy.js')).NAMES.includes('cd');
+  const size = (await import('./lazy.js')).SIZES.get('a') ?? 0;
+  const price = (await import('./lazy.js')).PRICES['x'] ?? 0;
+  let all = '';
+  for (const name of (await import('./lazy.js')).NAMES) all += name;
+  return [joined, sizes, first, String(found), String(size), String(price), all, String((await import('./lazy.js')).NAMES.length)].join(' ');
+}
+`, { 'lazy.ts': "export const NAMES: readonly string[] = ['ab', 'cd'];\nexport const SIZES: ReadonlyMap<string, number> = new Map([['a', 1]]);\nexport const PRICES: Readonly<Record<string, number>> = { x: 4 };\n" }, ['run']));
+
 test('a constant function reads what an import() gives', t => traces(t, `import { log } from './log.js';
 export const started = Date.now();
 const direct = async (): Promise<number> => (await import('./lazy.js')).N;

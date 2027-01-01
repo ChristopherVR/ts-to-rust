@@ -7385,7 +7385,8 @@ impl<'m> Emitter<'m> {
 
     /// A collection export read through a namespace value that may be one of several modules (or
     /// with a key naming one of several exports): a bind of the selecting key around conditionals
-    /// whose every arm is module data. Gives a reference to the selected collection itself.
+    /// whose every arm is module data. So is one read of what an `import()` gives, a bind of the
+    /// promise it waits for around module data. Gives a reference to the selected collection itself.
     /// Unlike a `place`, the text evaluates the key, so a caller uses it once.
     fn selected_data(&self, expression: &Expr, scope: &Scopes) -> Result<Option<(String, Scalar)>> {
         let mut bare = expression;
@@ -7403,9 +7404,7 @@ impl<'m> Emitter<'m> {
     /// Whether every arm of a selection is a collection held as module data.
     fn selects_data(&self, expression: &Expr, scope: &Scopes) -> bool {
         match expression {
-            Expr::Bind { effects, then, .. } => {
-                effects.is_empty() && self.selects_data(then, scope)
-            }
+            Expr::Bind { then, .. } => self.selects_data(then, scope),
             Expr::Conditional { yes, no, .. } => {
                 self.selects_data(yes, scope) && self.selects_data(no, scope)
             }
@@ -7420,7 +7419,10 @@ impl<'m> Emitter<'m> {
     fn selected_arm(&self, expression: &Expr, scope: &Scopes) -> Result<(String, Scalar)> {
         match expression {
             Expr::Bind {
-                name, value, then, ..
+                name,
+                value,
+                effects,
+                then,
             } => {
                 let value = self.expression(value, scope)?;
                 let mut inner = scope.clone();
@@ -7435,8 +7437,22 @@ impl<'m> Emitter<'m> {
                     },
                 )?;
                 let emitted = self.emitted_name(name, &inner).to_owned();
+                let mut text = format!("{{ let {emitted} = {};", value.rust);
+                for effect in effects {
+                    let effect = self.expression(effect, &inner)?;
+                    let discard =
+                        if matches!(effect.ty, Scalar::Void) || effect.ty == Scalar::unit() {
+                            ""
+                        } else {
+                            "let _ = "
+                        };
+                    if effect.rust != "()" {
+                        write!(text, " {discard}{};", effect.rust)
+                            .expect("writing to a String cannot fail");
+                    }
+                }
                 let (then, ty) = self.selected_arm(then, &inner)?;
-                Ok((format!("{{ let {emitted} = {}; {then} }}", value.rust), ty))
+                Ok((format!("{text} {then} }}"), ty))
             }
             Expr::Conditional { test, yes, no } => {
                 let test = self
@@ -10999,6 +11015,9 @@ impl<'m> Emitter<'m> {
                     local.ty,
                     format!("::core::mem::take(&mut {})", self.emitted_name(name, scope)),
                 )
+            }
+            Expr::Stopped { ty, message } => {
+                (*ty, format!("::core::unreachable!(\"{{}}\", {message:?})"))
             }
             Expr::Undefined { ty, annotated } => {
                 let Some(defined) = ty.defined() else {

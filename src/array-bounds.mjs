@@ -603,6 +603,18 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     }
     return false;
   }
+  // Whether a number is an integer, NaN or an infinity: what `Math.floor` gives for any number.
+  function isRounded(node) {
+    node = strip(node);
+    if (isIntegral(node)) return true;
+    if (ts.isIdentifier(node)) {
+      const declaration = declarationOf(node);
+      return Boolean(declaration && ts.isVariableDeclaration(declaration) && isConst(declaration) && declaration.initializer && isRounded(declaration.initializer));
+    }
+    const method = ts.isCallExpression(node) ? mathCall(node) : undefined;
+    if (method && MATH_INTEGER.has(method)) return node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0]);
+    return (method === 'min' || method === 'max') && node.arguments.length > 0 && node.arguments.every(arg => !ts.isSpreadElement(arg) && isRounded(arg));
+  }
   // Whether a number is finite (Math.floor of it is then an integer): integers, `Math.random()`
   // and literals combined by `+`, `-`, `*` and division by a literal other than zero.
   function finite(node) {
@@ -1545,7 +1557,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     const added = offset(index);
     const moving = declaration ?? (added && declarationOf(added.base));
     const unchanged = regions => !moving || isConst(moving) || !assignedIn(regions, moving, site);
-    let integral = isIntegral(index);
+    // (`Math.floor(n)` may be infinite, which the tests against the length and zero rule out.)
+    let integral = isRounded(index);
     let lower = integral && isNonNegative(index);
     // An integral value may still be NaN, which only a test read as true (or a finite value)
     // rules out: `if (i >= a.length) return;` lets NaN through.

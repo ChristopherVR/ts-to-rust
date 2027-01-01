@@ -1422,6 +1422,7 @@ impl<'a> Effects<'a> {
             | Expr::NonFinite { .. }
             | Expr::TextLiteral { .. }
             | Expr::Undefined { .. }
+            | Expr::Stopped { .. }
             | Expr::FuncSelf { .. }
             | Expr::Void
             | Expr::SymbolNew => {}
