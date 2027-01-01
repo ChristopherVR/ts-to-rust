@@ -70,5 +70,6 @@ export function renameSync(from, to) {
 }
 
 export function mkdirSync() {}
+export function rmdirSync() {}
 
-export default { existsSync, readFileSync, realpathSync, statSync, lstatSync, readdirSync, writeFileSync, unlinkSync, renameSync, mkdirSync };
+export default { existsSync, readFileSync, realpathSync, statSync, lstatSync, readdirSync, writeFileSync, unlinkSync, renameSync, mkdirSync, rmdirSync };

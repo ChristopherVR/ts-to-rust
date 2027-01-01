@@ -40,7 +40,7 @@ test('a batch writes each file as converting it alone does', t => {
   assert.match(batch.stdout, /^Converted 3 of 3 files in [\d.]+ s, leaving out 1 test files\.\n$/u);
   assert.equal(batch.status, 0);
   for (const name of ['area', 'units/scale', 'units/names']) {
-    const alone = run(folder, '--project', 'tsconfig.json', '--emitter', emitter, '--input', `src/${name}.ts`, '--output', 'alone.rs');
+    const alone = run(folder, '--project', 'tsconfig.json', '--emitter', emitter, '--input', `src/${name}.ts`, '--output', 'alone.rs', '--single-file');
     assert.equal(alone.status, 0, alone.stderr);
     assert.equal(readFileSync(join(folder, 'out', name + '.rs'), 'utf8'), readFileSync(join(folder, 'alone.rs'), 'utf8'), name);
   }

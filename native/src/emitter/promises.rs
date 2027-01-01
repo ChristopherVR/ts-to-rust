@@ -1623,7 +1623,7 @@ impl Emitter<'_> {
             "|mut __tsr_values| self::__tsr_object::Handle::new({root}TsrObject::{class} {{ {emitted}: (0..__tsr_values.len()).map(|__tsr_index| {ASYNC}::take::<{element}>(&mut __tsr_values, __tsr_index)).collect() }})"
         );
         // (A list written here needs no `Vec`.)
-        let items = items.strip_prefix("::std::vec!").unwrap_or(&items);
+        let items = items.strip_prefix("::std::vec!").unwrap_or(items);
         let inputs = format!("{items}.iter().map({erased}).collect::<::std::vec::Vec<_>>()");
         Ok(match self.gathered_hook(&[element], true) {
             Some(hook) => format!("{ASYNC}::all_erased_traced({inputs}, {finish}, {hook})"),

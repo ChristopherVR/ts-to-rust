@@ -349,7 +349,7 @@ fn escaped(text: &str) -> String {
     let text = links(text);
     let mut output = String::with_capacity(text.len());
     let mut code = false;
-    let spans = text.matches('`').count() % 2 == 0;
+    let spans = text.matches('`').count().is_multiple_of(2);
     let chars: Vec<char> = text.chars().collect();
     for (index, &char) in chars.iter().enumerate() {
         match char {

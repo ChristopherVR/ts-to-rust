@@ -47,7 +47,7 @@ node bin/ts-to-rust.mjs batch --output-dir dir [--root dir] [--jobs n] [--report
   [the options of a single conversion] file.ts|dir...
 ```
 
-Converts each file as an entry of its own, on several threads, and writes what converting it alone would. Most of the time a small file takes alone goes to starting, reading the language's and packages' declarations and looking up files. A batch does that once per thread, parses a module that several files load once, and types a package from `--compile-package` once for all files that use it alike, so use it for more than a few files. Files are taken not to change while it runs.
+Converts each file as an entry of its own, on several threads, and writes what converting it alone with `--single-file` would. Most of the time a small file takes alone goes to starting, reading the language's and packages' declarations and looking up files. A batch does that once per thread, parses a module that several files load once, and types a package from `--compile-package` once for all files that use it alike, so use it for more than a few files. Files are taken not to change while it runs.
 
 A directory stands for the sources under it, except `.d.ts` files, tests (`*.test.ts`, `*.spec.ts`), `node_modules` and directories whose names start with a dot.
 

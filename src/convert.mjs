@@ -43,9 +43,10 @@ export function writeAtomically(output, content) {
 
 // Converts `input` to `output` (a `.rs` path), relative paths against the current directory, as
 // `ts-to-rust --input ... --output ...` does. Throws an Error whose message is what the command
-// line prints. Nothing is written when the conversion fails.
+// line prints. Nothing is written when the conversion fails. `singleFile` writes the output alone, and
+// `besides: false` leaves what an earlier conversion wrote beside it.
 export function convert({ input, output, project, emitter, allowPackages, compilePackages, packageSources,
-  interopPackages, builtinPackages, isolatedExports = false, virtualClock = false, singleFile = false, target: platform = 'node' }) {
+  interopPackages, builtinPackages, isolatedExports = false, virtualClock = false, singleFile = false, besides = true, target: platform = 'node' }) {
   let ir;
   let rust;
   try {
@@ -76,7 +77,7 @@ export function convert({ input, output, project, emitter, allowPackages, compil
     writeAtomically(file, text);
   }
   writeAtomically(target, code);
-  removeEarlier(target, files);
+  if (besides) removeEarlier(target, files);
   return rust;
 }
 

@@ -62,7 +62,7 @@ export async function runBatch(args, module) {
         project: { type: 'string' }, emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
         'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },
         'interop-package': { type: 'string', multiple: true }, 'builtin-package': { type: 'string', multiple: true },
-        'isolated-exports': { type: 'boolean' }, 'virtual-clock': { type: 'boolean' }, 'single-file': { type: 'boolean' }, target: { type: 'string' }, help: { type: 'boolean' } },
+        'isolated-exports': { type: 'boolean' }, 'virtual-clock': { type: 'boolean' }, 'single-file': { type: 'boolean', default: true }, target: { type: 'string' }, help: { type: 'boolean' } },
     });
     if (values.help) return { status: 0, stdout: usage + '\n', stderr: '' };
     if (!values['output-dir'] || !positionals.length || values.jobs !== undefined && !/^[1-9]\d{0,2}$/u.test(values.jobs)
@@ -86,8 +86,9 @@ export async function runBatch(args, module) {
     for (const folder of new Set(jobs.map(({ output }) => dirname(output)))) mkdirSync(folder, { recursive: true });
     const options = { project: values.project, emitter: values.emitter, allowPackages: values['allow-package'],
       compilePackages: values['compile-package'], packageSources: values['package-source'], interopPackages: values['interop-package'],
-      builtinPackages: values['builtin-package'], isolatedExports: values['isolated-exports'], singleFile: values['single-file'], virtualClock: values['virtual-clock'],
-      target: values.target ?? 'node' };
+      builtinPackages: values['builtin-package'], isolatedExports: values['isolated-exports'], virtualClock: values['virtual-clock'],
+      // (The files beside one output could be where another output goes.)
+      singleFile: true, besides: false, target: values.target ?? 'node' };
     const threads = Math.min(files.length, values.jobs ? Number(values.jobs)
       : Math.max(1, Math.min(availableParallelism(), Math.floor(freemem() / THREAD_BYTES))));
     const results = await convertAll(jobs, options, threads, module);

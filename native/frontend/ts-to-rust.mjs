@@ -112761,6 +112761,7 @@ function convert({
   isolatedExports = false,
   virtualClock = false,
   singleFile = false,
+  besides = true,
   target: platform = "node"
 }) {
   let ir;
@@ -112796,7 +112797,7 @@ function convert({
     writeAtomically(file, text2);
   }
   writeAtomically(target, code);
-  removeEarlier(target, files);
+  if (besides) removeEarlier(target, files);
   return rust;
 }
 var TARGETS = [
@@ -112869,7 +112870,7 @@ async function runBatch(args, module) {
         "builtin-package": { type: "string", multiple: true },
         "isolated-exports": { type: "boolean" },
         "virtual-clock": { type: "boolean" },
-        "single-file": { type: "boolean" },
+        "single-file": { type: "boolean", default: true },
         target: { type: "string" },
         help: { type: "boolean" }
       }
@@ -112901,8 +112902,10 @@ async function runBatch(args, module) {
       interopPackages: values["interop-package"],
       builtinPackages: values["builtin-package"],
       isolatedExports: values["isolated-exports"],
-      singleFile: values["single-file"],
       virtualClock: values["virtual-clock"],
+      // (The files beside one output could be where another output goes.)
+      singleFile: true,
+      besides: false,
       target: values.target ?? "node"
     };
     const threads = Math.min(files.length, values.jobs ? Number(values.jobs) : Math.max(1, Math.min(availableParallelism(), Math.floor(freemem() / THREAD_BYTES))));
