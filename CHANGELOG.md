@@ -31,6 +31,8 @@ release workflow uses it as the GitHub release notes.
 - A tested optional field that holds an object type in a union with others (`options.template ? use(options.template) : model`)
   is read as present.
 - The module of a class that only code that never runs takes (`import type { Allocator }`) is left out with that code.
+- A function that returns the array it was given or what `map` made of it, which its caller compares
+  (`const next = mapAll(row); if (next === row) return row`), converts also where the callback may change that array.
 - A dictionary that may be missing can be spread: `{ ...choices }` of `Record<string, Side> | undefined`.
 - `{ ...rest, lock }` is accepted where a test before it took a value off the type of `lock`.
 - A parameter or field given to an async call is copied where nothing in the program changes such an

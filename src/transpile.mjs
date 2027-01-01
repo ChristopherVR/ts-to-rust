@@ -915,12 +915,19 @@ function analyzeProgram(input, project, options, types) {
   };
   // The program with dense arrays, which stops at a write that would leave a hole in one. Arrays that
   // no dense one stands for (`new Array(n)` that is returned) have gaps, those of their elements alone.
+  // `map` of an array its callback may change leaves no gaps either then, where a function returns what
+  // it makes (`'maps'`, see src/holes.mjs): it stops the program where the array got shorter.
   const stopAtHoles = (source, program) => {
     const gaps = new Set();
+    let tested = true;
     for (let written = program; ;) {
       try {
-        return analyze(written.getSourceFile(input), written, true);
+        return analyze(written.getSourceFile(input), written, tested);
       } catch (error) {
+        if (tested === true && /\((?:the result of a function that returns an array with holes|the map result of a shared array its callback may change)\)/u.test(error.message)) {
+          tested = 'maps';
+          continue;
+        }
         if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('dense: ' + error.message + (error.holeElement ? ` [${error.holeElement}]` : ''));
         if (!error.holeElement || gaps.has(error.holeElement)) throw error;
         gaps.add(error.holeElement);

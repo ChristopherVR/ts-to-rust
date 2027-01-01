@@ -104,3 +104,69 @@ test('functions held by parameter properties are callbacks', t => compareStrings
 class Rules { constructor(private readonly keep: (n: number) => boolean, readonly show: (n: number) => string) {} run(xs: number[]): string { return xs.filter(this.keep).map(this.show).join(); } }
 export function run(): string { return new Rules(n => n > 1, n => \`<\${n}>\`).run([1, 2, 3]) + [5].map(new Rules(() => true, n => 'q' + n).show).join(); }
 `, ['run']));
+
+// The function gives back what it got, or what `map` made of it, and its caller compares the two.
+const TREE = `
+type Node = { id: string; kids: Node[] };
+const all: Node[][] = [];
+function grow(list: Node[], f: (n: Node) => Node): Node[] {
+  const out = list.map((n): Node => { const k = grow(n.kids, f); return k === n.kids ? f(n) : { ...f(n), kids: k }; });
+  return out.every((n, i) => n === list[i]) ? list : out;
+}
+`;
+test('a function returning the array it read or the one map made', async t => {
+  await t.test('of blocks', child => compareStrings(child, `
+type Block = { type: 'p'; id: string; text: string } | { type: 't'; id: string; rows: Block[][] };
+function mapAll(blocks: Block[], paragraph: (b: Extract<Block, { type: 'p' }>) => Block): Block[] {
+  let changed = false;
+  const updated = blocks.map((block): Block => {
+    if (block.type === 'p') { const next = paragraph(block); changed ||= next !== block; return next; }
+    let inner = false;
+    const rows = block.rows.map(row => {
+      const source = mapAll(row, paragraph);
+      if (source === row) return row;
+      inner = true;
+      return source;
+    });
+    changed ||= inner;
+    return inner ? { ...block, rows } : block;
+  });
+  return changed ? updated : blocks;
+}
+const kept: Block[][] = [];
+function write(list: string[], i: number, v: string): string { list[i] = v; return list.join(); }
+export function main(): string {
+  const blocks: Block[] = [{ type: 'p', id: '1', text: 'a' }, { type: 't', id: '2', rows: [[{ type: 'p', id: '3', text: 'b' }], [{ type: 'p', id: '4', text: 'c' }]] }];
+  kept.push(blocks);
+  const same = mapAll(blocks, b => b);
+  const up = mapAll(blocks, b => b.text === 'b' ? { ...b, text: 'B' } : b);
+  blocks.push({ type: 'p', id: '5', text: 'd' });
+  const names = ['x'];
+  return String(same === blocks) + JSON.stringify(up) + JSON.stringify(kept) + write(names, 1, 'y');
+}
+`, ['main']));
+  await t.test('of a tree whose callbacks add to the array', child => compareStrings(child, TREE + `
+export function main(): string {
+  const list: Node[] = [{ id: 'a', kids: [{ id: 'b', kids: [] }] }, { id: 'c', kids: [] }];
+  all.push(list);
+  const r = grow(list, n => { if (n.id === 'a') all[0]!.push({ id: 'z', kids: [] }); return n.id === 'c' ? { ...n, id: 'C' } : n; });
+  const same = grow(list, n => n) === list;
+  return JSON.stringify(r) + r.length + JSON.stringify(all) + same;
+}
+`, ['main']));
+});
+test('the same where the callback removes elements stops the program', t => {
+  const space = workspace(t);
+  space.write('entry.ts', TREE + `
+export function main(): string {
+  const list: Node[] = [{ id: 'a', kids: [] }, { id: 'c', kids: [] }];
+  all.push(list);
+  return String(grow(list, n => { all[0]!.pop(); return n; }).length);
+}
+`);
+  const { status, stderr } = space.compile();
+  assert.equal(status, 0, stderr);
+  const stopped = runRust(space.read('generated.rs'), dependencies(space), ['main']);
+  assert.notEqual(stopped.status, 0, stopped.stdout);
+  assert.match(stopped.stderr, /the callback of map removed elements of the array it reads/u);
+});

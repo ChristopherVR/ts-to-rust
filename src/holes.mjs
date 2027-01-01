@@ -194,7 +194,8 @@ export function createHoles(ctx) {
       const receiver = stripParens(init.expression.expression);
       const source = ts.isIdentifier(receiver) && canonicalDeclaration(receiver);
       if (source && source !== decl && declared(source)) reason = 'the map result of an array with holes';
-      else if (ctx.mapReadsLive(init)) reason = LIVE_MAP;
+      // (Left to `map` itself in a program that cannot hold the array where a function returns it.)
+      else if (ctx.testedWrites !== 'maps' && ctx.mapReadsLive(init)) reason = LIVE_MAP;
     }
     if (!reason && ts.isCallExpression(init) && holeyCall(init)) reason = 'the result of a function that returns an array with holes';
     if (!reason && sortedSource(init)) reason = `the ${init.expression.name.text === 'sort' ? 'sorted' : 'reversed'} array with holes of a local used no more`;
