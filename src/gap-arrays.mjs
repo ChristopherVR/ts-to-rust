@@ -161,6 +161,9 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       const wanted = checker.getContextualType(node);
       return wanted && types.gapped(wanted) && (ts.isArrayLiteralExpression(node) || collected(node)) ? undefined : stop(node, 'an array that stores undefined among arrays that may have gaps');
     }
+    // (A map over an array with gaps leaves them in what it makes, once its callback skips them.)
+    const callee = ts.isCallExpression(strip(node)) && strip(strip(node).expression);
+    if (arraysOnly && callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'map' && types.gapped(typeAt(callee.expression))) return undefined;
     let kind;
     try {
       kind = kindOf(element, node);
@@ -420,6 +423,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   }
   // `from` flowing to a place of type `type`, whose declaration `widen` adds a gap to.
   function flow(from, type, widen) {
+    if (!arraysOnly && readsUndefined(from, type)) return;
     const have = typeAt(from);
     for (const place of types.missing(have, type)) {
       // (Before the element reads are written, what is read off one, `runs.map(run => run.image)`, has no
@@ -430,7 +434,10 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       if (arraysOnly && !place.base && !place.path.length) continue;
       if (place.optional) {
         // (`rows.map((_, i) => notes[i])`: what it reads of a gap is an `undefined` it stores.)
-        if (!place.base && place.path.length === 1 && place.path[0] === 0 && mapsTo(from, types.members(type).map(types.elementOf).find(Boolean))) continue;
+        if (arraysOnly && (place.base || place.path.length)) {
+          if (readsUndefined(from, type)) return;
+          continue;
+        }
         if (place.base || place.path.length) stop(from, 'an array that may have gaps among arrays that store undefined');
         // (The value itself: `undefined` is what the place takes.)
         if (ts.isIdentifier(strip(from))) replace(from, `(${from.getText()} === undefined ? undefined : ${from.getText()})`);
@@ -454,20 +461,56 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       else if (place.path.length) widener.expression(from, place.path, type);
     }
   }
-  // Writes `xs.map(x => read(x))` of an array without gaps so that it stores the `undefined` a gap it
-  // reads gives, where elements of type `element` go. (It has no gaps to tell apart: no mark either.)
-  function mapsTo(node, element) {
-    let made = strip(node);
-    if (ts.isCallExpression(made) && ts.isIdentifier(made.expression) && made.expression.text.startsWith('__tsrMark')) made = strip(made.arguments[0]);
-    const callee = ts.isCallExpression(made) && !made.typeArguments && strip(made.expression);
-    const fn = callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'map'
-      && types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part)) && inline(made.arguments[0]);
-    if (!element || !fn || fn.type || ts.isBlock(fn.body) || fn.modifiers?.length) return false;
-    const have = typeAt(fn.body);
-    if (parts(have).some(part => part.flags & F.Null) || types.missing(have, element).some(place => !place.optional || place.base || place.path.length)) return false;
-    const text = made.getText();
-    const [from, to] = [fn.body.getStart() - made.getStart(), fn.body.end - made.getStart()];
-    return replace(node, `${text.slice(0, from)}(${fn.body.getText()} ?? undefined)${text.slice(to)}`) || true;
+  // Writes the reads of gaps in what `node` makes (`rows.map((_, i) => ({ note: notes[i] }))`) as the
+  // `undefined` they give, where its type takes `undefined` and no gap. Whether there was one.
+  function readsUndefined(node, type) {
+    const held = ts.isIdentifier(strip(node)) ? symbolOf(strip(node))?.valueDeclaration : undefined;
+    if (held) {
+      if (!ts.isVariableDeclaration(held) || held.type || !held.initializer || !(held.parent.flags & ts.NodeFlags.Const)) return false;
+      node = held.initializer;
+    }
+    const list = [];
+    const at = (start, end, text) => list.push({ start, end, text });
+    (function write(node, type) {
+      if (!type || type.flags & (F.Any | F.Unknown)) return;
+      node = strip(node);
+      const before = list.length;
+      const element = types.members(type).map(types.elementOf).find(Boolean);
+      const marks = ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text.startsWith('__tsrMark');
+      const made = marks ? strip(node.arguments[0]) : node;
+      if (ts.isConditionalExpression(made)) [made.whenTrue, made.whenFalse].forEach(arm => write(arm, type));
+      else if (ts.isObjectLiteralExpression(made)) {
+        for (const property of made.properties) {
+          if (!ts.isPropertyAssignment(property) || ts.isComputedPropertyName(property.name)) continue;
+          const wanted = types.members(type).map(part => part.getProperty(property.name.text)).filter(Boolean).map(symbol => checker.getTypeOfSymbol(symbol));
+          if (wanted.length === 1) write(property.initializer, wanted[0]);
+        }
+      } else if (ts.isArrayLiteralExpression(made)) made.elements.forEach(item => ts.isSpreadElement(item) || ts.isOmittedExpression(item) || write(item, element));
+      else if (element && ts.isCallExpression(made) && !made.typeArguments) {
+        const callee = strip(made.expression);
+        const fn = ts.isPropertyAccessExpression(callee) && callee.name.text === 'map'
+          && types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part)) && inline(made.arguments[0]);
+        if (!fn || fn.type || fn.modifiers?.length) return;
+        if (!ts.isBlock(fn.body)) write(fn.body, element);
+        else (function visit(inner) {
+          if (ts.isReturnStatement(inner) && inner.expression) write(inner.expression, element);
+          else if (!ts.isFunctionLike(inner) && !ts.isClassLike(inner)) ts.forEachChild(inner, visit);
+        })(fn.body);
+      } else {
+        const have = parts(typeAt(made));
+        if (!have.some(part => part.flags & F.Void) || have.every(part => part.flags & F.Void)) return;
+        if (!parts(type).some(part => part.flags & F.Undefined) || parts(type).some(part => part.flags & F.Void)) return;
+        const text = made.getText();
+        if (ts.isIdentifier(made)) at(made.getStart(), made.end, `(${text} === undefined ? undefined : ${text})`);
+        else if (!have.some(part => part.flags & F.Null)) at(made.getStart(), made.end, `(${text} ?? undefined)`);
+      }
+      // (An array without gaps, in a place that has none: no mark tells its `undefined` apart.)
+      if (marks && list.length > before && element && !types.gapped(type)) {
+        at(node.getStart(), node.arguments[0].getStart(), '');
+        at(node.arguments[0].end, node.end, '');
+      }
+    })(node, type);
+    return list.length > 0 && (change(node, list) || true);
   }
   function returned(value, fn) {
     if (!fn || fn.asteriskToken) return;
@@ -773,7 +816,9 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       const outer = types.elementOf(checker.getNonNullableType(typeAt(node)));
       const element = outer && types.gapped(outer);
       const access = outermost(parent).parent;
-      if (!element || !ts.isCallExpression(access) || access.arguments.length) stop(node, 'flat');
+      if (!ts.isCallExpression(access) || access.arguments.length) stop(node, 'flat');
+      // (The gaps are in what the elements of its rows hold: they stay as they are.)
+      if (!element) return;
       const kind = kindOf(element, node);
       kind.tells = true;
       if (kind.marks) {

@@ -31,6 +31,8 @@ release workflow uses it as the GitHub release notes.
   `args: Parameters<typeof run>`), given by a callback whose result type the program writes, and made
   beside objects of a wider type (`runs.length ? runs : [{ ...base, text }]`). Types may name them
   through a property (`Paragraph['runs']`), and a callback may take the array it goes through.
+  What new arrays and objects read from a gap (`rows.map((_, i) => ({ note: notes[i] }))`) is stored
+  as `undefined` where their type has no gaps.
 - Modules of an import cycle that only an `import()` loads may use constants, as they load, of modules
   Node.js has run before them; every such use was refused.
 - A tsconfig `paths` alias can give the source of a private import (`#rates`) whose target in the

@@ -830,7 +830,7 @@ export function more(): string {
 }
 `, ['main', 'more']));
 
-test('what a mapped array reads from gaps is undefined it stores', t => compareStrings(t, `
+test('what new arrays and objects read from gaps is undefined they store', t => compareStrings(t, `
 interface Props { height: number; note?: string }
 interface Table { rows: string[]; props?: Props[] }
 function put(t: Table, at: number, p: Props): void { t.props ??= []; t.props[at] = p; }
@@ -838,13 +838,62 @@ function place(items: readonly (Props | undefined)[], skip: number | null): stri
   let out = ''; items.forEach((p, i) => { if (i !== skip) out += i + ':' + (p === undefined ? 'none' : p.height) + ' '; });
   return out + items.length;
 }
+interface Row { cell: string; props: Props | undefined; list?: (Props | undefined)[] }
+const rowsOf = (t: Table): Row[] => t.rows.map((cell, i) => ({ cell, props: t.props?.[i] }));
+const pairs = (t: Table): Row[] => t.rows.map((cell, i): Row => {
+  const own = t.props?.[i];
+  if (i === 1) return { cell, props: own, list: [t.props?.[i], t.props?.[2]] };
+  return i > 1 ? { cell, props: t.props?.[i] } : { cell: cell + '!', props: undefined };
+});
+const shown = (rows: readonly Row[]): string => rows.map(r => r.cell + (r.props === undefined ? '-' : r.props.height) + (r.list ? place(r.list, null) : '')).join();
+const back = (rows: readonly Row[]): Table => ({ rows: rows.map(r => r.cell), props: rows.map(r => r.props ?? { height: 0 }) });
+function one(t: Table, i: number): Row { const row = { cell: 'z', props: t.props?.[i] }; return row; }
+export function rows(): string {
+  const t: Table = { rows: ['a', 'b', 'c', 'd'] }; const none = shown(rowsOf(t));
+  put(t, 2, { height: 5 });
+  return [none, shown(rowsOf(t)), shown(pairs(t)), JSON.stringify(back(rowsOf(t))), JSON.stringify(pairs(t)), shown([one(t, 0), one(t, 2), { cell: 'n', props: t.props?.[1] }])].join(' | ');
+}
 export function main(): string {
   const t: Table = { rows: ['a', 'b', 'c', 'd'] };
   const none = place(t.rows.map((_, i) => t.props?.[i]), null);
   put(t, 2, { height: 5 });
   const some = place(t.rows.map((_, i) => t.props?.[i]), 0);
   const more = place(t.rows.map((_, i) => t.props![i]), 9);
+  const holders = t.rows.map((_, i) => t.props?.[i]);
+  const held = place(holders, null) + holders.length + holders.filter(h => h === undefined).length;
   let n = 0; t.props!.forEach(() => { n++; });
-  return [none, some, more, n, JSON.stringify(t)].join(' | ');
+  return [none, some, more, held, n, JSON.stringify(t)].join(' | ');
+}
+`, ['main', 'rows']));
+
+test('flat of rows whose elements hold arrays with gaps matches Node', t => compareStrings(t, `
+interface Run { text: string }
+interface Cell { paragraphs: { runs: Run[] }[] }
+function put(runs: Run[], at: number): void { runs[at] = { text: 'far' }; }
+export function main(): string {
+  const rows: Cell[][] = [[{ paragraphs: [{ runs: [{ text: 'a' }] }] }], [], [{ paragraphs: [] }, { paragraphs: [{ runs: [] }, { runs: [{ text: 'z' }] }] }]];
+  put(rows[0]![0]!.paragraphs[0]!.runs, 2);
+  const all = rows.flat().flatMap((cell) => cell.paragraphs);
+  let n = 0; for (const p of all) p.runs.forEach(() => { n++; });
+  return [all.length, n, rows.flat().length, JSON.stringify(all), all.every((p) => p.runs.every((r) => r.text !== ''))].join(' ');
+}
+`, ['main']));
+
+test('arrays with gaps in a spread object whose property is written again match Node', t => compareStrings(t, `
+interface Props { height: number; note?: string }
+interface Table { id: string; rows: string[]; props?: Props[] }
+function put(t: Table, at: number, p: Props): void { t.props ??= []; t.props[at] = p; }
+const copy = <T extends object>(item: T): T => ({ ...item });
+function taller(t: Table, by: number): Table {
+  return { ...t, rows: t.rows.map((r) => r + '!'), ...(t.props && { props: t.props.map((p) => copy({ ...p, height: p.height + by })) }) };
+}
+function only(t: Table): Table { return { ...t, ...(t.rows.length > 1 && { props: [{ height: 9 }] }) }; }
+export function main(): string {
+  const t: Table = { id: 't', rows: ['a', 'b'] };
+  const none = JSON.stringify(taller(t, 1));
+  put(t, 2, { height: 5, note: 'n' });
+  const more = taller(t, 2); let n = 0; more.props!.forEach(() => { n++; });
+  const last = only(t); put(last, 3, { height: 1 });
+  return [none, JSON.stringify(more), n, JSON.stringify(last), JSON.stringify(t)].join(' | ');
 }
 `, ['main']));

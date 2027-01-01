@@ -127,7 +127,10 @@ export function createTypes(checker, isLibrary) {
             for (const property of to.getProperties()) {
               const other = from.getProperty(property.name);
               if (!other || property.flags & ts.SymbolFlags.Method) continue;
-              const declaration = property.valueDeclaration ?? property.declarations?.[0];
+              // (`{ ...table, rows: made }`: declared by the type spread, which may have the gap, and here.)
+              const written = item => item.type?.getText().includes(GAP);
+              const declaration = property.declarations?.length > 1 && property.declarations.some(written) && property.declarations.find(item => !written(item))
+                || (property.valueDeclaration ?? property.declarations?.[0]);
               if (!declaration) continue;
               walk(checker.getTypeOfSymbol(other), checker.getTypeOfSymbol(property), declaration, []);
             }
