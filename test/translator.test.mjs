@@ -214,7 +214,8 @@ export function nested(a: number, b: number): number { return Math.min(Math.max(
   writeFileSync(join(dir, 'extrema.ts'), source);
   successful(compile(dir, 'extrema.ts'));
   const generated = readFileSync(join(dir, 'output.rs'), 'utf8');
-  assert.match(generated, /\|(?:__tsr_)?extremum_accumulator_, (?:__tsr_)?extremum_next_\|/);
+  assert.match(generated, /__tsr_int_ops::min\(\[a, b, c\]\)/);
+  assert.match(generated, /__tsr_int_ops::max\(\[a, b, c\]\)/);
 
   const args = [
     [-0, 0, -0], [0, -0, 0], [0, 0, 0], [-0, -0, -0],
