@@ -59,6 +59,8 @@ release workflow uses it as the GitHub release notes.
 - `ts-to-rust batch` types a package once for all the programs that use it alike.
 - `ts-to-rust batch` parses a module once for all the programs that load it, and finds what it calls of
   a package once.
+- A package selected with `--compile-package` is typed in about half the time where its code needs several
+  rounds (`@xmldom/xmldom` does): what a round proves is used all at once.
 - Programs that use `Intl.DisplayNames` with a locale known only at run time convert in half the time.
 - Programs that share many collections convert in fewer steps: one lowering finds what all functions need
   shared, where each found one thing. (The numbers in names such as `SharedArray3` may change.)

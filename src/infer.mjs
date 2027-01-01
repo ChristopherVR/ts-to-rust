@@ -7181,7 +7181,6 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return inferTypes(model, { seeds, imported, recordClasses, assignedVars, neverReturning, taggedMethods, inferredResults, annotatedResults,
       emptied: new Set([...emptied, ...lists]) });
   }
-  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars, neverReturning, taggedMethods, inferredResults, annotatedResults, emptied });
 
   // ---- Hoisted vars assigned before every read ----
   // A `var` read outside the block that declares it (`tagStart`, assigned at the top of a
@@ -7214,14 +7213,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   for (const [symbol, outside] of outsideBlock) {
     if (outside && !proved.has(symbol) && provesAssigned(symbol)) proved.add(symbol);
   }
-  if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved, neverReturning, taggedMethods, inferredResults, annotatedResults, emptied });
   // Calls proved never to return: known from the start of a fresh run, so that narrowing past
   // them holds in every pass (facts that entered before the proof would stay).
   const never = new Set(neverReturning);
   for (const { call } of callTargets.values()) {
     if (neverReturns(call)) never.add(call);
   }
-  if (never.size > neverReturning.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars, neverReturning: never, taggedMethods, inferredResults, annotatedResults, emptied });
+  // (What this run proved holds whatever the next one starts with: it starts with all of it.)
+  if (converted.size > recordClasses.size || proved.size > assignedVars.size || never.size > neverReturning.size) {
+    return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars: proved, neverReturning: never, taggedMethods,
+      inferredResults, annotatedResults, emptied });
+  }
   // Separate private methods selected by a literal argument. Discover all
   // receivers first: a call shared by two classes cannot be renamed for
   // just one of them. Start with fresh slots so each copy sees only its
