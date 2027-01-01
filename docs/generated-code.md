@@ -10,6 +10,13 @@ One call produces one Rust module (`entry.rs`): the entry's exports as public it
 
 The code keeps the shape of its source (a dead store, `x !== x`, an `if` that only returns a boolean), which some lints report although the program behaves as it does under Node.js; a function with such a shape allows those lints.
 
+## Reading it
+
+- **Comments** come along. `/** */` documentation of a function, class, type or field becomes `///` documentation, with `@param` and `@returns` as a list. Other comments stand before the statement they stood at or in, and what opens the TypeScript file opens the Rust one. Comments for JavaScript tools, such as `eslint-disable`, are left out.
+- **Text** is `js!("unknown SKU ")`: the UTF-16 units of the literal as a `&'static [u16]`, worked out when the program is compiled. `.to_vec()` makes a string (`Vec<u16>`) of it. A literal with half of a surrogate pair, which is no Rust text, is a list of numbers.
+- **Joined text**, a template or a `+` of strings, is `join_text!(first, second, third)`.
+- **Names** are short where every Rust module knows them (`Vec`, `Option`, `Some`, `Ok`, `u16`). A program with a type of its own called `Option` has the full path for Rust's.
+
 The compiler does not generate a crate or `Cargo.toml`: add the module to a crate of your own.
 
 ```rust

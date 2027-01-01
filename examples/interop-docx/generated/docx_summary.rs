@@ -3,10 +3,74 @@
 // Cargo dependency (wasm32): js-sys = "=0.3.107"
 // Cargo dependency (wasm32): wasm-bindgen = "=0.2.130"
 
+// Reads a .docx with jszip and its chart part with @xmldom/xmldom. Both packages stay
+// JavaScript (--interop-package): they run inside QuickJS, embedded in the Rust program, and the
+// program calls them through the types of their .d.ts files.
+
+/// The UTF-16 code units of a string literal, as JavaScript stores text.
+macro_rules! js {
+    ($text:literal) => {{
+        const UNITS: &[u16] = &__tsr_utf16::<{ __tsr_utf16_len($text) }>($text);
+        UNITS
+    }};
+}
+
+const fn __tsr_utf16_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let (mut at, mut len) = (0, 0);
+    while at < bytes.len() {
+        // A character of four bytes takes two units; the later bytes of a character take none.
+        len += if bytes[at] >= 0xF0 { 2 } else if bytes[at] & 0xC0 == 0x80 { 0 } else { 1 };
+        at += 1;
+    }
+    len
+}
+
+const fn __tsr_utf16<const LEN: usize>(text: &str) -> [u16; LEN] {
+    let bytes = text.as_bytes();
+    let mut units = [0; LEN];
+    let (mut at, mut len) = (0, 0);
+    while at < bytes.len() {
+        let first = bytes[at] as u32;
+        let (size, mut code) = match first {
+            0..=0x7F => (1, first),
+            0x80..=0xDF => (2, first & 0x1F),
+            0xE0..=0xEF => (3, first & 0x0F),
+            _ => (4, first & 0x07),
+        };
+        let mut next = 1;
+        while next < size {
+            code = code << 6 | (bytes[at + next] & 0x3F) as u32;
+            next += 1;
+        }
+        if code > 0xFFFF {
+            units[len] = (0xD800 + ((code - 0x1_0000) >> 10)) as u16;
+            units[len + 1] = (0xDC00 + ((code - 0x1_0000) & 0x3FF)) as u16;
+            len += 2;
+        } else {
+            units[len] = code as u16;
+            len += 1;
+        }
+        at += size;
+    }
+    units
+}
+
+/// The parts of a template or a `+` of strings, joined from left to right.
+macro_rules! join_text {
+    ($first:expr $(, $part:expr)+ $(,)?) => {{
+        let mut text: Vec<u16> = $first;
+        $(text.extend_from_slice($part);)+
+        text
+    }};
+}
+
+// Write the package again and read it back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
-    pub type_: ::std::vec::Vec<::core::primitive::u16>,
-    pub compression: ::std::vec::Vec<::core::primitive::u16>,
+    pub type_: Vec<u16>,
+    // Write the package again and read it back.
+    pub compression: Vec<u16>,
 }
 
 /// A shared handle to an instance of a class in the `UnionArrayBuffer` hierarchy.
@@ -17,18 +81,18 @@ pub type UnionArrayBuffer = self::__tsr_object::Handle<UnionArrayBufferTsrObject
 #[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum UnionArrayBufferTsrObject {
     UnionArrayBuffer {
-        items: ::std::vec::Vec<u8>,
+        items: Vec<u8>,
     },
 }
 
 #[allow(dead_code, clippy::match_single_binding)]
 impl UnionArrayBufferTsrObject {
-    pub fn ref_items(&self) -> &::std::vec::Vec<u8> {
+    pub fn ref_items(&self) -> &Vec<u8> {
         match self {
             Self::UnionArrayBuffer { items, .. } => items,
         }
     }
-    pub fn mut_items(&mut self) -> &mut ::std::vec::Vec<u8> {
+    pub fn mut_items(&mut self) -> &mut Vec<u8> {
         match self {
             Self::UnionArrayBuffer { items, .. } => items,
         }
@@ -37,16 +101,17 @@ impl UnionArrayBufferTsrObject {
 
 impl self::__tsr_object::Object for UnionArrayBufferTsrObject {}
 
-const CHART: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 100, 114, 97, 119, 105, 110, 103, 109, 108, 47, 50, 48, 48, 54, 47, 99, 104, 97, 114, 116];
+const CHART: &[u16] = js!("http://schemas.openxmlformats.org/drawingml/2006/chart");
 
-const DRAWING: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 100, 114, 97, 119, 105, 110, 103, 109, 108, 47, 50, 48, 48, 54, 47, 109, 97, 105, 110];
+const DRAWING: &[u16] = js!("http://schemas.openxmlformats.org/drawingml/2006/main");
 
+// The text of every element `local` in namespace `ns` below `parent`.
 #[allow(clippy::ptr_arg)]
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(clippy::while_immutable_condition)]
-fn texts(parent: self::__tsr_js::Object, ns: &::std::vec::Vec<::core::primitive::u16>, local: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
+fn texts(parent: self::__tsr_js::Object, ns: &Vec<u16>, local: &Vec<u16>) -> Result<Vec<Vec<u16>>, self::__tsr_error::Error> {
     let found: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
-    let mut out: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
+    let mut out: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
     {
         let mut i: f64 = 0_f64;
         while i < __tsr_js_op1_get_length(found.clone())? {
@@ -54,44 +119,44 @@ fn texts(parent: self::__tsr_js::Object, ns: &::std::vec::Vec<::core::primitive:
             i += 1_f64;
         }
     }
-    ::core::result::Result::Ok(out)
+    Ok(out)
 }
 
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::same_item_push, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::neg_cmp_op_on_partial_ord, clippy::while_immutable_condition)]
-fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>> {
+fn __tsr_async_summarize(path: Vec<u16>) -> self::__tsr_async::Promise<Vec<u16>> {
     self::__tsr_async::spawn(async move {
     let zip: self::__tsr_js::Object = self::__tsr_async::wait(__tsr_js_op4_method_default_load_async(self::__tsr_host_fs::read_file(path.as_slice())?.as_slice())?).await?;
-    let mut lines: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
-    let mut parts: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
-    __tsr_js_op6_method_for_each(zip.clone(), &mut |__tsr_values: ::std::vec::Vec<self::__tsr_js::Value>| __tsr_js_cbe_12(__tsr_values, &mut |name: ::std::vec::Vec<::core::primitive::u16>, entry: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
+    let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+    let mut parts: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
+    __tsr_js_op6_method_for_each(zip.clone(), &mut |__tsr_values: Vec<self::__tsr_js::Value>| __tsr_js_cbe_12(__tsr_values, &mut |name: Vec<u16>, entry: self::__tsr_js::Object| -> Result<(), self::__tsr_error::Error> {
     if !__tsr_js_op5_get_dir(entry.clone())? {
         parts.push(name.clone());
     }
-    ::core::result::Result::Ok(())
+    Ok(())
 }))?;
-    lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![], (self::__tsr_int_ops::number_text(parts.as_slice().len() as f64)).as_slice()), [32, 112, 97, 114, 116, 115].as_slice()));
+    lines.push(join_text!(vec![], (self::__tsr_int_ops::number_text(parts.as_slice().len() as f64)).as_slice(), js!(" parts")));
     for name in parts.as_slice().iter() {
-        let text: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), name.clone())?.expect("value is not undefined"), ::std::vec![115, 116, 114, 105, 110, 103])?).await?;
-        lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32], name.as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(text.as_slice().len() as f64)).as_slice()), [32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 41].as_slice()));
+        let text: Vec<u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), name.clone())?.expect("value is not undefined"), js!("string").to_vec())?).await?;
+        lines.push(join_text!(js!("  ").to_vec(), name.as_slice(), js!(" ("), (self::__tsr_int_ops::number_text(text.as_slice().len() as f64)).as_slice(), js!(" characters)")));
     }
-    let xml: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), ::std::vec![119, 111, 114, 100, 47, 99, 104, 97, 114, 116, 115, 47, 99, 104, 97, 114, 116, 49, 46, 120, 109, 108])?.expect("value is not undefined"), ::std::vec![115, 116, 114, 105, 110, 103])?).await?;
-    let chart: self::__tsr_js::Object = __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, xml.clone(), ::std::vec![97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 109, 108])?)?.expect("value is not undefined");
-    lines.push(self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 116, 32, 116, 105, 116, 108, 101, 58, 32], (texts(chart.clone(), &(DRAWING.to_vec()), &(::std::vec![116]))?.as_slice().join([].as_slice())).as_slice()));
-    let direction: ::std::vec::Vec<::core::primitive::u16> = { let __tsr_coalesce1 = { let __tsr_chain_input = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)?; match __tsr_chain_input { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None } }; if !::core::matches!(__tsr_coalesce1, ::core::option::Option::Some(::core::option::Option::Some(_))) { ::std::vec![110, 111, 110, 101] } else { __tsr_coalesce1.clone().expect("value is not undefined").expect("value is not undefined") } };
-    lines.push(self::__tsr_text_ops::concat(::std::vec![98, 97, 114, 32, 100, 105, 114, 101, 99, 116, 105, 111, 110, 58, 32], direction.as_slice()));
-    let series: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![115, 101, 114])?;
+    let xml: Vec<u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), js!("word/charts/chart1.xml").to_vec())?.expect("value is not undefined"), js!("string").to_vec())?).await?;
+    let chart: self::__tsr_js::Object = __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, xml.clone(), js!("application/xml").to_vec())?)?.expect("value is not undefined");
+    lines.push(join_text!(js!("chart title: ").to_vec(), (texts(chart.clone(), &(DRAWING.to_vec()), &(js!("t").to_vec()))?.as_slice().join([].as_slice())).as_slice()));
+    let direction: Vec<u16> = { let __tsr_coalesce1 = { let __tsr_chain_input = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), js!("barDir").to_vec())?, 0_f64)?; match __tsr_chain_input { Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, js!("val").to_vec())?, None => None } }; if !matches!(__tsr_coalesce1, Some(Some(_))) { js!("none").to_vec() } else { __tsr_coalesce1.clone().expect("value is not undefined").expect("value is not undefined") } };
+    lines.push(join_text!(js!("bar direction: ").to_vec(), direction.as_slice()));
+    let series: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), js!("ser").to_vec())?;
     {
         let mut i: f64 = 0_f64;
         while i < __tsr_js_op1_get_length(series.clone())? {
             let ser: self::__tsr_js::Object = __tsr_js_op2_method_item(series.clone(), i)?.expect("value is not undefined");
-            let name: ::std::vec::Vec<::core::primitive::u16> = texts(__tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![116, 120])?, 0_f64)?.expect("value is not undefined"), &(CHART.to_vec()), &(::std::vec![118]))?.as_slice().join([].as_slice());
-            let cat: self::__tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![99, 97, 116])?, 0_f64)?.expect("value is not undefined");
-            let val: self::__tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![118, 97, 108])?, 0_f64)?.expect("value is not undefined");
-            let categories: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = texts(cat.clone(), &(CHART.to_vec()), &(::std::vec![118]))?;
-            let values: ::std::vec::Vec<f64> = {
-    let mut __tsr_out_0: ::std::vec::Vec<f64> = ::std::vec::Vec::new();
-    for __tsr_item_0 in texts(val.clone(), &(CHART.to_vec()), &(::std::vec![118]))?.as_slice().iter() {
+            let name: Vec<u16> = texts(__tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), js!("tx").to_vec())?, 0_f64)?.expect("value is not undefined"), &(CHART.to_vec()), &(js!("v").to_vec()))?.as_slice().join([].as_slice());
+            let cat: self::__tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), js!("cat").to_vec())?, 0_f64)?.expect("value is not undefined");
+            let val: self::__tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), js!("val").to_vec())?, 0_f64)?.expect("value is not undefined");
+            let categories: Vec<Vec<u16>> = texts(cat.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?;
+            let values: Vec<f64> = {
+    let mut __tsr_out_0: Vec<f64> = Vec::new();
+    for __tsr_item_0 in texts(val.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?.as_slice().iter() {
             let text = __tsr_item_0;
             let __tsr_value_0: f64 = {
                 self::__tsr_text_ops::to_number(text.as_slice())
@@ -112,41 +177,43 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
         }
     __tsr_acc_1
 };
-            lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![115, 101, 114, 105, 101, 115, 32], name.as_slice()), [58, 32].as_slice()), ({
-    let mut __tsr_out_3: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::new();
+            lines.push(join_text!(js!("series ").to_vec(), name.as_slice(), js!(": "), ({
+    let mut __tsr_out_3: Vec<Vec<u16>> = Vec::new();
     for (__tsr_index_3, __tsr_item_3) in categories.as_slice().iter().enumerate() {
             let c = __tsr_item_3;
             let k: f64 = __tsr_index_3 as f64;
-            let __tsr_value_3: ::std::vec::Vec<::core::primitive::u16> = {
-                self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![], c.as_slice()), [61].as_slice()), ({ let __tsr_byte_optional = (self::__tsr_array_ops::at(values.as_slice(), k)).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())
+            let __tsr_value_3: Vec<u16> = {
+                join_text!(vec![], c.as_slice(), js!("="), ({ let __tsr_byte_optional = (self::__tsr_array_ops::at(values.as_slice(), k)).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { Some(__tsr_byte_value) => __tsr_byte_value, None => js!("undefined").to_vec() } }).as_slice())
             };
             __tsr_out_3.push(__tsr_value_3);
         }
     __tsr_out_3
-}.as_slice().join([44, 32].as_slice())).as_slice()), [32, 40, 116, 111, 116, 97, 108, 32].as_slice()), (self::__tsr_int_ops::number_text(total)).as_slice()), [41].as_slice()));
+}.as_slice().join(js!(", "))).as_slice(), js!(" (total "), (self::__tsr_int_ops::number_text(total)).as_slice(), js!(")")));
             i += 1_f64;
         }
     }
-    let document_xml: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), ::std::vec![119, 111, 114, 100, 47, 100, 111, 99, 117, 109, 101, 110, 116, 46, 120, 109, 108])?.expect("value is not undefined"), ::std::vec![115, 116, 114, 105, 110, 103])?).await?;
-    let document: self::__tsr_js::Object = __tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, document_xml.clone(), ::std::vec![97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 109, 108])?;
-    let again: ::std::vec::Vec<::core::primitive::u16> = __tsr_js_op14_method_serialize_to_string(__tsr_js_op13_new_xmlserializer()?, document.clone())?;
-    lines.push(self::__tsr_text_ops::concat(::std::vec![100, 111, 99, 117, 109, 101, 110, 116, 46, 120, 109, 108, 32, 114, 111, 117, 110, 100, 32, 116, 114, 105, 112, 58, 32], (if again.as_slice() == document_xml.as_slice() { ::std::vec![105, 100, 101, 110, 116, 105, 99, 97, 108] } else { ::std::vec![99, 104, 97, 110, 103, 101, 100] }).as_slice()));
-    let bytes: ::std::vec::Vec<u8> = self::__tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: ::std::vec![117, 105, 110, 116, 56, 97, 114, 114, 97, 121], compression: ::std::vec![68, 69, 70, 76, 65, 84, 69] })?).await?;
+    // The document part, re-serialized: xmldom keeps the XML as it was read.
+    let document_xml: Vec<u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), js!("word/document.xml").to_vec())?.expect("value is not undefined"), js!("string").to_vec())?).await?;
+    let document: self::__tsr_js::Object = __tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, document_xml.clone(), js!("application/xml").to_vec())?;
+    let again: Vec<u16> = __tsr_js_op14_method_serialize_to_string(__tsr_js_op13_new_xmlserializer()?, document.clone())?;
+    lines.push(join_text!(js!("document.xml round trip: ").to_vec(), (if again.as_slice() == document_xml.as_slice() { js!("identical").to_vec() } else { js!("changed").to_vec() }).as_slice()));
+    // Write the package again and read it back.
+    let bytes: Vec<u8> = self::__tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: js!("uint8array").to_vec(), compression: js!("DEFLATE").to_vec() })?).await?;
     let reread: self::__tsr_js::Object = self::__tsr_async::wait(__tsr_js_op4_method_default_load_async(bytes.as_slice())?).await?;
     let count: self::__tsr_cell::Cell<f64> = <self::__tsr_cell::Cell<f64>>::new(0_f64);
-    __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn17 { 0: ::std::sync::Arc::new(move |___tsr_arg0: ::std::vec::Vec<::core::primitive::u16>, ___tsr_arg1: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
+    __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn17 { 0: ::std::sync::Arc::new(move |___tsr_arg0: Vec<u16>, ___tsr_arg1: self::__tsr_js::Object| -> Result<(), self::__tsr_error::Error> {
     { let __tsr_value = count.get() + 1_f64; count.set(__tsr_value) };
-    ::core::result::Result::Ok(())
-}), 1: ::core::default::Default::default(), 2: 0 } })?;
-    lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![114, 101, 119, 114, 105, 116, 116, 101, 110, 58, 32], (self::__tsr_int_ops::number_text(bytes.as_slice().len() as f64)).as_slice()), [32, 98, 121, 116, 101, 115, 44, 32].as_slice()), (self::__tsr_int_ops::number_text(count.get())).as_slice()), [32, 101, 110, 116, 114, 105, 101, 115].as_slice()));
-    ::core::result::Result::Ok(lines.as_slice().join([10].as_slice()))
+    Ok(())
+}), 1: Default::default(), 2: 0 } })?;
+    lines.push(join_text!(js!("rewritten: ").to_vec(), (self::__tsr_int_ops::number_text(bytes.as_slice().len() as f64)).as_slice(), js!(" bytes, "), (self::__tsr_int_ops::number_text(count.get())).as_slice(), js!(" entries")));
+    Ok(lines.as_slice().join(js!("\n")))
 })
 }
 
 /// Runs `summarize` to completion: every job and timer it leads to, as Node.js runs a
 /// program before it exits.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
+pub fn summarize(path: Vec<u16>) -> Result<Vec<u16>, self::__tsr_error::Error> {
     self::__tsr_async::run_in(self::__tsr_async::Entry::PromiseJob, || __tsr_async_summarize(path))
 }
 
@@ -154,7 +221,7 @@ pub fn summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> ::core::resul
 /// program before it exits. On `wasm32` the loop yields to the host while it waits, so
 /// this is a future of the result, ready once the promise settles.
 #[cfg(target_arch = "wasm32")]
-pub fn summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self::__tsr_async::Run<::std::vec::Vec<::core::primitive::u16>> {
+pub fn summarize(path: Vec<u16>) -> self::__tsr_async::Run<Vec<u16>> {
     self::__tsr_async::run_future_in(self::__tsr_async::Entry::PromiseJob, || __tsr_async_summarize(path))
 }
 
@@ -37485,17 +37552,17 @@ static __TSR_JS_BUNDLE: self::__tsr_js::Bundle = self::__tsr_js::Bundle {
 static __TSR_JS_TY_0: self::__tsr_js::Ty = self::__tsr_js::Ty::String;
 
 #[allow(dead_code, clippy::redundant_closure)]
-fn __tsr_js_to_0(value: &[::core::primitive::u16]) -> self::__tsr_js::Value {
+fn __tsr_js_to_0(value: &[u16]) -> self::__tsr_js::Value {
     self::__tsr_js::Value::String(value.to_vec())
 }
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_0(value: self::__tsr_js::Value) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::String(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_0(value: self::__tsr_js::Value) -> Result<Vec<u16>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::String(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_1: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "LiveNodeList<Element>");
+static __TSR_JS_TY_1: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "LiveNodeList<Element>");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_1(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37504,8 +37571,8 @@ fn __tsr_js_to_1(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_1(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_1(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_2: self::__tsr_js::Ty = self::__tsr_js::Ty::Number;
@@ -37517,11 +37584,11 @@ fn __tsr_js_to_2(value: &f64) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_2(value: self::__tsr_js::Value) -> ::core::result::Result<f64, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Number(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_2(value: self::__tsr_js::Value) -> Result<f64, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Number(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_3: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "Element");
+static __TSR_JS_TY_3: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "Element");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_3(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37530,36 +37597,36 @@ fn __tsr_js_to_3(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_3(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_3(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_4: self::__tsr_js::Ty = self::__tsr_js::Ty::Optional(&__TSR_JS_TY_3, true);
 
 #[allow(dead_code, clippy::redundant_closure)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_to_4(value: &::core::option::Option<self::__tsr_js::Object>) -> self::__tsr_js::Value {
-    match value { ::core::option::Option::Some(value) => __tsr_js_to_3(value), ::core::option::Option::None => self::__tsr_js::Value::Null }
+fn __tsr_js_to_4(value: &Option<self::__tsr_js::Object>) -> self::__tsr_js::Value {
+    match value { Some(value) => __tsr_js_to_3(value), None => self::__tsr_js::Value::Null }
 }
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_4(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), value => __tsr_js_from_3(value).map(::core::option::Option::Some) }
+fn __tsr_js_from_4(value: self::__tsr_js::Value) -> Result<Option<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => Ok(None), value => __tsr_js_from_3(value).map(Some) }
 }
 
 static __TSR_JS_TY_5: self::__tsr_js::Ty = self::__tsr_js::Ty::Optional(&__TSR_JS_TY_0, true);
 
 #[allow(dead_code, clippy::redundant_closure)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_to_5(value: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> self::__tsr_js::Value {
-    match value { ::core::option::Option::Some(value) => __tsr_js_to_0(value), ::core::option::Option::None => self::__tsr_js::Value::Null }
+fn __tsr_js_to_5(value: &Option<Vec<u16>>) -> self::__tsr_js::Value {
+    match value { Some(value) => __tsr_js_to_0(value), None => self::__tsr_js::Value::Null }
 }
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_5(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), value => __tsr_js_from_0(value).map(::core::option::Option::Some) }
+fn __tsr_js_from_5(value: self::__tsr_js::Value) -> Result<Option<Vec<u16>>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => Ok(None), value => __tsr_js_from_0(value).map(Some) }
 }
 
 static __TSR_JS_TY_6: self::__tsr_js::Ty = self::__tsr_js::Ty::Typed(self::__tsr_js::Typed::U8);
@@ -37571,11 +37638,11 @@ fn __tsr_js_to_6(value: &[u8]) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_6(value: self::__tsr_js::Value) -> ::core::result::Result<::std::vec::Vec<u8>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Bytes(bytes) => ::core::result::Result::Ok(bytes), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_6(value: self::__tsr_js::Value) -> Result<Vec<u8>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Bytes(bytes) => Ok(bytes), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_7: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "JSZip");
+static __TSR_JS_TY_7: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "JSZip");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_7(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37584,8 +37651,8 @@ fn __tsr_js_to_7(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_7(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_7(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_8: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_7, false);
@@ -37600,8 +37667,8 @@ fn __tsr_js_to_8(value: &self::__tsr_async::Promise<self::__tsr_js::Object>) -> 
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
-fn __tsr_js_from_8(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_7(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_8(value: self::__tsr_js::Value) -> Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, Box::new(move |outcome| resolver.settle_inline(match outcome { Ok(value) => __tsr_js_from_7(value), Err(thrown) => Err(thrown) }))); Ok(promise) } _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_9: self::__tsr_js::Ty = self::__tsr_js::Ty::Boolean;
@@ -37613,11 +37680,11 @@ fn __tsr_js_to_9(value: &bool) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_9(value: self::__tsr_js::Value) -> ::core::result::Result<bool, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Bool(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_9(value: self::__tsr_js::Value) -> Result<bool, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Bool(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_10: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "JSZipObject");
+static __TSR_JS_TY_10: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "JSZipObject");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_10(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37626,8 +37693,8 @@ fn __tsr_js_to_10(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_10(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_10(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_11: self::__tsr_js::Ty = self::__tsr_js::Ty::Void;
@@ -37635,42 +37702,42 @@ static __TSR_JS_TY_11: self::__tsr_js::Ty = self::__tsr_js::Ty::Void;
 static __TSR_JS_TY_12: self::__tsr_js::Ty = self::__tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
 
 #[allow(unused_mut, unused_variables)]
-fn __tsr_js_cb_12(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &mut dyn FnMut(::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Object)) -> ::core::result::Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
+fn __tsr_js_cb_12(values: Vec<self::__tsr_js::Value>, function: &mut dyn FnMut(Vec<u16>, self::__tsr_js::Object)) -> Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     function(a0, a1);
-    ::core::result::Result::Ok(self::__tsr_js::Value::Undefined)
+    Ok(self::__tsr_js::Value::Undefined)
 }
 
 #[allow(unused_mut, unused_variables)]
-fn __tsr_js_cbe_12(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &mut dyn FnMut(::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Object) -> ::core::result::Result<(), self::__tsr_error::Error>) -> ::core::result::Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
+fn __tsr_js_cbe_12(values: Vec<self::__tsr_js::Value>, function: &mut dyn FnMut(Vec<u16>, self::__tsr_js::Object) -> Result<(), self::__tsr_error::Error>) -> Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     function(a0, a1)?;
-    ::core::result::Result::Ok(self::__tsr_js::Value::Undefined)
+    Ok(self::__tsr_js::Value::Undefined)
 }
 
 static __TSR_JS_TY_13: self::__tsr_js::Ty = self::__tsr_js::Ty::Optional(&__TSR_JS_TY_10, true);
 
 #[allow(dead_code, clippy::redundant_closure)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_to_13(value: &::core::option::Option<self::__tsr_js::Object>) -> self::__tsr_js::Value {
-    match value { ::core::option::Option::Some(value) => __tsr_js_to_10(value), ::core::option::Option::None => self::__tsr_js::Value::Null }
+fn __tsr_js_to_13(value: &Option<self::__tsr_js::Object>) -> self::__tsr_js::Value {
+    match value { Some(value) => __tsr_js_to_10(value), None => self::__tsr_js::Value::Null }
 }
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_13(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), value => __tsr_js_from_10(value).map(::core::option::Option::Some) }
+fn __tsr_js_from_13(value: self::__tsr_js::Value) -> Result<Option<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => Ok(None), value => __tsr_js_from_10(value).map(Some) }
 }
 
 static __TSR_JS_TY_14: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_0, false);
 
 #[allow(dead_code, clippy::redundant_closure)]
 #[allow(clippy::redundant_closure_call)]
-fn __tsr_js_to_14(value: &self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>) -> self::__tsr_js::Value {
+fn __tsr_js_to_14(value: &self::__tsr_async::Promise<Vec<u16>>) -> self::__tsr_js::Value {
     let id = self::__tsr_js::promise_id();
     value.observe(move |outcome| self::__tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_0(&value) })));
     self::__tsr_js::Value::Promise(id)
@@ -37678,11 +37745,11 @@ fn __tsr_js_to_14(value: &self::__tsr_async::Promise<::std::vec::Vec<::core::pri
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
-fn __tsr_js_from_14(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_0(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_14(value: self::__tsr_js::Value) -> Result<self::__tsr_async::Promise<Vec<u16>>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, Box::new(move |outcome| resolver.settle_inline(match outcome { Ok(value) => __tsr_js_from_0(value), Err(thrown) => Err(thrown) }))); Ok(promise) } _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_15: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::Some((1, &["DOMParser"])), "DOMParser");
+static __TSR_JS_TY_15: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(Some((1, &["DOMParser"])), "DOMParser");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_15(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37691,11 +37758,11 @@ fn __tsr_js_to_15(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_15(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_15(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_16: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "Document");
+static __TSR_JS_TY_16: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "Document");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_16(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37704,25 +37771,25 @@ fn __tsr_js_to_16(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_16(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_16(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_17: self::__tsr_js::Ty = self::__tsr_js::Ty::Nullish(&__TSR_JS_TY_0);
 
 #[allow(dead_code, clippy::redundant_closure)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_to_17(value: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>) -> self::__tsr_js::Value {
-    match value { ::core::option::Option::Some(::core::option::Option::Some(value)) => __tsr_js_to_0(value), ::core::option::Option::Some(::core::option::Option::None) => self::__tsr_js::Value::Null, ::core::option::Option::None => self::__tsr_js::Value::Undefined }
+fn __tsr_js_to_17(value: &Option<Option<Vec<u16>>>) -> self::__tsr_js::Value {
+    match value { Some(Some(value)) => __tsr_js_to_0(value), Some(None) => self::__tsr_js::Value::Null, None => self::__tsr_js::Value::Undefined }
 }
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_17(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), self::__tsr_js::Value::Null => ::core::result::Result::Ok(::core::option::Option::Some(::core::option::Option::None)), value => __tsr_js_from_0(value).map(|value| ::core::option::Option::Some(::core::option::Option::Some(value))) }
+fn __tsr_js_from_17(value: self::__tsr_js::Value) -> Result<Option<Option<Vec<u16>>>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Absent => Ok(None), self::__tsr_js::Value::Null => Ok(Some(None)), value => __tsr_js_from_0(value).map(|value| Some(Some(value))) }
 }
 
-static __TSR_JS_TY_18: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::Some((1, &["XMLSerializer"])), "XMLSerializer");
+static __TSR_JS_TY_18: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(Some((1, &["XMLSerializer"])), "XMLSerializer");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_18(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37731,11 +37798,11 @@ fn __tsr_js_to_18(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_18(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_18(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_19: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "Node");
+static __TSR_JS_TY_19: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "Node");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_19(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37744,11 +37811,11 @@ fn __tsr_js_to_19(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_19(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_19(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
-static __TSR_JS_TY_20: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::None, "JSZipGeneratorOptions<\"uint8array\">");
+static __TSR_JS_TY_20: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(None, "JSZipGeneratorOptions<\"uint8array\">");
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_20(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
@@ -37757,28 +37824,28 @@ fn __tsr_js_to_20(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_20(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_20(value: self::__tsr_js::Value) -> Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Object(value) => Ok(value), _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_21: self::__tsr_js::Ty = self::__tsr_js::Ty::Record(&[("type", false, &__TSR_JS_TY_0), ("compression", false, &__TSR_JS_TY_0)]);
 
 #[allow(dead_code, clippy::redundant_closure)]
 fn __tsr_js_to_21(value: &Record) -> self::__tsr_js::Value {
-    self::__tsr_js::Value::Record(::std::vec![("type", __tsr_js_to_0(&value.type_)), ("compression", __tsr_js_to_0(&value.compression))])
+    self::__tsr_js::Value::Record(vec![("type", __tsr_js_to_0(&value.type_)), ("compression", __tsr_js_to_0(&value.compression))])
 }
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
-fn __tsr_js_from_21(value: self::__tsr_js::Value) -> ::core::result::Result<Record, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Record(items) => { let mut items = items.into_iter(); let v0 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); let v1 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); ::core::result::Result::Ok(Record { type_: __tsr_js_from_0(v0)?, compression: __tsr_js_from_0(v1)? }) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_21(value: self::__tsr_js::Value) -> Result<Record, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Record(items) => { let mut items = items.into_iter(); let v0 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); let v1 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); Ok(Record { type_: __tsr_js_from_0(v0)?, compression: __tsr_js_from_0(v1)? }) } _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_22: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_6, false);
 
 #[allow(dead_code, clippy::redundant_closure)]
 #[allow(clippy::redundant_closure_call)]
-fn __tsr_js_to_22(value: &self::__tsr_async::Promise<::std::vec::Vec<u8>>) -> self::__tsr_js::Value {
+fn __tsr_js_to_22(value: &self::__tsr_async::Promise<Vec<u8>>) -> self::__tsr_js::Value {
     let id = self::__tsr_js::promise_id();
     value.observe(move |outcome| self::__tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_6(&value) })));
     self::__tsr_js::Value::Promise(id)
@@ -37786,19 +37853,19 @@ fn __tsr_js_to_22(value: &self::__tsr_async::Promise<::std::vec::Vec<u8>>) -> se
 
 #[allow(dead_code, unused_mut)]
 #[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
-fn __tsr_js_from_22(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<u8>>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_6(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+fn __tsr_js_from_22(value: self::__tsr_js::Value) -> Result<self::__tsr_async::Promise<Vec<u8>>, self::__tsr_js::Thrown> {
+    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, Box::new(move |outcome| resolver.settle_inline(match outcome { Ok(value) => __tsr_js_from_6(value), Err(thrown) => Err(thrown) }))); Ok(promise) } _ => Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_23: self::__tsr_js::Ty = self::__tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
 
 #[allow(unused_mut, unused_variables)]
-fn __tsr_js_fc_23(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &self::__TsrFn17) -> ::core::result::Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
+fn __tsr_js_fc_23(values: Vec<self::__tsr_js::Value>, function: &self::__TsrFn17) -> Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     (function.0)(a0, a1)?;
-    ::core::result::Result::Ok(self::__tsr_js::Value::Undefined)
+    Ok(self::__tsr_js::Value::Undefined)
 }
 
 #[allow(dead_code)]
@@ -37809,141 +37876,141 @@ fn __tsr_js_to_23(value: &self::__TsrFn17) -> self::__tsr_js::Value {
 }
 
 /// Element.getElementsByTagNameNS
-fn __tsr_js_op0_method_get_elements_by_tag_name_ns(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>, a1: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
+fn __tsr_js_op0_method_get_elements_by_tag_name_ns(receiver: self::__tsr_js::Object, a0: Vec<u16>, a1: Vec<u16>) -> Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "getElementsByTagNameNS", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_1, label: "Element.getElementsByTagNameNS", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "getElementsByTagNameNS", receiver: Some(receiver), result: &__TSR_JS_TY_1, label: "Element.getElementsByTagNameNS", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
     __tsr_js_from_1(value)
 }
 
 /// LiveNodeList<Element>.length
-fn __tsr_js_op1_get_length(receiver: self::__tsr_js::Object) -> ::core::result::Result<f64, self::__tsr_error::Error> {
+fn __tsr_js_op1_get_length(receiver: self::__tsr_js::Object) -> Result<f64, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "length", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_2, label: "LiveNodeList<Element>.length", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "length", receiver: Some(receiver), result: &__TSR_JS_TY_2, label: "LiveNodeList<Element>.length", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_2(value)
 }
 
 /// LiveNodeList<Element>.item
-fn __tsr_js_op2_method_item(receiver: self::__tsr_js::Object, a0: f64) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
+fn __tsr_js_op2_method_item(receiver: self::__tsr_js::Object, a0: f64) -> Result<Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "item", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_4, label: "LiveNodeList<Element>.item", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_2(&a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "item", receiver: Some(receiver), result: &__TSR_JS_TY_4, label: "LiveNodeList<Element>.item", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_2(&a0)], &mut [])?;
     __tsr_js_from_4(value)
 }
 
 /// Element.textContent
-fn __tsr_js_op3_get_text_content(receiver: self::__tsr_js::Object) -> ::core::result::Result<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
+fn __tsr_js_op3_get_text_content(receiver: self::__tsr_js::Object) -> Result<Option<Vec<u16>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "textContent", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_5, label: "Element.textContent", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "textContent", receiver: Some(receiver), result: &__TSR_JS_TY_5, label: "Element.textContent", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_5(value)
 }
 
 /// jszip.default.loadAsync
-fn __tsr_js_op4_method_default_load_async(a0: &[u8]) -> ::core::result::Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_error::Error> {
+fn __tsr_js_op4_method_default_load_async(a0: &[u8]) -> Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &["default"], member: "loadAsync", receiver: ::core::option::Option::None, result: &__TSR_JS_TY_8, label: "jszip.default.loadAsync", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_6(a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &["default"], member: "loadAsync", receiver: None, result: &__TSR_JS_TY_8, label: "jszip.default.loadAsync", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_6(a0)], &mut [])?;
     __tsr_js_from_8(value)
 }
 
 /// JSZipObject.dir
-fn __tsr_js_op5_get_dir(receiver: self::__tsr_js::Object) -> ::core::result::Result<bool, self::__tsr_error::Error> {
+fn __tsr_js_op5_get_dir(receiver: self::__tsr_js::Object) -> Result<bool, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "dir", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_9, label: "JSZipObject.dir", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "dir", receiver: Some(receiver), result: &__TSR_JS_TY_9, label: "JSZipObject.dir", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_9(value)
 }
 
 /// JSZip.forEach
-fn __tsr_js_op6_method_for_each(receiver: self::__tsr_js::Object, a0: self::__tsr_js::Callback<'_>) -> ::core::result::Result<(), self::__tsr_error::Error> {
+fn __tsr_js_op6_method_for_each(receiver: self::__tsr_js::Object, a0: self::__tsr_js::Callback<'_>) -> Result<(), self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![self::__tsr_js::Value::Callback(0, &__TSR_JS_TY_12)], &mut [a0])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![self::__tsr_js::Value::Callback(0, &__TSR_JS_TY_12)], &mut [a0])?;
     let _ = value;
-    ::core::result::Result::Ok(())
+    Ok(())
 }
 
 /// JSZip.file
-fn __tsr_js_op7_method_file(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
+fn __tsr_js_op7_method_file(receiver: self::__tsr_js::Object, a0: Vec<u16>) -> Result<Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "file", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_13, label: "JSZip.file", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "file", receiver: Some(receiver), result: &__TSR_JS_TY_13, label: "JSZip.file", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0)], &mut [])?;
     __tsr_js_from_13(value)
 }
 
 /// JSZipObject.async
-fn __tsr_js_op8_method_async(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
+fn __tsr_js_op8_method_async(receiver: self::__tsr_js::Object, a0: Vec<u16>) -> Result<self::__tsr_async::Promise<Vec<u16>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "async", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_14, label: "JSZipObject.async", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "async", receiver: Some(receiver), result: &__TSR_JS_TY_14, label: "JSZipObject.async", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0)], &mut [])?;
     __tsr_js_from_14(value)
 }
 
 /// new @xmldom/xmldom.DOMParser
-fn __tsr_js_op9_new_domparser() -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
+fn __tsr_js_op9_new_domparser() -> Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 1, kind: self::__tsr_js::Kind::New, path: &["DOMParser"], member: "", receiver: ::core::option::Option::None, result: &__TSR_JS_TY_15, label: "new @xmldom/xmldom.DOMParser", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 1, kind: self::__tsr_js::Kind::New, path: &["DOMParser"], member: "", receiver: None, result: &__TSR_JS_TY_15, label: "new @xmldom/xmldom.DOMParser", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_15(value)
 }
 
 /// DOMParser.parseFromString
-fn __tsr_js_op10_method_parse_from_string(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>, a1: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
+fn __tsr_js_op10_method_parse_from_string(receiver: self::__tsr_js::Object, a0: Vec<u16>, a1: Vec<u16>) -> Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "parseFromString", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_16, label: "DOMParser.parseFromString", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "parseFromString", receiver: Some(receiver), result: &__TSR_JS_TY_16, label: "DOMParser.parseFromString", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
     __tsr_js_from_16(value)
 }
 
 /// Document.documentElement
-fn __tsr_js_op11_get_document_element(receiver: self::__tsr_js::Object) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
+fn __tsr_js_op11_get_document_element(receiver: self::__tsr_js::Object) -> Result<Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "documentElement", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_4, label: "Document.documentElement", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "documentElement", receiver: Some(receiver), result: &__TSR_JS_TY_4, label: "Document.documentElement", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_4(value)
 }
 
 /// Element.getAttribute
-fn __tsr_js_op12_method_get_attribute(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>, self::__tsr_error::Error> {
+fn __tsr_js_op12_method_get_attribute(receiver: self::__tsr_js::Object, a0: Vec<u16>) -> Result<Option<Option<Vec<u16>>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "getAttribute", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_17, label: "Element.getAttribute", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "getAttribute", receiver: Some(receiver), result: &__TSR_JS_TY_17, label: "Element.getAttribute", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0)], &mut [])?;
     __tsr_js_from_17(value)
 }
 
 /// new @xmldom/xmldom.XMLSerializer
-fn __tsr_js_op13_new_xmlserializer() -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
+fn __tsr_js_op13_new_xmlserializer() -> Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 1, kind: self::__tsr_js::Kind::New, path: &["XMLSerializer"], member: "", receiver: ::core::option::Option::None, result: &__TSR_JS_TY_18, label: "new @xmldom/xmldom.XMLSerializer", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 1, kind: self::__tsr_js::Kind::New, path: &["XMLSerializer"], member: "", receiver: None, result: &__TSR_JS_TY_18, label: "new @xmldom/xmldom.XMLSerializer", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_18(value)
 }
 
 /// XMLSerializer.serializeToString
-fn __tsr_js_op14_method_serialize_to_string(receiver: self::__tsr_js::Object, a0: self::__tsr_js::Object) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
+fn __tsr_js_op14_method_serialize_to_string(receiver: self::__tsr_js::Object, a0: self::__tsr_js::Object) -> Result<Vec<u16>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "serializeToString", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_0, label: "XMLSerializer.serializeToString", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_19(&a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "serializeToString", receiver: Some(receiver), result: &__TSR_JS_TY_0, label: "XMLSerializer.serializeToString", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_19(&a0)], &mut [])?;
     __tsr_js_from_0(value)
 }
 
 /// JSZip.generateAsync
-fn __tsr_js_op15_method_generate_async(receiver: self::__tsr_js::Object, a0: &Record) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<u8>>, self::__tsr_error::Error> {
+fn __tsr_js_op15_method_generate_async(receiver: self::__tsr_js::Object, a0: &Record) -> Result<self::__tsr_async::Promise<Vec<u8>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "generateAsync", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_22, label: "JSZip.generateAsync", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_21(a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "generateAsync", receiver: Some(receiver), result: &__TSR_JS_TY_22, label: "JSZip.generateAsync", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_21(a0)], &mut [])?;
     __tsr_js_from_22(value)
 }
 
 /// JSZip.forEach
-fn __tsr_js_op16_method_for_each(receiver: self::__tsr_js::Object, a0: self::__TsrFn17) -> ::core::result::Result<(), self::__tsr_error::Error> {
+fn __tsr_js_op16_method_for_each(receiver: self::__tsr_js::Object, a0: self::__TsrFn17) -> Result<(), self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_23(&a0)], &mut [])?;
+    let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_23(&a0)], &mut [])?;
     let _ = value;
-    ::core::result::Result::Ok(())
+    Ok(())
 }
 
 /// `node:fs` and `node:fs/promises` (reading and writing whole files, listing and making
@@ -43798,7 +43865,7 @@ pub mod __tsr_dyn {
     }
 }
 
-pub type __TsrFn17 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Object) -> ::core::result::Result<(), self::__tsr_error::Error> + Send + Sync>;
+pub type __TsrFn17 = self::__tsr_func::Func<dyn Fn(Vec<u16>, self::__tsr_js::Object) -> Result<(), self::__tsr_error::Error> + Send + Sync>;
 
 #[allow(dead_code)]
 pub mod __tsr_func {
@@ -49306,7 +49373,7 @@ pub mod __tsr_async {
 
 /// Passes the handle a rejected promise's error holds (a thrown class instance) to a
 /// collection (see `__tsr_async::trace_error`).
-fn __tsr_thrown_trace(_: &(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync), _: &mut self::__tsr_object::Tracer) {
+fn __tsr_thrown_trace(_: &(dyn ::core::any::Any + Send + Sync), _: &mut self::__tsr_object::Tracer) {
 }
 
 #[allow(dead_code)]
@@ -49536,10 +49603,6 @@ mod __tsr_text_ops {
         points
     }
 
-    pub(super) fn concat(mut left: Vec<u16>, right: &[u16]) -> Vec<u16> {
-        left.extend_from_slice(right);
-        left
-    }
     /// ECMAScript WhiteSpace and LineTerminator, as `trim` and `parseInt` skip them.
     fn is_space(unit: u16) -> bool {
         matches!(

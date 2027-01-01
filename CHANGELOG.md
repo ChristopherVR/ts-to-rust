@@ -5,6 +5,14 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- The generated Rust is easier to read and to go on working in:
+  - The comments of the TypeScript are kept. `/** */` documentation of functions, types and fields becomes `///`
+    documentation, with its tags as a list; other comments stand before the statement they stood at. Comments for
+    JavaScript tools (`eslint-disable`, `@ts-expect-error`) are left out.
+  - Text is written as text, `js!("unknown SKU ")`, instead of a list of numbers. The compiler works the UTF-16 out, so
+    nothing is added to what the program does when it runs.
+  - Templates and `+` of strings are `join_text!(a, b, c)`, and throwing an instance of an error class is one call.
+  - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), unless the program has its own `Vec`.
 - Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,
   or change a module the program has loaded (`registerLoader(load)`). It runs when Node.js runs it, as the `import()` loads
   the module. Conversion failed for it before, and still does for CommonJS code.
