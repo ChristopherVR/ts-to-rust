@@ -22,6 +22,13 @@ release workflow uses it as the GitHub release notes.
     leaves that out.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), the runtime's common types are imported
     (`Error`, `Date`, `Map`), numbers are `3.0`, and lints the program's shapes would raise are allowed once for the file.
+- `fflate` from npm converts with `--compile-package fflate` where a program makes ZIP files from one flat dictionary
+  (`zipSync(files, { level: 9 })`) or reads and writes zlib data, and gives the bytes it gives in Node.js.
+- A `Record<string, T>` can be given where a `Record<string, T | undefined>` is expected. The Rust is a `Dict<T>` for both;
+  such programs used dynamic values before, or failed to convert.
+- `v >>>= 8` and `text += '!'` convert where a test left a number or string in a local that may hold something else.
+- `delete held[k]` of a dictionary can be used as a value, and the key may be a number.
+- Programs that give xmldom's nodes to `new Map<string, Element>([...])` get the checks other uses of them have.
 - Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,
   or change a module the program has loaded (`registerLoader(load)`). It runs when Node.js runs it, as the `import()` loads
   the module. Conversion failed for it before, and still does for CommonJS code.

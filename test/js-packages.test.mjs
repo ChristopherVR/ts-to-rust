@@ -7126,3 +7126,43 @@ test('arrow functions bound to constants and shorthand exports take declaration 
     export function read(): string { return [double(2), make(), make(5), label('a'), countdown(3)].join(); }
   `, ['--compile-package', 'shorthand']);
 });
+
+// zip's list of files: a declared dictionary of bytes, folders and pairs of which the program passes
+// one with bytes only, read by a first variable of several, with the tests for the other kinds.
+test('a flat file list in the style of fflate zip matches JavaScript', async t => {
+  await matchesNode(t, [{ files: {
+    'package.json': JSON.stringify({ name: 'files', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': [
+      'export interface Opts { level?: number; mem?: number }',
+      'export interface Zippable { [path: string]: Uint8Array | Zippable | [Uint8Array | Zippable, Opts] }',
+      'export declare function list(data: Zippable, opts?: Opts): string;',
+    ].join('\n') + '\n',
+    'index.js': [
+      "'use strict';",
+      'var mrg = function (a, b) { var o = {}; for (var k in a) o[k] = a[k]; for (var k in b) o[k] = b[k]; return o; };',
+      'var fltn = function (d, p, t, o) {',
+      '\tfor (var k in d) {',
+      '\t\tvar val = d[k], n = p + k, op = o;',
+      '\t\tif (Array.isArray(val)) op = mrg(o, val[1]), val = val[0];',
+      '\t\tif (ArrayBuffer.isView(val)) t[n] = [val, op];',
+      "\t\telse { t[n += '/'] = [new Uint8Array(0), op]; fltn(val, n, t, o); }",
+      '\t}',
+      '};',
+      'function list(data, opts) {',
+      '\tif (!opts) opts = {};',
+      "\tvar r = {}, s = '';",
+      "\tfltn(data, '', r, opts);",
+      "\tfor (var fn in r) { var a = r[fn], file = a[0], p = a[1]; s += fn + file.length + ':' + p.level + ';'; }",
+      '\treturn s;',
+      '}',
+      'exports.list = list;',
+    ].join('\n'),
+  } }], `
+import { list } from 'files';
+export function main(): string {
+  const files: Record<string, Uint8Array> = { b: new Uint8Array(2), a: new Uint8Array(3) };
+  files['c/d'] = new Uint8Array(1);
+  return list(files, { level: 9 }) + list({ x: new Uint8Array(4) });
+}
+`, ['--compile-package', 'files']);
+});

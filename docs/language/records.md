@@ -191,7 +191,8 @@ For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`
 - `Object.keys`, `Object.values` and `Object.entries` (`[key, value]` pairs) of a dictionary list its properties in that order. `Object.fromEntries(entries)` builds a dictionary from `[string, value]` pairs, `Object.assign({}, ...dicts)` merges dictionaries of the same value type, and `Object.groupBy(items, keySelector)` groups an iterable into a dictionary of arrays.
 - `Object.hasOwn(dict, key)` tests for an own key; `key in dict` also finds the names every object inherits from `Object.prototype`.
 - `Object.prototype.hasOwnProperty.call(x, k)` works on dictionaries, array-like indexes and records.
-- `delete dict[k]` on a dictionary local or field removes the key, so a later write re-adds it last, as JavaScript orders it.
+- `delete dict[k]` on a dictionary local or field removes the key, so a later write re-adds it last, as JavaScript orders it. As a value (`return k in held && delete held[k]`) it is `true`. `delete` of an object's optional property is a statement only.
+- A `Record<string, T>` can be given where a `Record<string, T | undefined>` is expected, and the other way round: both are then one `Dict<T>`, and a missing key reads as `undefined`. Storing `undefined` under a key of such a dictionary fails at conversion.
 - `for (const key in dict)` visits the keys present when the loop starts, in JavaScript's order, skipping a key deleted before the loop reaches it.
 
 ## `Map` and `Set`

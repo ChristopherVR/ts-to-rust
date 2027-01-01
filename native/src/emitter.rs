@@ -10718,7 +10718,7 @@ impl<'m> Emitter<'m> {
                     },
                 )?;
                 let emitted = self.emitted_name(name, &inner).to_owned();
-                let mut text = format!("{{ let {emitted} = {};", value.rust);
+                let mut text = String::new();
                 let mut idle = !effects.is_empty();
                 for effect in effects {
                     let effect = self.expression(effect, &inner)?;
@@ -10749,7 +10749,13 @@ impl<'m> Emitter<'m> {
                     &result.rust
                 };
                 text.push_str(&format!(" {tail} }}"));
-                (result.ty, text)
+                // (`()` is not bound where nothing reads it: only the effects run.)
+                let binding = if value.rust == "()" && !text.contains(&emitted) {
+                    String::new()
+                } else {
+                    format!(" let {emitted} = {};", value.rust)
+                };
+                (result.ty, format!("{{{binding}{text}"))
             }
             Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
             Expr::Load { .. }

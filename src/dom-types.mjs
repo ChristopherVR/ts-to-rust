@@ -263,7 +263,8 @@ function subjects(node, code) {
   if (MEMBER.has(code)) return ts.isPropertyAccessExpression(parent) && parent.name === node ? [parent.expression] : [];
   // A whole call no overload takes: any of its arguments.
   if (ts.isCallExpression(node) && code === 2769) return [...node.arguments];
-  if (code === 2769 && accessed(node) && ts.isCallExpression(parent)) return [...parent.arguments];
+  // (`new Map<string, Element>([[name, root]])` is reported at `Map`.)
+  if (code === 2769 && (accessed(node) && ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === node) return [...parent.arguments ?? []];
   if (code === 2769 && ts.isIdentifier(node) && ts.isPropertyAccessExpression(parent) && parent.name === node
       && ts.isCallExpression(parent.parent)) return [...parent.parent.arguments];
   if ((ts.isPropertyAssignment(parent) || ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent)) && parent.name === node) {

@@ -10,7 +10,7 @@ For a union like `number | string | Uint8Array | null | undefined`, both `typeof
 
 - Local scalar constants and mutable bindings, assignment, standalone prefix and postfix numeric increments and decrements, conditional branches (also a conditional expression as a statement, `ready ? start() : queue.push(job);`, run as `if`/`else`; a branch that is a name or a literal does nothing), `while` loops, `do...while` (also with an assignment in the condition), C-style `for` loops, `break`/`continue`, explicit returns, scalar operators, and calls to the module's functions.
 - Prefix and postfix increments and decrements of mutable number locals can supply values to expressions. The prefix form yields the new value and the postfix form yields the old one.
-- Compound assignments on number and bigint locals and `+=` on string locals produce the stored value. In `const next = x += f()`, the addition uses the value of `x` from before `f()` ran, even if the call changes `x`.
+- Compound assignments on number and bigint locals and `+=` on string locals produce the stored value. So do those of a local a test narrowed to a number or string (`for (; rest; i++) rest >>>= 8` of a `number | undefined`). In `const next = x += f()`, the addition uses the value of `x` from before `f()` ran, even if the call changes `x`.
 - A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.
 - The comma operator as a value (`const x = (log('a'), f())`, `while ((n++, n < 3))`, `k => (note(k), k * 2)`) runs each operand in order and gives the last one's value.
 - Generated loops use labels only when the body needs them, so they build with warnings denied.

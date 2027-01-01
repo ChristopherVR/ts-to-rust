@@ -108,7 +108,7 @@ function noCalls() {
     selectedParameters: [],
   });
 }
-const callsOfOne = () => ({ params: new Map(), sites: [], props: new Map(), fns: new Set(), texts: new Map(), propTexts: new Map(), given: new Map() });
+const callsOfOne = () => ({ params: new Map(), sites: [], props: new Map(), fns: new Set(), texts: new Map(), propTexts: new Map(), given: new Map(), held: new Map() });
 const addTexts = (map, key, texts) => {
   if (texts === undefined) return;
   if (texts === null || map.get(key) === null) map.set(key, null);
@@ -132,6 +132,7 @@ function addCalls(all, calls) {
       if (!into.propTexts.has(index)) into.propTexts.set(index, new Map());
       for (const [name, texts] of properties) addTexts(into.propTexts.get(index), name, texts);
     }
+    for (const [index, kinds] of one.held) addTexts(into.held, index, kinds);
     for (const [index, given] of one.given) {
       const before = into.given.get(index);
       into.given.set(index, given === null || before === null ? null : Object.fromEntries(Object.entries(given)
@@ -145,7 +146,7 @@ function addCalls(all, calls) {
 function inNoOrder(calls) {
   const one = texts => !texts || texts.size < 2;
   return ![...calls.selected, ...calls.selectedParameters].some(({ text }) => text.includes('|'))
-    && [...calls.values()].every(({ texts, propTexts, given }) => [...texts.values()].every(one)
+    && [...calls.values()].every(({ texts, propTexts, given, held }) => [...texts.values(), ...held.values()].every(one)
       && [...propTexts.values()].every(properties => [...properties.values()].every(one))
       && [...given.values()].every(kinds => !kinds || Object.values(kinds).every(list => [...list].filter(kind => kind.startsWith('lib:')).length < 2)));
 }
@@ -191,6 +192,16 @@ export function callerArguments(program, sources, remembered) {
       }
     }
     return into;
+  }
+  // An object type of a string index signature and no other members.
+  const valuesOf = type => checker.getIndexInfosOfType(type).find(info => info.keyType.flags & F.String)?.type;
+  const isDictionary = type => Boolean(valuesOf(type)) && !checker.getPropertiesOfType(type).length;
+  // The kinds of the values an object passed for a dictionary holds, null where they are not known.
+  function heldKinds(type) {
+    const index = valuesOf(type);
+    const values = [...index ? [index] : [], ...checker.getPropertiesOfType(type).map(property => checker.getTypeOfSymbol(property))];
+    const kinds = values.flatMap(value => value.isUnion() ? value.types : [value]).map(kind);
+    return kinds.every(item => item && item !== 'array') ? new Set(kinds) : null;
   }
   // The strings an argument (or its property `key`) can be, by its type: a set, null for any
   // string, undefined for no string.
@@ -335,7 +346,7 @@ export function callerArguments(program, sources, remembered) {
       if (decl?.getSourceFile().isDeclarationFile && !program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
         const key = signatureKey(decl);
         if (!calls.has(key)) calls.set(key, callsOfOne());
-        const { params, sites, props, fns, texts, propTexts, given } = calls.get(key);
+        const { params, sites, props, fns, texts, propTexts, given, held } = calls.get(key);
         selectedResult(node, decl);
         selectedParameters(node, decl);
         const args = node.arguments ?? [];
@@ -351,6 +362,7 @@ export function callerArguments(program, sources, remembered) {
           } else if (arg) {
             if (given.get(index) !== null) given.set(index, givenKinds(checker.getTypeAtLocation(arg), given.get(index)));
             addTexts(texts, index, argumentTexts(arg));
+            if (isDictionary(checker.getTypeAtLocation(param))) addTexts(held, index, heldKinds(checker.getTypeAtLocation(arg)));
             // Its string properties, by the name and the type the argument gives them.
             const type = checker.getNonNullableType(checker.getTypeAtLocation(arg));
             if (type.flags & F.Object && !checker.isArrayType(type)) {
@@ -820,6 +832,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (other !== undefined) unify(info.dict, other);
     for (const field of info.fields.values()) unify(info.dict, field);
     return info.dict;
+  }
+  // `{ ...(value || {}) }`, whose value can be a plain object: the default adds no property.
+  const needlessDefaults = new Map();
+  function spreadFacts(property, context) {
+    const facts = typeOf(property.expression, context);
+    const choice = strip(property.expression);
+    if (!ts.isBinaryExpression(choice) || ![K.BarBarToken, K.QuestionQuestionToken].includes(choice.operatorToken.kind)) return facts;
+    const other = strip(choice.right);
+    if (!ts.isObjectLiteralExpression(other) || other.properties.length) return facts;
+    const value = typeOf(choice.left, context);
+    const needless = recordsOf(value).length > 0 && value.every(fact => fact.startsWith('record:') || isEmpty(fact));
+    needlessDefaults.set(nodeId(property) + sfx(property, context), needless);
+    return needless ? value : facts;
   }
   // `{ ...value }`: the literal `root` gets the properties of the plain objects that the value may be.
   // Whether it is only such objects (or nothing at all).
@@ -1775,6 +1800,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         };
         const passedFn = signature.declaration && seeds.argumentsAt?.get(signatureKey(signature.declaration))?.fns?.has(index) ? 'argument' : false;
         let facts = declaredPromise(declared, paramSlot(js, suffix), info) ?? fromType(declared, info, passedProps, passedFn, name => passed(caller => caller.propTexts.get(index)?.get(name)));
+        // (A dictionary declared with values of several kinds: those the program's calls pass in one.)
+        const held = caller?.held.get(index);
+        for (const root of held ? recordsOf(facts) : []) {
+          const { dict } = recordInfo(root);
+          if (dict !== undefined && !read(dict).length) add(dict, [...held]);
+        }
         // (Not from an annotation of the package's own code, which may name what nothing passes.)
         if (!facts.length && index === 0 && firstObject(signature) === 'RegExp') facts = ['regexp'];
         // A constrained generic such as T extends 'text' | 'bytes' still
@@ -3156,12 +3187,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return (fact === 'lib:' + name || name === 'Uint8Array' && fact === 'lib:Buffer') === truth;
     });
   }
-  function narrowByCall(call, truth, ref, list) {
+  // `Array.isArray(x)` and `ArrayBuffer.isView(x)` of JavaScript's own.
+  function builtinTest(call, owner, name) {
     const method = strip(call.expression);
-    if (ts.isPropertyAccessExpression(method) && method.name.text === 'isArray'
-        && ts.isIdentifier(method.expression) && method.expression.text === 'Array' && builtinPath(method)
-        && call.arguments.length === 1 && sameRef(refOf(call.arguments[0]), ref)) {
+    return ts.isPropertyAccessExpression(method) && method.name.text === name && ts.isIdentifier(method.expression)
+      && method.expression.text === owner && call.arguments.length === 1 && builtinPath(method);
+  }
+  function narrowByCall(call, truth, ref, list) {
+    if (builtinTest(call, 'Array', 'isArray') && sameRef(refOf(call.arguments[0]), ref)) {
       return arrayTestFacts(list, 'Array', truth);
+    }
+    // (An instance of a class may be a view too, where the class extends one.)
+    if (builtinTest(call, 'ArrayBuffer', 'isView') && sameRef(refOf(call.arguments[0]), ref)) {
+      return list.filter(fact => fact.startsWith('class:')
+        || (fact.startsWith('lib:') && (INDEXED_LIBRARIES.has(fact.slice(4)) || fact === 'lib:DataView')) === truth);
     }
     if (bufferMethod(strip(call.expression)) === 'isBuffer' && call.arguments.length === 1
         && sameRef(refOf(call.arguments[0]), ref)) {
@@ -4391,7 +4430,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         recordInfo(root);
         for (const property of node.properties) {
           if (ts.isSpreadAssignment(property)) {
-            if (spreadRecord(root, property, typeOf(property.expression, context), s)) continue;
+            if (spreadRecord(root, property, spreadFacts(property, context), s)) continue;
             note(property, 'an object spread of something other than plain objects');
             return [];
           }
@@ -4977,7 +5016,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (ts.isParenthesizedExpression(parent)) { statement = parent; continue; }
       if (ts.isReturnStatement(parent) || ts.isExpressionStatement(parent)) { statement = parent; break; }
       if (ts.isVariableDeclaration(parent) && parent.initializer === statement && ts.isIdentifier(parent.name)
-          && ts.isVariableDeclarationList(parent.parent) && parent.parent.declarations.length === 1 && ts.isVariableStatement(parent.parent.parent)) {
+          && ts.isVariableDeclarationList(parent.parent) && parent.parent.declarations[0] === parent && ts.isVariableStatement(parent.parent.parent)) {
         statement = parent.parent.parent;
         break;
       }
@@ -5372,7 +5411,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function pureCondition(node) {
     node = strip(node);
     if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isIdentifier(strip(node.arguments[0]))
-        && bufferMethod(strip(node.expression)) === 'isBuffer') return true;
+        && (bufferMethod(strip(node.expression)) === 'isBuffer' || builtinTest(node, 'Array', 'isArray') || builtinTest(node, 'ArrayBuffer', 'isView'))) return true;
     if (ts.isIdentifier(node) || node.kind === K.ThisKeyword || node.kind === K.NullKeyword || ts.isLiteralExpression(node)
         || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return true;
     if (ts.isPropertyAccessExpression(node)) return !throwingViewTests.has(node) && pureCondition(node.expression);
@@ -8469,6 +8508,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     isMixedIndexKey: (node, s = '') => mixedIndexKeys.has(nodeId(node) + s),
     isNanOperand: (node, s = '') => nanOperands.has(nodeId(node) + s),
     isAlwaysTaken: (node, s = '') => alwaysTaken.has(nodeId(node) + s),
+    needlessDefault: (node, s = '') => needlessDefaults.get(nodeId(node) + s) ?? false,
     nothingRead: (node, s = '') => nothingReads.get(nodeId(node) + s),
     isNullishOr: (node, s = '') => nullishOrs.has(nodeId(node) + s),
     isStoredElement: (node, s = '') => storedElements.has(nodeId(node) + s),

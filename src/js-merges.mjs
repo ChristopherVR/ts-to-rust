@@ -21,20 +21,12 @@ export function mergeEdits(source) {
       const calls = callsOf(source, declaration.name, fn.parameters.length);
       for (const call of calls ?? []) {
         // (Each argument keeps its text, in which other forms are found by the next round.)
-        const parts = call.arguments.map(argument => `...(${copied(argument).getText(source)})`);
+        const parts = call.arguments.map(argument => `...(${argument.getText(source)})`);
         edits.push({ pos: call.getStart(source), end: call.end, text: `({ ${parts.join(', ')} })` });
       }
     }
   }
   return edits;
-}
-
-// What a merge copies of an argument: `options || {}` has the properties of `options`, if any.
-function copied(argument) {
-  let node = argument;
-  while (ts.isParenthesizedExpression(node)) node = node.expression;
-  return ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken && ts.isObjectLiteralExpression(node.right)
-    && !node.right.properties.length ? node.left : argument;
 }
 
 const block = node => node && ts.isBlock(node) ? node.statements : node ? [node] : [];

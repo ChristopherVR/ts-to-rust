@@ -1962,6 +1962,18 @@ ${text}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  // `target = nothing[k];`, of a value always `undefined` (or `null`), with a target of names only:
+  // evaluating the target has no effect, so the statement is the throw.
+  function throwsInstead(assignment, s) {
+    const pure = target => ts.isIdentifier(target) || ts.isPropertyAccessExpression(target) && pure(strip(target.expression))
+      || ts.isElementAccessExpression(target) && pure(strip(target.expression))
+        && (ts.isIdentifier(strip(target.argumentExpression)) || ts.isLiteralExpression(strip(target.argumentExpression)))
+      || ts.isNonNullExpression(target) && pure(strip(target.expression));
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken
+        || !ts.isExpressionStatement(assignment.parent) || !pure(strip(assignment.left))) return false;
+    const value = strip(assignment.right);
+    return ts.isElementAccessExpression(value) && Boolean(types.nothingRead(value, s));
+  }
   // A module's helper throwing the TypeError of reading an element of `undefined` or `null`.
   function nothingReadHelper(node, base, statement = false) {
     const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
@@ -3917,7 +3929,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         };
         const target = strip(node.left);
         const store = types.typedStore(target, env.s);
-        if (store.missing.length || (store.type && store.type !== 'number') || !unusedValue(node)) {
+        if (!throwsInstead(node, env.s) && (store.missing.length || (store.type && store.type !== 'number') || !unusedValue(node))) {
           const name = storeHelper(node, store);
           edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
           visit(target.expression);
@@ -3961,21 +3973,21 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           edits.push({ pos: node.end, end: node.end, text: ' ?? NaN)', after: true });
         } else edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
+      // `{ ...(value || {}) }`: spreading an object that is not there copies nothing either.
+      if (ts.isSpreadAssignment(node) && types.needlessDefault(node, env.s)) {
+        const choice = strip(node.expression);
+        visit(choice.left);
+        edits.push({ pos: choice.left.end, end: choice.end, text: '', after: true });
+        return;
+      }
       // `nothing[k]` of a value always `undefined` (or `null`): JavaScript's TypeError, thrown
       // after the key is evaluated.
       if (ts.isElementAccessExpression(node) && types.nothingRead(node, env.s)) {
         const name = nothingReadHelper(node, types.nothingRead(node, env.s));
-        // `target = nothing[k];` with a target of names only: evaluating the target has no
-        // effect, so the statement is the throw.
-        const pure = target => ts.isIdentifier(target) || ts.isPropertyAccessExpression(target) && pure(strip(target.expression))
-          || ts.isElementAccessExpression(target) && pure(strip(target.expression))
-            && (ts.isIdentifier(strip(target.argumentExpression)) || ts.isLiteralExpression(strip(target.argumentExpression)))
-          || ts.isNonNullExpression(target) && pure(strip(target.expression));
         let value = node;
         while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
         const assignment = value.parent;
-        if (ts.isBinaryExpression(assignment) && assignment.operatorToken.kind === K.EqualsToken && assignment.right === value
-            && ts.isExpressionStatement(assignment.parent) && pure(strip(assignment.left))) {
+        if (throwsInstead(assignment, env.s)) {
           // (A statement helper returns `void`: code after it stays reachable to the compiler.)
           const statement = nothingReadHelper(node, types.nothingRead(node, env.s), true);
           edits.push({ pos: assignment.getStart(source), end: node.argumentExpression.getStart(source), text: `${statement}(` });

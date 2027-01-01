@@ -1279,6 +1279,10 @@ function lowerFrom(kinds, source, program, project, options, roots = []) {
   // Whether `Readonly<Record<'a' | 'b', T>>` is the dictionary `Record<'a' | 'b', T>` is, and not a
   // record: once one is given where the other is expected.
   let literalDicts = false;
+  // Whether `Record<string, T | undefined>` is compiled as `Record<string, T>` is, once one is given
+  // where the other is expected: reading a missing key gives `undefined` either way. A program that
+  // stores `undefined` under a key is refused then, as its type has no place for it.
+  let definedDicts = false;
   // A view is a handle already: its kind needs no sharing.
   const addViews = kinds => {
     for (const kind of kinds) viewKinds.add(kind);
@@ -1306,7 +1310,7 @@ function lowerFrom(kinds, source, program, project, options, roots = []) {
     // others are still lowered, so that one lowering finds what all of them need.
     const needed = [];
     try {
-      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs, mayRestart: rootRestarts < MAX_ROOT_RESTARTS }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, identityRequest: { known: identities, wanted } },
+      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs, mayRestart: rootRestarts < MAX_ROOT_RESTARTS }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, checkedAssertions, literalDicts, definedDicts, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
       // (Without the bodies that were left, what was lowered is not the program.)
       if (needed.length) throw needed[0];
@@ -1362,6 +1366,10 @@ function lowerFrom(kinds, source, program, project, options, roots = []) {
       }
       if (error?.joinUnions) {
         objectUnions.joined.push(error.joinUnions);
+        continue;
+      }
+      if (error?.definedDicts && !definedDicts) {
+        definedDicts = true;
         continue;
       }
       if (error?.literalDicts && !literalDicts) {
@@ -1629,7 +1637,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { needed = [], sourceFiles = false, opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), checkedAssertions = new Set(), literalDicts = false, bufferUnions = new Set() } = {},
+function analyzeSharing(source, program, project, { needed = [], sourceFiles = false, opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), checkedAssertions = new Set(), literalDicts = false, definedDicts = false, bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
   const confinedHandles = new Map();
@@ -3946,7 +3954,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         && type.aliasSymbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       const key = substituted(type.aliasTypeArguments[0]);
       if (key.flags & (F.String | F.Number)) {
-        const value = toFunc(ownedType(type.aliasTypeArguments[1]));
+        const value = dictValue(type.aliasTypeArguments[1]);
         return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
       }
     }
@@ -4285,7 +4293,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length) {
       // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary. A numeric key
       // (`Record<number, T>`) is the property name JavaScript converts it to (ToString).
-      const value = toFunc(ownedType(indexes[0].type));
+      const value = dictValue(indexes[0].type);
       // A match's `groups`: a group that did not take part is `undefined` (the declared
       // `string` notwithstanding).
       const declaration = type.symbol?.declarations?.[0];
@@ -5172,8 +5180,31 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     joinWider(value.type, target);
     widening.erase(value.type, target);
     asLiteralDicts(value.type, target);
+    asDefinedDicts(value.type, target);
     held.needing([value.type, target], () => fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
       + uncheckedHint(node, definedOf(value.type) === target)));
+  }
+
+  // What a dictionary with values of this type holds (see `definedDicts`).
+  function dictValue(type) {
+    const value = toFunc(ownedType(type));
+    return definedDicts && definedOf(value) || value;
+  }
+
+  // Starts over with `Record<string, T | undefined>` compiled as `Record<string, T>`, where one of
+  // `from` and `to` is the first and the other the second.
+  function asDefinedDicts(from, to) {
+    if (definedDicts) return;
+    const [given, wanted] = [from, to].map(type => {
+      const defined = definedOf(type) ?? type;
+      return dictOf(sharedCollectionOf(defined)?.sharedCollection ?? defined);
+    });
+    if (given && wanted && (definedOf(given) === wanted || definedOf(wanted) === given)) {
+      // (Values of a program that does store `undefined` may still be held as dynamic values.)
+      held.needing([from, to], () => {
+        throw Object.assign(new Error('a dictionary given as one that may hold undefined'), { definedDicts: true });
+      });
+    }
   }
 
   // Starts over with `Readonly<Record<'a' | 'b', T>>` as a dictionary, where one of `from` and `to` is
@@ -13426,12 +13457,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         // `[key, value]` pairs in property order. (Pairs of function values are typed from the
         // dictionary, as the checker's tuple holds borrowed function types.)
         const value = dictOf(args[0].type);
-        let type = /func</u.test(value) ? arrayOf(tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: value }]))
+        const pairs = type => tupleOf(elementOf(type) ?? '');
+        // (So are pairs of a dictionary whose type allows an `undefined` it never holds.)
+        let type = /func</u.test(value) || definedDicts && definedOf(pairs(valueType(checker.getTypeAtLocation(node)))?.[1]?.type ?? '') === value ? arrayOf(tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: value }]))
           : valueType(checker.getTypeAtLocation(node));
         // (New pairs, which nothing else holds yet, where the program shares its arrays of strings.)
         const whole = unshared(type), held = elementOf(whole ?? '');
         if (value === 'text' && held && sharedCollectionOf(held) && elementOf(unshared(held)) === 'text') type = arrayOf(unshared(held));
-        const pair = tupleOf(elementOf(type) ?? '');
+        const pair = pairs(type);
         // (Pairs of strings are arrays of two strings.)
         const strings = dictOf(args[0].type) === 'text' && elementOf(elementOf(type) ?? '') === 'text';
         if (!strings && (pair?.length !== 2 || pair[0].type !== 'text' || pair[1].type !== dictOf(args[0].type))) {
@@ -13473,6 +13506,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (length.type !== 'f64') fail(node, 'new Array(n) needs a numeric length');
         return { type, ir: { kind: 'arrayfill', type, length: length.ir, value: coerce({ type: 'undefined', ir: null }, elementOf(type), node) } };
       }
+    }
+    // `delete d[k]` as a value: `true` once the property is gone (a module is strict code, where a
+    // property that cannot be deleted throws).
+    if (ts.isDeleteExpression(node)) {
+      const statements = updateIr(node, locals);
+      const target = stripParens(node.expression);
+      if (statements.some(statement => statement.kind !== 'expr')) {
+        failShared(stripParens(target.expression), changedHeld(target), 'the value of delete is supported for the keys of a dictionary; write delete of this property as a statement of its own');
+      }
+      return { type: 'bool', ir: { kind: 'bind', name: '__tsr_deleted' + chainCount++, value: UNIT, effects: statements.map(statement => statement.value), then: TRUE } };
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
@@ -18257,6 +18300,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   function methodRecord(value, target, node) {
     joinWider(value.type, target);
     asLiteralDicts(value.type, target);
+    asDefinedDicts(value.type, target);
     if (sharedRecordOf(target) && !viewOfMethods(recordOf(target))) fail(node, `expected ${target}, got ${value.type}: the interface's fields change or its objects are compared, so a record made from the class instance would not stand for it`);
     const info = node && classAtValue(stripParens(node));
     if (!info) fail(node, `expected ${target}, got ${value.type}; pass a class instance`);
@@ -25739,6 +25783,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // has a fixed layout, so a present field needs no synthetic Some/unwrap.
     if (!changes && ts.isBindingElement(target.parent) && importGroups.has(target.parent.parent.parent)
         && definedOf(declared) === value.type) declared = value.type;
+    // A pair of a dictionary that holds no `undefined`, whatever its type allows (`definedDicts`).
+    if (definedDicts && !changes && definedOf(declared) === value.type) declared = value.type;
     // An owned function value (a tuple's function element) keeps its owned form.
     if (fnOf(declared) && fnFromFunc(value.type) === declared) declared = value.type;
     const local = bindLocal(target, { type: declared, mutable: changes }, locals);
@@ -27465,6 +27511,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (op && op !== '=' && local?.mutable && ['f64', 'bigint', 'text'].includes(local.type)
         && assignedIn(checker.getSymbolAtLocation(left), right)) {
       return [{ kind: 'assign', name: local.name, op: '=', value: compoundLocal(local, op, right, locals) }];
+    }
+    // `v >>>= 8` of a `number | undefined` where a test left a number (and `text += x` of a string).
+    const kept = op && op !== '=' && local?.mutable && local.type !== 'f64' && local.type !== 'text' && valueType(checker.getTypeAtLocation(left));
+    if ((kept === 'f64' || kept === 'text' && op === '+=') && !assignedIn(checker.getSymbolAtLocation(left), right)) {
+      const read = expression(left, locals);
+      const expr = expression(right, locals);
+      if (read.type === kept && (kept === 'text' || expr.type === 'f64')) {
+        return [{ kind: 'assign', name: local.name, op: '=',
+          value: coerce({ type: kept, ir: compoundValue(kept, op, read.ir, expr, right) }, local.type, right) }];
+      }
     }
     if (op && op !== '=' && local?.mutable && (op === '**=' || local.type === 'bigint')) {
       return [{ kind: 'assign', name: local.name, op: '=',
@@ -34897,15 +34953,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'dictset',
         args: [key.type === 'f64' ? { kind: 'numbertext', value: key.ir } : key.ir, value] } }];
     }
-    if (ts.isDeleteExpression(update) && ts.isElementAccessExpression(stripParens(update.expression))) {
+    if (ts.isDeleteExpression(update) && ts.isAccessExpression(stripParens(update.expression)) && !q(stripParens(update.expression))) {
       const access = stripParens(update.expression);
       const info = handleAt(stripParens(access.expression), locals);
       if (!info) return undefined;
       if (!dictOf(info.sharedCollection)) fail(update, 'delete is supported on dictionary keys');
       const target = handle(stripParens(access.expression));
-      const key = expression(access.argumentExpression, locals);
-      if (key.type !== 'text') fail(access.argumentExpression, 'dictionary keys must be strings');
-      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'dictdelete', args: [key.ir] } }];
+      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'dictdelete', args: [deletedKey(access, locals)] } }];
     }
     return undefined;
   }
@@ -35236,6 +35290,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   // `delete d[k];` of a dictionary (a local or a field) or of an index of an array-like
   // object: the key is removed, so a later write adds it at the end of the property order.
   // (Deleting an own data property of a plain object always succeeds.)
+  // The key `delete d[k]` or `delete d.k` removes, as the property name it is.
+  function deletedKey(target, locals) {
+    if (ts.isPropertyAccessExpression(target)) return textLiteral(target.name.text);
+    const key = expression(target.argumentExpression, locals);
+    if (key.type !== 'text' && key.type !== 'f64') fail(target.argumentExpression, 'dictionary keys must be strings or numbers');
+    return toText(key, target.argumentExpression);
+  }
+
   function deleteIr(node, locals) {
     const dynamicDelete = dynamic.deletion(node, locals);
     if (dynamicDelete) return dynamicDelete;
@@ -35243,31 +35305,30 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const removed = (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) && !q(target)
       && recordDeletion(node, target, locals);
     if (removed) return removed;
-    if (!ts.isElementAccessExpression(target) || q(target)) fail(node, 'delete is supported on dictionary keys and array-like indexes');
+    if (!ts.isAccessExpression(target) || q(target)) fail(node, 'delete is supported on dictionary keys and array-like indexes');
     const receiver = stripParens(target.expression);
     const receiverType = unshared(valueType(typeAt(receiver)));
     if (dictOf(receiverType)) {
-      const key = expression(target.argumentExpression, locals);
-      if (key.type !== 'text') fail(target.argumentExpression, 'dictionary keys must be strings');
+      const key = deletedKey(target, locals);
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
       if (local) {
         if (local.parameter && !local.changes) fail(receiver, 'dictionary parameters are borrowed read-only; copy into a local first');
-        return [{ kind: 'dictdelete', name: local.name, key: key.ir }];
+        return [{ kind: 'dictdelete', name: local.name, key: key }];
       }
       const state = !local && stateCollectionAt(receiver);
       if (state) {
         usedData.add(state);
-        return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: state.irName }, op: 'dictdelete', args: [key.ir] } }];
+        return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: state.irName }, op: 'dictdelete', args: [key] } }];
       }
       const member = ts.isPropertyAccessExpression(receiver) && !q(receiver) && memberAt(receiver, true);
       if (member && (member.kind === 'field' || member.kind === 'static')) {
         if (ctorFieldLocal(receiver.expression, member)) fail(node, 'delete of a field under construction is unsupported');
-        return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(receiver, member, locals, true), op: 'dictdelete', args: [key.ir] } }];
+        return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(receiver, member, locals, true), op: 'dictdelete', args: [key] } }];
       }
       failShared(receiver, changedHeld(target), 'delete requires a dictionary local or field');
     }
-    if (objectOf(receiverType)) {
+    if (objectOf(receiverType) && ts.isElementAccessExpression(target)) {
       const object = expression(target.expression, locals);
       const access = indexAccess(target, locals);
       if (!access) fail(target, 'computed member access on objects is unsupported');
