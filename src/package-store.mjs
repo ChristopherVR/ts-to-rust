@@ -6,7 +6,7 @@
 // and is used only where every file TypeScript read to type it (declarations of the language and of
 // Node.js included) still holds the same text. What cannot be read or written is done without.
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 
@@ -62,12 +62,12 @@ export function packageStore(pkg, identity) {
         try {
           renameSync(made, path);
         } catch {
-          rmSync(made, { force: true });
+          unlinkSync(made);
         }
         const entries = readdirSync(folder).map(name => join(folder, name));
         if (entries.length > ENTRIES) {
           const aged = entries.map(entry => [attempt(() => statSync(entry).mtimeMs) ?? 0, entry]).sort(([a], [b]) => a - b);
-          for (const [, entry] of aged.slice(0, entries.length - ENTRIES)) rmSync(entry, { force: true });
+          for (const [, entry] of aged.slice(0, entries.length - ENTRIES)) attempt(() => unlinkSync(entry));
         }
       });
     },

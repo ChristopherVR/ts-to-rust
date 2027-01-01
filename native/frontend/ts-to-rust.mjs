@@ -81,7 +81,7 @@ import { Worker, parentPort } from "node:worker_threads";
 // src/convert.mjs
 import { spawnSync as spawnSync2 } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync as existsSync7, renameSync as renameSync2, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync7, renameSync as renameSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { basename as basename3, dirname as dirname21, resolve as resolve21 } from "node:path";
 import { fileURLToPath as fileURLToPath6 } from "node:url";
 
@@ -48753,7 +48753,7 @@ function typedOnce(identity, { argumentsAt, memberNames, usedNames: usedNames2 }
 
 // src/package-store.mjs
 import { createHash as createHash2 } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync as readFileSync4, renameSync, rmSync, statSync as statSync4, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync as readFileSync4, renameSync, statSync as statSync4, unlinkSync, writeFileSync } from "node:fs";
 import { join as join6 } from "node:path";
 var ENTRIES = 64;
 var digest2 = (text2) => createHash2("sha256").update(text2).digest("hex");
@@ -48816,12 +48816,12 @@ function packageStore(pkg, identity) {
         try {
           renameSync(made2, path);
         } catch {
-          rmSync(made2, { force: true });
+          unlinkSync(made2);
         }
         const entries = readdirSync(folder).map((name) => join6(folder, name));
         if (entries.length > ENTRIES) {
           const aged = entries.map((entry) => [attempt(() => statSync4(entry).mtimeMs) ?? 0, entry]).sort(([a], [b]) => a - b);
-          for (const [, entry] of aged.slice(0, entries.length - ENTRIES)) rmSync(entry, { force: true });
+          for (const [, entry] of aged.slice(0, entries.length - ENTRIES)) attempt(() => unlinkSync(entry));
         }
       });
     }
@@ -111945,7 +111945,7 @@ function writeAtomically(output, content) {
     renameSync2(temp, output);
   } finally {
     try {
-      unlinkSync(temp);
+      unlinkSync2(temp);
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
@@ -111987,7 +111987,7 @@ function convert({
   const dependencies2 = target.replace(/\.rs$/u, ".deps.toml");
   const manifest = cargoDependencies(rust, basename3(target));
   if (manifest) writeAtomically(dependencies2, manifest);
-  else if (existsSync7(dependencies2)) unlinkSync(dependencies2);
+  else if (existsSync7(dependencies2)) unlinkSync2(dependencies2);
   writeAtomically(target, rust);
   return rust;
 }
