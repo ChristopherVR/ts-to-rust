@@ -640,6 +640,9 @@ pub(super) fn hoist_allows(source: &str) -> String {
     }) {
         for lint in [
             "clippy::only_used_in_recursion",
+            "clippy::ptr_arg",
+            "clippy::unnecessary_to_owned",
+            "clippy::useless_vec",
             "dead_code",
             "unused_assignments",
             // (A type that only code for another target names.)
@@ -654,6 +657,7 @@ pub(super) fn hoist_allows(source: &str) -> String {
     for (form, lint) in [
         ("vec![", "clippy::useless_vec"),
         (": &Vec<", "clippy::ptr_arg"),
+        (": &mut Vec<", "clippy::ptr_arg"),
         (").to_vec()", "clippy::unnecessary_to_owned"),
     ] {
         if source.contains(form) {
