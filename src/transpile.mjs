@@ -78,7 +78,7 @@ import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { rewriteLiteralClasses } from './literal-classes.mjs';
-import { givesOnlyTypes, typeOnlySurfaces } from './type-only-modules.mjs';
+import { givesOnlyTypes, surfacesHost, typeOnlySurfaces } from './type-only-modules.mjs';
 import { namesPackageTypes, rewritePackageTypes } from './package-types.mjs';
 import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from './literal-properties.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
@@ -549,7 +549,12 @@ function isCommonJsEntry(source, options) {
 // src/package-types.mjs.
 export function analyzeFile(input, project, options = {}) {
   startConversion();
-  const types = { apart: false, possible: false };
+  return analyzeAs(input, project, options, true);
+}
+
+// `early`: modules that only give types become declarations before the packages are typed, not after.
+function analyzeAs(input, project, options, early) {
+  const types = { apart: false, possible: false, early };
   // `exhaustive`: the program of every rewrite is checked whole (see `checkWhole`).
   const attempt = (given, types) => {
     try {
@@ -564,6 +569,11 @@ export function analyzeFile(input, project, options = {}) {
   try {
     return attempt(options, types);
   } catch (error) {
+    // (What refuses it may be what the declarations left out.)
+    if (types.surfaced) {
+      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with declarations before its packages: ' + error.message);
+      return analyzeAs(input, project, { ...options, onChecked: undefined }, false);
+    }
     // (An import() of a package in a module that runs stays one.)
     if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with its types: ' + error.message);
@@ -597,7 +607,8 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
   const options = unitOptions(configured);
   // JavaScript packages compiled from source reach the program, and the TypeScript packages
   // that import them, as typed modules.
-  let baseHost = hostOptions => createCompilerHost(hostOptions);
+  let makeHost = createCompilerHost;
+  let baseHost = hostOptions => makeHost(hostOptions);
   let lowered;
   let dom;
   let written;
@@ -609,7 +620,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       let callers = ts.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) });
       const programFilesOf = made => made.getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'));
-      const sources = [...new Set([...programFilesOf(callers).map(file => resolve(file.fileName)),
+      let sources = [...new Set([...programFilesOf(callers).map(file => resolve(file.fileName)),
         ...packageSourceFiles(packageSources).map(file => resolve(file))])];
       // Uses of the packages' objects their declarations leave out (see src/undeclared-members.mjs).
       const projectRoot = project && workspaceRoot(dirname(project));
@@ -625,15 +636,30 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       // (Nor is one that only the types of modules the program never loads name, see src/package-reach.mjs.)
       const entry = callers.getSourceFile(input);
       const used = named.length && entry && !builtinPackages.length && !packageSources.length ? packagesReached(callers, entry, named) : named;
+      // The modules that only give types are often most of the program. Where it has no error as written
+      // they are declarations from here on, so that what follows reads, edits and checks the others alone,
+      // and a package is typed for the calls that run.
+      if (used.length && entry && types.early && !packageSources.length && !builtinPackages.length) {
+        const found = of => preEmitDiagnostics(of).filter(({ category }) => category === ts.DiagnosticCategory.Error);
+        const surfaces = found(callers).length ? undefined : typeOnlySurfaces(callers, createCompilerHost(options), entry, found);
+        if (surfaces?.erased) {
+          types.surfaced = true;
+          callers = surfaces.program;
+          // (Modules only the bodies left out name are in it no more.)
+          sources = sources.filter(file => callers.getSourceFile(file));
+          makeHost = hostOptions => surfacesHost(createCompilerHost(hostOptions), surfaces.texts);
+        }
+      }
       const packages = loadPackages(input, projectRoot, used, builtinPackages);
-      const beyond = used.length ? rewritePackageUses(callers, sources, packages) : undefined;
+      const plain = callers;
+      const beyond = used.length ? rewritePackageUses(callers, sources, packages, makeHost) : undefined;
       if (beyond) callers = beyond.program;
       written = callers;
       const programFiles = programFilesOf(callers);
       dom = used.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
       lowered = used.length ? lowerPackages(input, projectRoot, used, sources, { callers, packages,
-        remembered: rememberedModules(callers), asWritten: !beyond,
+        remembered: rememberedModules(callers), asWritten: plain,
         programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
         programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) }) : undefined;
@@ -641,7 +667,7 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
     }
-    if (lowered) baseHost = hostOptions => packageHost(hostOptions, lowered);
+    if (lowered) baseHost = hostOptions => packageHost(hostOptions, lowered, makeHost);
   }
   // TypeScript packages compiled from their own source, each under its own options; the
   // program and the other packages see them through their declaration surfaces (see

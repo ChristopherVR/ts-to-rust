@@ -48,7 +48,7 @@ const prototypeFor = (kind, name) => (Object.hasOwn(PROTOTYPES, kind) ? PROTOTYP
 // Rewrites what `program` (with the packages' own declarations) does so. The result has the program
 // that is analyzed in its place, and the source files made for it (see `sourceOrigins`), or is
 // undefined where there is nothing to rewrite. Changes the text of the packages' modules.
-export function rewriteUndeclaredMembers(program, files, packages) {
+export function rewriteUndeclaredMembers(program, files, packages, makeHost = createCompilerHost) {
   const checker = program.getTypeChecker();
   const packageOf = new Map(packages.filter(pkg => pkg.types).map(pkg => [resolve(pkg.types), pkg]));
   // The interface or class of a package's declarations an expression has, with its package.
@@ -536,7 +536,7 @@ export function rewriteUndeclaredMembers(program, files, packages) {
   }
   // The program as rewritten.
   const options = program.getCompilerOptions();
-  const host = createCompilerHost(options);
+  const host = makeHost(options);
   const consumers = new Map([...consumerEdits].map(([source, edits]) => [resolve(source.fileName), { ...applyEdits(source.text, edits), origin: source.fileName, source }]));
   const getSourceFile = host.getSourceFile.bind(host);
   const made = new Map();

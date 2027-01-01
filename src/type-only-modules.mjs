@@ -75,6 +75,18 @@ function imported(program, checker, file) {
   return { running, all };
 }
 
+// `host` with the modules in `surfaces` (path -> { text }) read so.
+export function surfacesHost(host, surfaces) {
+  const made = Object.create(host);
+  made.readFile = name => surfaces.get(resolve(name))?.text ?? host.readFile(name);
+  made.getSourceFile = (name, version, ...args) => {
+    const surface = surfaces.get(resolve(name));
+    if (!surface) return host.getSourceFile(name, version, ...args);
+    return surface.file ??= ts.createSourceFile(name, surface.text, version, true, ts.ScriptKind.TS);
+  };
+  return made;
+}
+
 // The program with those modules replaced, as { program, host }, or the given one where that
 // saves nothing, or where the declarations do not check as the modules did.
 // (`any` replaces them whatever that saves: a program refused for what they hold is tried so.)
@@ -139,13 +151,7 @@ export function typeOnlySurfaces(program, host, entry, errorsOf, any = false) {
     if (text !== undefined && !result.diagnostics.length) surfaces.set(resolve(file.fileName), { text });
   }
   if (!surfaces.size) return same;
-  const surfaceHost = Object.create(host);
-  surfaceHost.readFile = name => surfaces.get(resolve(name))?.text ?? host.readFile(name);
-  surfaceHost.getSourceFile = (name, version, ...args) => {
-    const surface = surfaces.get(resolve(name));
-    if (!surface) return host.getSourceFile(name, version, ...args);
-    return surface.file ??= ts.createSourceFile(name, surface.text, version, true, ts.ScriptKind.TS);
-  };
+  const surfaceHost = surfacesHost(host, surfaces);
   const next = ts.createProgram({ rootNames: program.getRootFileNames(), options: program.getCompilerOptions(), host: surfaceHost });
-  return errorsOf(next).length ? same : { program: next, host: surfaceHost, erased: new Set(surfaces.keys()) };
+  return errorsOf(next).length ? same : { program: next, host: surfaceHost, texts: surfaces, erased: new Set(surfaces.keys()) };
 }

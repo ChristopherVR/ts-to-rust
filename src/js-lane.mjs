@@ -199,8 +199,8 @@ export function loadPackages(input, projectRoot, names, builtinPackages) {
 // What the program does with the packages' objects beyond their declarations, written as ordinary
 // code (src/undeclared-members.mjs): the program to analyze in place of `callers`, with the edits
 // `lowerPackages` starts from (every module written anew), or undefined.
-export function rewritePackageUses(callers, sources, packages) {
-  const found = rewriteUndeclaredMembers(callers, sources, packages);
+export function rewritePackageUses(callers, sources, packages, makeHost) {
+  const found = rewriteUndeclaredMembers(callers, sources, packages, makeHost);
   if (!found) return undefined;
   for (const [source, file] of found.origins) setRewrittenOrigin(source, file);
   for (const pkg of packages) pkg.views = found.views.filter(view => view.pkg === pkg);
@@ -213,8 +213,8 @@ export function rewritePackageUses(callers, sources, packages) {
 // `programEdits` (source file -> edits of its text) rewrite program modules before the packages'
 // consumer edits apply, and `programImports` (package name -> export names) are imported as
 // well as what the modules' own import declarations name (see src/dom-types.mjs).
-// `remembered`: what is kept of the modules of `callers` (src/lib-cache.mjs). `asWritten`: whether they are
-// the files on disk.
+// `remembered`: what is kept of the modules of `callers` (src/lib-cache.mjs). `asWritten`: the program
+// before uses of the packages in it were written another way.
 export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, remembered, asWritten, programEdits, programImports,
   packages = loadPackages(input, projectRoot, names, builtinPackages) } = {}) {
   // Each package is analyzed with the packages it requires; one package's modules cannot be
@@ -236,7 +236,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   const argumentsAt = callers && callerArguments(apart(callers), sources, remembered?.('calls'));
   const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
-    const imported = inputs.map((input, index) => importedNames(asWritten ? input : sources[index], pkg.name));
+    const imported = inputs.map((input, index) => importedNames(asWritten?.getSourceFile(sources[index]) ?? sources[index], pkg.name));
     const names = imported.includes(undefined) ? undefined
       : new Set([...imported.flatMap(set => [...set]), ...programImports?.get(pkg.name) ?? []]);
     const facts = { argumentsAt, memberNames,
@@ -418,8 +418,8 @@ export function packageCoverage(name, fromDirectory, { builtinPackages = [] } = 
 // host made for one lowering (the program's, and those of TypeScript packages compiled from
 // source that import the packages) serves the same source files, so each declaration of a
 // package has one identity in every program.
-export function packageHost(options, lowered) {
-  const host = createCompilerHost(options);
+export function packageHost(options, lowered, makeHost = createCompilerHost) {
+  const host = makeHost(options);
   const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), host.getCanonicalFileName, options);
   const { virtual, packages } = lowered;
   const byName = new Map(packages.map(pkg => [pkg.name, pkg]));

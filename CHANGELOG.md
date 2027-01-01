@@ -59,6 +59,9 @@ release workflow uses it as the GitHub release notes.
 - `ts-to-rust batch` types a package once for all the programs that use it alike.
 - `ts-to-rust batch` parses a module once for all the programs that load it, and finds what it calls of
   a package once.
+- Modules that only give a program types are set aside before its `--compile-package` packages are typed, not
+  after. Files that take a type from a large project convert in about half the time, and package code only
+  such modules call is left out of the Rust.
 - `ts-to-rust batch` checks a module once for all the programs in which it and what it imports read the
   same, also after packages are typed. Files that load much of a large project convert several times faster.
 - Programs using packages from `--compile-package` no longer read and parse every module again for each package.
