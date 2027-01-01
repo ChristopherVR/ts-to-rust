@@ -342,6 +342,26 @@ export function values(): string {
 `, ['values']);
 });
 
+test('spreading a missing value inside try throws what a catch clause sees', t => compareStrings(t, `
+interface Trial { side: string; issues: string[]; faulty?: Set<string>; more?: string[] | null }
+function trial(side: string): Trial { return side === 'mine' ? { side, issues: ['x'], faulty: new Set(['a', 'b']) } : { side, issues: [], more: side === 'n' ? null : ['m'] }; }
+function all(sides: string[]): string {
+  try {
+    const trials = sides.map(side => { const t = trial(side); return t.issues.length ? t.faulty : undefined; });
+    if (trials.every(f => f?.size)) return [...new Set(trials.flatMap(faulty => [...faulty!]))].join();
+    return 'then ' + trials.flatMap(faulty => ['-', ...faulty!]).join();
+  } catch (error) { return error instanceof Error ? error.name + ': ' + error.message : 'other'; }
+}
+function field(t: Trial): string {
+  try { const head = t.side; return [head, ...t.more!, 'end'].join(); } catch (error) { return String(error); }
+}
+function deep(list: number[] | null | undefined): number[] { return [0, ...list!]; }
+function caught(list: number[] | null | undefined): string { try { return deep(list).join(); } catch { return 'caught'; } }
+export function main(): string {
+  return [all(['mine']), all(['mine', 'theirs']), all([]), field(trial('n')), field(trial('o')), field(trial('mine')), caught([1]), caught(null), caught(undefined)].join(' | ');
+}
+`, ['main']));
+
 test('non-null assertions inside try that a catch clause could tell apart fail at conversion', t => rejects(t, [
   ['an entry deleted after the test', `
 export function g(): string { const m = new Map([['a', 1]]); try { if (m.has('a')) { m.delete('a'); const v = m.get('a')!; return 'v' + v; } return ''; } catch { return 'c'; } }`, /non-null assertion inside a try/u],

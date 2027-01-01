@@ -6758,6 +6758,20 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     return undefined;
   }
 
+  // The name of a variable or field an array literal spreads (`[...list.items!]`).
+  function spreadName(node) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) || ts.isSatisfiesExpression(use.parent)) use = use.parent;
+    if (!ts.isSpreadElement(use.parent) || !ts.isArrayLiteralExpression(use.parent.parent)) return undefined;
+    const nameOf = part => {
+      part = stripParens(stripAssertions(part));
+      if (ts.isIdentifier(part)) return part.text;
+      const owner = ts.isPropertyAccessExpression(part) && ts.isIdentifier(part.name) && !part.questionDotToken && nameOf(part.expression);
+      return owner ? `${owner}.${part.name.text}` : undefined;
+    };
+    return nameOf(node.expression);
+  }
+
   // The callfunc operation checks a missing dictionary handler after
   // evaluating its arguments, and a missing row before those arguments.
   function checkedHandlerRead(node, value) {
@@ -10758,6 +10772,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const has = flag => (from.isUnion() ? from.types : [from]).some(type => type.flags & flag);
         const empty = has(ts.TypeFlags.Null) && !has(ts.TypeFlags.Undefined) ? 'null' : 'undefined';
         return { type: definedOf(value.type), ir: expect(value.ir, empty) };
+      }
+      // `[...x!]` there: spreading `undefined` (or `null`) throws one that names what it spreads.
+      const spread = (definedOf(value.type) || nullishOf(value.type)) && (insideCaughtBlock(node) || caughtCalls(node)) && spreadName(node);
+      if (spread) {
+        const error = { kind: 'newerror', name: 'TypeError', message: textLiteral(`${spread} is not iterable`) };
+        const ir = { kind: 'expect', value: value.ir, error };
+        return nullishOf(value.type) ? { type: nullishOf(value.type), ir: { kind: 'expect', value: ir, error } } : { type: definedOf(value.type), ir };
       }
       if (nullishOf(value.type)) {
         if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
