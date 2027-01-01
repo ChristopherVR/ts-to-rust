@@ -1192,6 +1192,9 @@ function lowerFrom(kinds, source, program, project, options) {
   // values (see `checkCopiedBoxes`): what it reports when giving them identity does not help.
   let lowered = null;
   let held;
+  // Whether `Readonly<Record<'a' | 'b', T>>` is the dictionary `Record<'a' | 'b', T>` is, and not a
+  // record: once one is given where the other is expected.
+  let literalDicts = false;
   // A view is a handle already: its kind needs no sharing.
   const addViews = kinds => {
     for (const kind of kinds) viewKinds.add(kind);
@@ -1219,7 +1222,7 @@ function lowerFrom(kinds, source, program, project, options) {
     // others are still lowered, so that one lowering finds what all of them need.
     const needed = [];
     try {
-      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
+      const result = analyzeSharing(source, program, project, { ...options, needed, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, literalDicts, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
       // (Without the bodies that were left, what was lowered is not the program.)
       if (needed.length) throw needed[0];
@@ -1267,6 +1270,10 @@ function lowerFrom(kinds, source, program, project, options) {
       if (error === HIDDEN_FIELDS) continue;
       if (error?.joinUnions) {
         objectUnions.joined.push(error.joinUnions);
+        continue;
+      }
+      if (error?.literalDicts && !literalDicts) {
+        literalDicts = true;
         continue;
       }
       if (error?.distinct) {
@@ -1527,7 +1534,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), bufferUnions = new Set() } = {},
+function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), literalDicts = false, bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
   const confinedHandles = new Map();
@@ -2706,6 +2713,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const argument = type.aliasTypeArguments?.[0];
     if (!argument) return false;
     if (argument.aliasSymbol?.name === 'Record' && fromLibrary(argument.aliasSymbol)) {
+      if (literalDicts && type.aliasSymbol.name === 'Readonly') return false;
       const keys = argument.aliasTypeArguments?.[0];
       const literal = key => key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral);
       return Boolean(keys && (keys.isUnion() ? keys.types.every(literal) : literal(keys)));
@@ -4977,8 +4985,19 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     joinWider(value.type, target);
     widening.erase(value.type, target);
+    asLiteralDicts(value.type, target);
     held.needing([value.type, target], () => fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
       + uncheckedHint(node, definedOf(value.type) === target)));
+  }
+
+  // Starts over with `Readonly<Record<'a' | 'b', T>>` as a dictionary, where one of `from` and `to` is
+  // such a record and the other a dictionary (`Record<'a' | 'b', T>`).
+  function asLiteralDicts(from, to) {
+    const pair = [from, to].map(type => unshared(definedOf(type) ?? nullishOf(type) ?? type));
+    if (!literalDicts && pair.some(dictOf) && [...recordsByType].some(([type, record]) => record && pair.includes(record)
+        && type.aliasSymbol?.name === 'Readonly' && type.aliasTypeArguments?.[0]?.aliasSymbol?.name === 'Record' && libraryMappedRecord(type))) {
+      throw Object.assign(new Error('a literal-keyed record given as a dictionary'), { literalDicts: true });
+    }
   }
 
   function canWidenRecord(from, to, seen = new Set()) {
@@ -17789,6 +17808,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   // evaluate every argument, even when an implementation ignores trailing parameters.
   function methodRecord(value, target, node) {
     joinWider(value.type, target);
+    asLiteralDicts(value.type, target);
     if (sharedRecordOf(target) && !viewOfMethods(recordOf(target))) fail(node, `expected ${target}, got ${value.type}: the interface's fields change or its objects are compared, so a record made from the class instance would not stand for it`);
     const info = node && classAtValue(stripParens(node));
     if (!info) fail(node, `expected ${target}, got ${value.type}; pass a class instance`);

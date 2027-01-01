@@ -27,6 +27,7 @@ release workflow uses it as the GitHub release notes.
   a `WeakMap<object, V>`.
 - A `WeakMap` may hold WeakMaps whose values are changeable collections
   (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`).
+- `Record<'a' | 'b', T>` can be given where `Readonly<Record<'a' | 'b', T>>` is expected, and the other way round.
 - A tested optional field that holds an object type in a union with others (`options.template ? use(options.template) : model`)
   is read as present.
 - The module of a class that only code that never runs takes (`import type { Allocator }`) is left out with that code.
