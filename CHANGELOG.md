@@ -27,8 +27,11 @@ release workflow uses it as the GitHub release notes.
   a `WeakMap<object, V>`.
 - A `WeakMap` may hold WeakMaps whose values are changeable collections
   (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`).
+- The module of a class that only code that never runs takes (`import type { Allocator }`) is left out with that code.
 - A parameter or field given to an async call is copied where nothing in the program changes such an
   object, and shared with the caller where something does; conversion stopped there.
+- A program that loads modules with `import()` can also import modules none of its code uses: what these
+  compute as they load runs in `init()`, as in a program without `import()`.
 - A program whose arrays could be left with holes, which fails without them too, reports why it fails
   without them.
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has

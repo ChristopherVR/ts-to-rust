@@ -163,11 +163,19 @@ export function findCallerModules({ modules, order, imports, loadedLater, checke
   };
   [...modules.keys()].forEach(add);
   if (!extra.some(module => loadCode(module).length)) return [];
-  if (extra.some(loadedLater) || findLoadEffect({ modules, checker, effects, canonical, only: extra })) return undefined;
+  // (`new Map([['sha1', verifier('sha1')]])`: a function the code only makes uses nothing yet.)
+  if (extra.some(loadedLater) || findLoadEffect({ modules, checker, effects, canonical, only: extra,
+    made: madeFunctions({ checker, modules, canonical }) })) return undefined;
   const own = new Set(extra);
-  for (const code of extra.flatMap(loadCode)) {
-    for (const [declaration, kind] of effects.reach(code).references) {
-      if (!own.has(declaration.getSourceFile()) && !['copy', 'read'].includes(kind)) return undefined;
+  const made = madeFunctions({ checker, modules, canonical });
+  const walked = new Set();
+  for (let next = extra.flatMap(loadCode); next.length; next = made.called()) {
+    for (const code of next) {
+      for (const [declaration, kind] of effects.reach(code, undefined, made, walked).references) {
+        // (The locals of a function are new each time it runs.)
+        if (ts.isVariableDeclaration(declaration) && !ts.isSourceFile(declaration.parent.parent.parent)) continue;
+        if (!own.has(declaration.getSourceFile()) && !['copy', 'read'].includes(kind)) return undefined;
+      }
     }
   }
   return extra;

@@ -1816,7 +1816,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     logicalCondition: (op, read, node) => logicalCondition(op, read, node), constantOf: ir => constantOf(ir) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
-    importGroupReads, staticModules, asyncStatements, valueImports, position, runOrder, importedOrder } = discoverModules(source,
+    importGroupReads, staticModules, asyncStatements, valueImports, position, runOrder, importedOrder, laterModules } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   // The load code run by `init()` (src/load-init.mjs), or undefined when it runs at compile time.
   let load;
@@ -1837,8 +1837,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       } }) : [];
     const effects = createLoadEffects({ checker, modules, canonical });
     loadOrder = runOrder();
+    const later = laterModules();
     loadOrder.push(...findCallerModules({ modules, order: [...loadOrder, ...imported], imports, checker, canonical, effects,
-      loadedLater: module => dynamicImports.size > 0 || module.statements.some(statement => asyncStatements.has(statement)) }) ?? []);
+      loadedLater: module => later.has(module) || module.statements.some(statement => asyncStatements.has(statement)) }) ?? []);
     load = createLoadPlan({ modules, order: loadOrder, imported, imports, waiting: asyncStatements, commonjs, fail });
     if (!scriptEntry(source, checker)) {
       const left = findLoadLeftover({ modules, checker, canonical, effects });

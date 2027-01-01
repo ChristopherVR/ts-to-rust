@@ -534,6 +534,15 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     }
     return [...targets.values()];
   }
+  // The modules an import() of the program loads, those something else loads too included.
+  function laterModules() {
+    const order = [];
+    const seen = new Set();
+    for (const imported of dynamicImports.values()) {
+      for (const { target } of imported.choices ?? [imported]) evaluateInto(order, seen, target);
+    }
+    return new Set(order);
+  }
   function evaluateInto(order, seen, start) {
     (function evaluate(module) {
       if (seen.has(module)) return;
@@ -755,6 +764,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     return Boolean(statement.parent);
   }
 
+  const mentioned = new Map();
   function visit(module) {
     if (numbers.has(module)) return;
     checkModuleSyntax(module, module === source, fail, call => dynamicCalls.push(call), (module, node) => {
@@ -844,7 +854,24 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   }
 
   function importsClass(clause) {
-    return importedNames(clause).some(name => Boolean((resolved(name)?.flags ?? 0) & ts.SymbolFlags.Class));
+    return namesUsed(clause).some(name => Boolean((resolved(name)?.flags ?? 0) & ts.SymbolFlags.Class));
+  }
+
+  // The names of `import type { C }` the module mentions: one it does not (code that never runs is
+  // dropped, src/unreached-code.mjs) brings no values.
+  function namesUsed(clause) {
+    const module = clause.getSourceFile();
+    if (!mentioned.has(module)) {
+      const names = new Set();
+      const visit = node => {
+        if (ts.isImportDeclaration(node)) return;
+        if (ts.isIdentifier(node)) names.add(node.text);
+        ts.forEachChild(node, visit);
+      };
+      visit(module);
+      mentioned.set(module, names);
+    }
+    return importedNames(clause).filter(name => mentioned.get(module).has(name.text));
   }
 
   // The modules of the classes the values of an imported type hold (`type Item = Shape | undefined`,
@@ -876,7 +903,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (ts.isTypeReferenceNode(node)) follow(resolved(node.typeName), ts.isIdentifier(node.typeName) ? node.typeName : undefined);
       ts.forEachChild(node, held);
     };
-    for (const name of importedNames(clause)) follow(resolved(name));
+    for (const name of namesUsed(clause)) follow(resolved(name));
     return found.values();
   }
 
@@ -1028,7 +1055,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
   return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
-    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined, runOrder, importedOrder };
+    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined, runOrder, importedOrder, laterModules };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
