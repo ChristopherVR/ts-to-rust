@@ -640,9 +640,6 @@ pub(super) fn hoist_allows(source: &str) -> String {
     }) {
         for lint in [
             "clippy::only_used_in_recursion",
-            "clippy::ptr_arg",
-            "clippy::unnecessary_to_owned",
-            "clippy::useless_vec",
             "dead_code",
             "unused_assignments",
             // (A type that only code for another target names.)
@@ -653,14 +650,15 @@ pub(super) fn hoist_allows(source: &str) -> String {
             *counts.entry(lint.to_owned()).or_default() += 2;
         }
     }
-    // (Text was a list of numbers, of which the lint says nothing.)
-    if source
-        .lines()
-        .any(|line| line.contains("js!(") && line.contains(").to_vec()"))
-    {
-        *counts
-            .entry("clippy::unnecessary_to_owned".to_owned())
-            .or_default() += 2;
+    // (Of these forms, which a program of any size can have.)
+    for (form, lint) in [
+        ("vec![", "clippy::useless_vec"),
+        (": &Vec<", "clippy::ptr_arg"),
+        (").to_vec()", "clippy::unnecessary_to_owned"),
+    ] {
+        if source.contains(form) {
+            *counts.entry(lint.to_owned()).or_default() += 2;
+        }
     }
     let mut shared: Vec<&str> = counts
         .iter()

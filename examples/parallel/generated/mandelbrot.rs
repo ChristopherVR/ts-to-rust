@@ -9,7 +9,6 @@
     clippy::manual_div_ceil,
     clippy::manual_midpoint,
     clippy::only_used_in_recursion,
-    clippy::ptr_arg,
     clippy::unnecessary_to_owned,
     clippy::useless_vec,
     clippy::while_immutable_condition,
