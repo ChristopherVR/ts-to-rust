@@ -36072,7 +36072,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // (Names apart also once they are written in Rust's way, `itemCount` as `item_count`.)
     const taken = new Set();
     for (const field of fields) {
-      const plain = '__tsr_field_' + field.ir.replace(/^tsr_(?=[a-z])/u, '').replace(/_+/gu, '_');
+      const plain = '__tsr_field_' + (field.ir.replace(/^_*(?:tsr_)?_*|_+$/gu, '').replace(/_+/gu, '_') || 'value');
       let name = plain;
       for (let count = 2; taken.has(name.replaceAll('_', '').toLowerCase()); count++) name = `${plain}_v${count}`;
       taken.add(name.replaceAll('_', '').toLowerCase());

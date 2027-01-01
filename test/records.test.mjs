@@ -276,3 +276,13 @@ const g = (o?: O): string => { const x = o && o.a; const v = o?.a; return use(o 
 export function f(): string { return g() + g({ b: 1 }) + g({ b: 2, a: undefined }); }
 `, ['f']);
 });
+
+// Each field of an object being made is a local named after it: names that differ only in underscores or
+// in how they are cased stay apart.
+test('fields with underscores and like names are set apart', async t => {
+  await compareStrings(t, `class Box {
+  _v = 1; v = 2; __tsr_v = 3; aB = 4; a_b = 5; _ = 6; v_ = 7; a__b = 8;
+  all(): string { return [this._v, this.v, this.__tsr_v, this.aB, this.a_b, this._, this.v_, this.a__b].join(); }
+}
+export function main(): string { return new Box().all(); }`, ['main']);
+});

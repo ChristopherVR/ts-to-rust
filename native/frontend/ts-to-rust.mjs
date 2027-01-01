@@ -110670,7 +110670,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const fields2 = chain.flatMap((link) => link.fields);
     const taken = /* @__PURE__ */ new Set();
     for (const field of fields2) {
-      const plain3 = "__tsr_field_" + field.ir.replace(/^tsr_(?=[a-z])/u, "").replace(/_+/gu, "_");
+      const plain3 = "__tsr_field_" + (field.ir.replace(/^_*(?:tsr_)?_*|_+$/gu, "").replace(/_+/gu, "_") || "value");
       let name = plain3;
       for (let count = 2; taken.has(name.replaceAll("_", "").toLowerCase()); count++) name = `${plain3}_v${count}`;
       taken.add(name.replaceAll("_", "").toLowerCase());
