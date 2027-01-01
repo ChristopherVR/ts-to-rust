@@ -29,6 +29,7 @@
 // and read where it is, and any use that would hand it on fails at conversion.
 import ts from 'typescript';
 import { createBounds } from './array-bounds.mjs';
+import { elementName } from './gap-types.mjs';
 
 const K = ts.SyntaxKind;
 const LIVE_MAP = 'the map result of a shared array its callback may change';
@@ -66,7 +67,19 @@ const isIncrement = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUna
 const mentions = (ir, name) => ir === name || Boolean(ir) && typeof ir === 'object' && Object.values(ir).some(part => mentions(part, name));
 
 export function createHoles(ctx) {
-  const { checker, fail, stripParens, elementOf, definedOf, nullishOf, optionalOf, arrayOf } = ctx;
+  const { checker, stripParens, elementOf, definedOf, nullishOf, optionalOf, arrayOf } = ctx;
+  // (The error names the elements of the array: see `holeElement` in src/transpile.mjs.)
+  const fail = (node, message) => {
+    try {
+      return ctx.fail(node, message);
+    } catch (error) {
+      for (let at = node, i = 0; at && i < 4 && error.holeElement === undefined; at = at.parent, i++) {
+        const type = checker.getNonNullableType(checker.getTypeAtLocation(ts.isVariableDeclaration(at) ? at.name : at));
+        if (checker.isArrayType(type)) error.holeElement = elementName(checker, checker.getTypeArguments(type)[0]);
+      }
+      throw error;
+    }
+  };
   // Which element writes stay inside their array or at its end.
   const bounds = createBounds({ checker, isLibrary: ctx.isLibrary, sourceFiles: ctx.sourceFiles });
   // Whether an element write is shown to land inside the array or at its end; or, in a program that
@@ -77,6 +90,9 @@ export function createHoles(ctx) {
     ctx.unproven();
     return ctx.testedWrites;
   };
+  // Whether the index of a write is shown to be an array index; or is left to the same test, which
+  // the write of an array with holes makes too.
+  const indexed = access => bounds.isIndex(access) || ctx.testedWrites;
   // Per declaration: `undefined` (not holey) or { type, element, base, mutated, reason }.
   const decided = new Map();
   let tempId = 0;
@@ -369,7 +385,7 @@ export function createHoles(ctx) {
           change();
         } else if (ts.isBinaryExpression(above) && above.left === access && ts.isAssignmentOperator(above.operatorToken.kind)) {
           if (above.operatorToken.kind === K.QuestionQuestionEqualsToken && !both && !param && !storesUndefined(above.right)) {
-            if (!bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+            if (!indexed(parent)) unsupported(INDEX_NEEDED);
             change();
             continue;
           }
@@ -379,12 +395,12 @@ export function createHoles(ctx) {
           }
           if (!isStatement(above)) unsupported('supports element writes only as statements');
           if (!compound && storesUndefined(above.right)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
-          if (!fromPackage(use) && !bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+          if (!fromPackage(use) && !indexed(parent)) unsupported(INDEX_NEEDED);
           change();
         } else if (isIncrement(above)) {
           if (base !== 'f64') unsupported('can increment or decrement only number elements');
           if (!isStatement(above)) unsupported('supports element increments only as statements');
-          if (!fromPackage(use) && !bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+          if (!fromPackage(use) && !indexed(parent)) unsupported(INDEX_NEEDED);
           change();
         }
         continue;
@@ -679,11 +695,11 @@ export function createHoles(ctx) {
         }
         if (!isStatement(above)) unsupported('supports element writes only as statements');
         if (!compound && mayStoreUndefined(above.right)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
-        if (!bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+        if (!indexed(parent)) unsupported(INDEX_NEEDED);
       } else if (isIncrement(above)) {
         if (base !== 'f64') unsupported('can increment or decrement only number elements');
         if (!isStatement(above)) unsupported('supports element increments only as statements');
-        if (!bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+        if (!indexed(parent)) unsupported(INDEX_NEEDED);
       }
       return;
     }

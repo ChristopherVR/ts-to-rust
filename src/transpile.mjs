@@ -811,6 +811,22 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       return undefined;
     }
   };
+  // The program with dense arrays, which stops at a write that would leave a hole in one. Arrays that
+  // no dense one stands for (`new Array(n)` that is returned) have gaps, those of their elements alone.
+  const stopAtHoles = (source, program) => {
+    const gaps = new Set();
+    for (let written = program; ;) {
+      try {
+        return analyze(written.getSourceFile(input), written, true);
+      } catch (error) {
+        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('dense: ' + error.message + (error.holeElement ? ` [${error.holeElement}]` : ''));
+        if (!error.holeElement || gaps.has(error.holeElement)) throw error;
+        gaps.add(error.holeElement);
+        written = rewriteGapArrays(program, source, host, errorsOf, gaps);
+        if (!written) throw error;
+      }
+    }
+  };
   const convert = (source, program) => {
     claims = stops = false;
     try {
@@ -844,7 +860,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       }
       // Then the arrays stay dense, and a write that would leave a hole stops the program (see
       // docs/language/arrays.md#writes-past-the-end).
-      if (liftsIndexRefusal(error)) return analyze(source, program, true);
+      if (liftsIndexRefusal(error)) return stopAtHoles(source, program);
       if (unproven) {
         try {
           return analyze(source, program, true);

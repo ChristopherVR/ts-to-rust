@@ -19,6 +19,10 @@ export const stop = (node, reason) => {
   throw new GapProblem(at + reason + (node?.getText ? ` (${node.getText().slice(0, 80)})` : ''));
 };
 
+// The name of the element type of an array, whether it admits `undefined` or not.
+export const elementName = (checker, type) => parts(type).filter(part => !(part.flags & (F.Undefined | F.Void)))
+  .map(part => checker.typeToString(part, undefined, ts.TypeFormatFlags.NoTruncation)).sort().join(' | ');
+
 export const strip = node => {
   while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
   return node;

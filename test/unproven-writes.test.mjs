@@ -61,3 +61,35 @@ export function negative(): string { return board(-1); }
     assert.match(stopped.stderr, /panicked/u);
   }
 });
+
+// (`new Array(n)` has holes: a write at any array index is exact, and another stops the program.)
+test('a write of an array with holes at an index that is none stops the program', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `
+interface Board { cells: number[] }
+function put(b: Board, i: number, v: number): void { b.cells[i] = v; }
+let made = 0;
+const next = (): number => ++made;
+function first({ cells: [a, b = next()] }: Board): number { return a! * 10 + b; }
+function sums(at: number): string {
+  const b: Board = { cells: [1] }; put(b, 1, 5);
+  const out: number[] = new Array(2);
+  for (const i of [at, 0]) out[i] = 7;
+  let seen = ''; out.forEach((v, i) => { seen += i + ':' + v + ' '; });
+  return seen + out.length + first(b);
+}
+export function inside(): string { return sums(1); }
+export function past(): string { return sums(4); }
+export function negative(): string { return sums(-1); }
+export function fraction(): string { return sums(0.5); }
+`);
+  const result = space.compile();
+  assert.equal(result.status, 0, result.stderr);
+  const run = name => runRust(space.read('generated.rs'), dependencies(space), [name], space.directory);
+  for (const [name, expected] of [['inside', '0:7 1:7 215'], ['past', '0:7 4:7 515']]) assert.match(run(name).stdout, new RegExp(expected, 'u'));
+  for (const name of ['negative', 'fraction']) {
+    const stopped = run(name);
+    assert.notEqual(stopped.status, 0);
+    assert.match(stopped.stderr, /panicked/u);
+  }
+});

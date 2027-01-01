@@ -33,6 +33,9 @@ release workflow uses it as the GitHub release notes.
   through a property (`Paragraph['runs']`), and a callback may take the array it goes through.
   What new arrays and objects read from a gap (`rows.map((_, i) => ({ note: notes[i] }))`) is stored
   as `undefined` where their type has no gaps.
+- A program that cannot hold gaps in every array it writes at any index is no longer refused for one
+  `new Array(n)`: that array and the others of its element type have gaps, and the rest stay dense
+  and stop the program at a write that would leave one, as documented.
 - Modules of an import cycle that only an `import()` loads may use constants, as they load, of modules
   Node.js has run before them; every such use was refused.
 - A tsconfig `paths` alias can give the source of a private import (`#rates`) whose target in the

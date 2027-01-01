@@ -33,7 +33,7 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 import { declareGapOperation, GAP_OPERATIONS } from './gap-extras.mjs';
 import { GENERIC, kindHelpers } from './gap-helpers.mjs';
 import { LITERAL_CLASS } from './literal-properties.mjs';
-import { createTypes, createWidener, GAP, GapProblem, hasGap, outermost, parts, stop, strip } from './gap-types.mjs';
+import { createTypes, createWidener, elementName, GAP, GapProblem, hasGap, outermost, parts, stop, strip } from './gap-types.mjs';
 
 const K = ts.SyntaxKind;
 const F = ts.TypeFlags;
@@ -57,13 +57,14 @@ const KEEPING = new Set(['slice', 'map', 'filter', 'splice', 'concat', 'sort', '
 const LISTS = new Map([['keys', 'Keys'], ['values', 'Values'], ['entries', 'Entries'], ['hasOwn', 'Has']]);
 const FINDS = new Set(['find', 'findIndex', 'findLast', 'findLastIndex']);
 
-// The program written with arrays that may have gaps, or undefined where it cannot be.
-export function rewriteGapArrays(program, entry, host, errorsOf) {
+// The program written with arrays that may have gaps, or undefined where it cannot be. With `only`, a
+// set of element types (see `elementName`), a write gives no other array gaps.
+export function rewriteGapArrays(program, entry, host, errorsOf, only) {
   // What the last attempt learned about each element type: see `kindOf`.
   const flags = new Map();
   for (let attempt = 0; attempt < 16; attempt++) {
     try {
-      const result = rewrite(program, entry, host, errorsOf, flags);
+      const result = rewrite(program, entry, host, errorsOf, flags, only);
       if (result !== RESTART) return result;
     } catch (error) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('gaps: ' + (error instanceof GapProblem ? error.message : error.stack));
@@ -77,7 +78,7 @@ const RESTART = Symbol('restart');
 // The kind of the arrays whose elements have a type parameter's type.
 const GENERIC_KIND = 'generic';
 
-function rewrite(program, entry, host, errorsOf, flags) {
+function rewrite(program, entry, host, errorsOf, flags, only) {
   let current = program;
   const evaluated = new Map(evaluatedTextsOf(program) ?? []);
   const kinds = new Map();
@@ -86,7 +87,7 @@ function rewrite(program, entry, host, errorsOf, flags) {
   const step = pass => {
     const checker = current.getTypeChecker();
     const files = [...projectModules(current, checker, current.getSourceFile(entry.fileName))];
-    const round = createRound({ program: current, checker, files, entry, kinds, flags, present });
+    const round = createRound({ program: current, checker, files, entry, kinds, flags, present, only });
     const edits = round[pass]();
     // (An array of any kind may be passed to generic code.)
     const all = kinds.has(GENERIC_KIND) ? [...kinds.values()] : undefined;
@@ -129,7 +130,7 @@ function rewrite(program, entry, host, errorsOf, flags) {
   }
 }
 
-function createRound({ program, checker, files, entry, kinds, flags, present }) {
+function createRound({ program, checker, files, entry, kinds, flags, present, only }) {
   const isLibrary = file => program.isSourceFileDefaultLibrary(file);
   const outside = file => isLibrary(file) || file.isDeclarationFile;
   const types = createTypes(checker, isLibrary);
@@ -299,14 +300,14 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   // `undefined`, and an `undefined` the program puts in one is a stored element (`stores`).
   function admitted() {
     const own = type => parts(type).filter(part => !(part.flags & (F.Undefined | F.Void)));
-    const name = type => own(type).map(part => checker.typeToString(part, undefined, ts.TypeFormatFlags.NoTruncation)).sort().join(' | ');
+    const name = type => elementName(checker, type);
     const admits = type => parts(type).some(part => part.flags & F.Undefined) && !parts(type).some(part => part.flags & (F.Any | F.Unknown | F.Void)) && own(type).length > 0;
     const written = new Set();
     visitAll(node => {
       const target = writtenElement(node);
       if (!target || bounds.within(target) || bounds.selfAsserted(target) || !(typeAt(target.argumentExpression).flags & F.NumberLike)) return;
       const element = types.members(typeAt(target.expression)).map(types.elementOf).find(Boolean);
-      if (element && admits(element)) written.add(name(element));
+      if (element && admits(element) && chosen(element)) written.add(name(element));
     });
     if (!written.size) return edits;
     for (const file of files) {
@@ -327,6 +328,8 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     }
     return finish();
   }
+  // Whether a write may give arrays of these elements gaps.
+  const chosen = element => !only || only.has(elementName(checker, element));
   // Whether a value may be undefined, or a gap.
   const mayMiss = type => parts(type).some(part => part.flags & (F.Undefined | F.Void));
 
@@ -351,7 +354,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   // Whether an expression is an array whose elements are never undefined.
   function defined(array) {
     const element = types.members(typeAt(array)).map(types.elementOf).find(Boolean);
-    return Boolean(element) && !parts(element).some(part => part.flags & (F.Any | F.Unknown | F.Undefined | F.Void));
+    return Boolean(element) && !parts(element).some(part => part.flags & (F.Any | F.Unknown | F.Undefined | F.Void)) && chosen(element);
   }
   // The element access a node writes: `a[i] = v`, `a[i]!++`, `a[i]` in `[a[i], a[j]] = ...`.
   function writtenElement(node) {

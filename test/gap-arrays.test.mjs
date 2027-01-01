@@ -949,3 +949,34 @@ export function main(): string {
   return JSON.stringify(kept) + n;
 }
 `, ['main']));
+
+// (The promise keeps the program from giving all its arrays gaps: those of cells alone have them.)
+test('only the arrays that need gaps have them where the program cannot hold gaps in others', t => compareAwaited(t, `
+interface Cell { id: number; col: number; span: number }
+interface Box { label: string; cells: Cell[]; cover: (Cell | undefined)[][] }
+// (A promise of an array keeps the program from giving its arrays gaps: they stay dense.)
+interface Held { items: number[] }
+function put(held: Held, at: number, item: number): void { held.items[at] = item; }
+const later = (held: Held): Promise<number[]> => Promise.resolve(held.items);
+function grid(cells: Cell[][], columns: number): Box {
+  const cover = cells.map((row) => {
+    const line: (Cell | undefined)[] = new Array(columns);
+    for (const entry of row) for (let k = 0; k < entry.span; k++) line[entry.col + k] = entry;
+    return line;
+  });
+  return { label: 'g' + columns, cells: cells.flat(), cover };
+}
+function sums(steps: readonly { at: number; by: number }[], n: number): string {
+  const out: number[] = new Array(n);
+  for (const { at, by } of steps) out[at] = by;
+  let seen = ''; out.forEach((v, i) => { seen += i + ':' + v + ' '; });
+  return seen + out.length;
+}
+const shown = (b: Box): string => b.cover.map((line) => line.map((c) => c ? c.id : '-').join('')).join('/') + b.cover.map((l) => l.length).join();
+export async function main(): Promise<string> {
+  const b = grid([[{ id: 1, col: 1, span: 2 }], [{ id: 2, col: 0, span: 1 }, { id: 3, col: 3, span: 2 }]], 4);
+  const held: Held = { items: [1, 2] }; put(held, 2, 3);
+  return [shown(b), sums([{ at: 2, by: 5 }, { at: 0, by: 1 }], 4), sums([{ at: 6, by: 5 }], 3), (await later(held)).join()].join(' | ');
+}
+
+`, ['main']));

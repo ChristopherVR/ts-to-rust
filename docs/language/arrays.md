@@ -220,6 +220,8 @@ The whole program must use such arrays in ways that stay exact. Its arrays stay 
 - uses `a[i] &&= v`, or a compound write whose array or index runs code, as a value;
 - without `noUncheckedIndexedAccess`, uses an element that may be a gap where a value is needed (check it, or use `??` or `!`).
 
+In such a program, `new Array(n)` that no dense array can stand for (a local that is returned or stored, for example) still has gaps, with every other array of its element type; the rest stay dense. A write at an index that is not an array index stops the program in both.
+
 Prove the index, copy with `Array.from({ length: n }, (_, i) => a[i] ?? 0)`, or fill the array first (`while (a.length <= i) a.push(0)`) to keep such an array dense.
 
 ## Arrays in fields and closures
