@@ -777,7 +777,58 @@ export function checked(m: typeof lib): string { if (m.count > 3) throw new Erro
   [(p, ns) => p.checked(ns.Other), 'generated::checked(Namespace::Other).map_or_else(|error| format!("throws {error}"), text)'],
 ]));
 
+// A module given where an object of some of its exports is expected is an object of those.
+const PARTS = `import type { Layout, Shape } from './types.js';
+export const SIZE = 7;
+let calls = 0;
+export function adapt(size: number, note: (text: string) => void = () => {}): number { calls++; note('n' + size); return size * 10 + calls; }
+export function measure(shape: Shape): string { return shape.name + shape.sides.length; }
+export function other(): number { return calls; }
+export const held: Layout | undefined = undefined;
+`;
+const PARTS_TYPES = `export interface Shape { name: string; sides: number[] }
+export interface Layout { adapt: (size: number, note?: (text: string) => void) => number; SIZE: number; missing?: () => void }
+export type Picked = Pick<typeof import('./parts.js'), 'adapt' | 'measure'>;
+export type One = Pick<typeof import('./parts.js'), 'measure'>;
+`;
+test('a module given where an object of some of its exports is expected', t => compareModules(t, {
+  'parts.ts': PARTS, 'types.ts': PARTS_TYPES,
+  'entry.ts': `import * as parts from './parts.js';
+import * as lib from './lib.js';
+import type { Layout, One, Picked } from './types.js';
+const noted: string[] = [];
+class Checker {
+  constructor(private readonly layout: Picked, private readonly one?: One) {}
+  run(): string { return this.layout.adapt(1) + this.layout.measure({ name: 'sq', sides: [1, 2] }) + (this.one?.measure({ name: 'o', sides: [] }) ?? '-'); }
+}
+function total(layout: Layout, note: (text: string) => void): string {
+  layout.missing?.();
+  return layout.adapt(2, note) + ':' + layout.adapt(layout.SIZE) + ('missing' in layout) + ('SIZE' in layout) + Object.hasOwn(layout, 'SIZE') + typeof layout;
+}
+export async function awaited(): Promise<string> {
+  const start = parts.other();
+  const text = new Checker(await import('./parts.js')).run() + new Checker(await import('./parts.js'), await import('./parts.js')).run();
+  return text.length + ' ' + (parts.other() - start);
+}
+export async function passed(): Promise<string> {
+  const start = parts.other();
+  const loaded = await import('./parts.js');
+  const all: Layout[] = [loaded, parts, { adapt: size => size, SIZE: 1 }];
+  const text = all.map(layout => total(layout, note => { noted.push(note); })).join(' ');
+  return text.length + noted.join() + (parts.other() - start);
+}
+function show(m: { label: string }): string { return m.label; }
+function swap(m: { label: string }): string { const old = m.label; m = { label: 'new' }; return old + m.label; }
+export function listed(): string { const objs: { label: string }[] = [lib, { label: 'x' }]; return objs.map(item => item.label).join(); }
+export function structural(): string { const g = [show][0]!; return show(lib) + show({ label: 'x' }) + g(lib) + swap(lib); }
+`, 'lib.ts': LIB,
+}, ['awaited', 'passed', 'listed', 'structural']));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
+  const given = (fields, body) => ({ ...lib, 'entry.ts': `import * as lib from './lib.js';
+interface M { ${fields} }
+class Held { constructor(readonly m: M) {} }
+export function main(): string { const { m } = new Held(lib); ${body} }` });
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
     'entry.ts': "import { A0 } from './a.js';\nexport function main(): string { return String(A0); }\n",
@@ -785,23 +836,18 @@ test('namespace values and cycles that cannot be compiled exactly fail at conver
     'b.ts': `import { A0, helper, ABase } from './a.js';\nexport const B = 1;\n${line}\n`,
   });
   return rejectsModules(t, [
-    ['a namespace and a plain object for one parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function f(m: { label: string }): string { return m.label; }
-export function main(): string { return f(lib) + f({ label: 'x' }); }` }, /this parameter takes a module namespace at another call/u],
-    ['an exported entry function taking a namespace for a structural parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function f(m: { label: string }): string { return m.label; }
-export function main(): string { return f(lib); }` }, /an entry-point function cannot take a module namespace for a structural parameter type/u],
+    ['the keys of a module given as an object', given('label: string', 'return Object.keys(m).join();'), /needs the property order of M objects/u],
+    ['a module given as an object written as JSON', given('label: string', 'return JSON.stringify(m);'), /needs the property order of M objects/u],
+    ['a key the type of a module given as an object lacks', given('label: string', "return String('title' in m);"), /may be a module given where a M is expected/u],
+    ['an own key the type of a module given as an object lacks', given('label: string', "return String(Object.hasOwn(m, 'title'));"), /may be a module given where a M is expected/u],
+    ['the tag of a module given as an object', given('label: string', 'return Object.prototype.toString.call(m);'), /may be a module given where a M is expected/u],
+    ['modules given as objects and compared', given('label: string', 'return String(m === new Held(lib).m);'), /its objects are compared/u],
+    ['a module given as an object of an export that changes', given('count: number', 'return String(m.count);'), /count is no function or constant of the module/u],
     ['an exported async function returning a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export async function get(): Promise<typeof lib> { return lib; }` }, /an exported async function cannot take or return a module namespace/u],
     ['an exported function taking an array of namespaces', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function count(all: readonly (typeof lib)[]): number { return all.length; }
 export function main(): string { return String(count([lib])); }` }, /an entry-point function parameter can hold a module namespace only as a namespace type or an optional one/u],
-    ['a namespace function used as a value with a structural parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function f(m: { label: string }): string { return m.label; }
-export function main(): string { const g = [f][0]!; return f(lib) + g(lib); }` }, /must be called directly, not used as a value/u],
-    ['a reassigned structural namespace parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function f(m: { label: string }): string { m = lib; return m.label; }
-export function main(): string { return f(lib); }` }, /cannot be reassigned/u],
     ['an entry function returning a record holding a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return lib.label; }
 export function get(): { m: typeof lib } { return { m: lib }; }` }, /an entry-point function can return a module namespace only as a namespace type/u],
@@ -828,8 +874,6 @@ export function main(): string {
   const x: typeof lib = { label: 'x', count: 0, bump(): void {}, default: (n: number): number => n, title: 't' };
   return x.label + all.length;
 }` }, /expected module, got record/u],
-    ['a namespace where a plain object is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { const objs: { label: string }[] = [lib, { label: 'x' }]; return objs[0]!.label; }` }, /got module/u],
     ['Object.values of a namespace with functions of several signatures and other values', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace needs exports of a supported common type/u],
     ['Object.values of a namespace with a class export', { 'shapes.ts': 'export class Box {}\nexport const n: number = 1;\n', 'entry.ts': `import * as shapes from './shapes.js';

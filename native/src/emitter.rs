@@ -1773,35 +1773,37 @@ impl<'m> Emitter<'m> {
                         if let Some(default) = &parameter.default {
                             // `f: F = g`: callers pass `Option<&mut dyn FnMut>`; `None` takes the
                             // default, a closure or module function owned by this call.
-                            if fallible {
-                                return invalid(
-                                    "a function parameter with a default cannot take throwing functions",
-                                );
-                            }
                             let value = match default {
                                 Expr::Closure { body, .. } => {
                                     let captures = crate::effects::used_names(body)
                                         .into_iter()
                                         .any(|name| scope.get(name).is_some());
-                                    if captures || crate::effects::body_fails(body, &self.fallible)
+                                    if captures
+                                        || !fallible
+                                            && crate::effects::body_fails(body, &self.fallible)
                                     {
                                         return invalid(
                                             "a default function value cannot capture parameters or throw",
                                         );
                                     }
-                                    self.closure(default, parameter.ty, false, &scope)?
+                                    self.closure(default, parameter.ty, fallible, &scope)?
                                 }
-                                Expr::FnRef { name } if !self.fallible.contains(name.as_str()) => {
+                                Expr::FnRef { name }
+                                    if fallible || !self.fallible.contains(name.as_str()) =>
+                                {
                                     if self.function_reference_type(name)? != parameter.ty {
                                         return invalid(
                                             "default function type differs from the parameter",
                                         );
                                     }
-                                    format!(
-                                        "{} as fn{}",
-                                        self.emitted_globals[name.as_str()],
-                                        self.callable(parameter.ty)?
-                                    )
+                                    let emitted = &self.emitted_globals[name.as_str()];
+                                    if !fallible {
+                                        format!("{emitted} as fn{}", self.callable(parameter.ty)?)
+                                    } else if self.fallible.contains(name.as_str()) {
+                                        emitted.clone()
+                                    } else {
+                                        self.failing_wrapper(emitted, parameter.ty, &scope)?
+                                    }
                                 }
                                 _ => {
                                     return invalid(
@@ -1813,16 +1815,16 @@ impl<'m> Emitter<'m> {
                                 emitted.to_owned(),
                                 FunctionLocal {
                                     kind: FunctionKind::Parameter,
-                                    fallible: false,
+                                    fallible,
                                 },
                             );
-                            let ty = self.function_parameter_type(parameter.ty, false)?;
+                            let ty = self.function_parameter_type(parameter.ty, fallible)?;
                             let Some(external) = Scalar::optional(parameter.ty) else {
                                 return invalid(
                                     "a function parameter default needs an optional type",
                                 );
                             };
-                            let external = self.function_parameter_type(external, false)?;
+                            let external = self.function_parameter_type(external, fallible)?;
                             if used.contains(parameter.name.as_str()) {
                                 defaults
                                     .push(format!("let mut __tsr_default_{emitted} = {value};"));

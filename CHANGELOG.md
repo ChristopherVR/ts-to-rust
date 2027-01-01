@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- A module can be given where an object of some of its exports is expected: `new Checker(await import('./layout.js'))` of an
+  interface or of `Pick<typeof import('./layout.js'), 'adapt'>`.
+- A parameter that defaults to a function (`note: (text: string) => void = () => {}`) takes functions that throw.
+- `'key' in value` and `Object.hasOwn(value, 'key')` of a class instance given as an interface gave a wrong answer for members
+  the interface lacks, and `Object.hasOwn` also for methods. They are refused now.
 - JavaScript packages: members the package's declarations leave out can be read and called through a
   cast (`(entry as unknown as { _data?: { size?: number } })._data?.size`), and a method of one object
   can be replaced: later calls on that object, also those inside the package, run the replacement.

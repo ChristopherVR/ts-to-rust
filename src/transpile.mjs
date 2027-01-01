@@ -2907,6 +2907,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const field = symbol && template(symbol);
     return field && (definedOf(field) ?? field);
   }
+  // (`Pick<Scheduler, 'flush'>` of an interface is a record of its members, methods included, and
+  // `Pick<typeof import('./layout.js'), 'adapt'>` one of a module's.)
+  function isFunctionTable(type, properties) {
+    return Boolean(ts.getObjectFlags(type) & ts.ObjectFlags.Mapped) && !properties.every(property => property.declarations?.some(decl =>
+      ts.isMethodSignature(decl) || ts.isPropertySignature(decl) || ts.isFunctionDeclaration(decl)
+        || ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent)));
+  }
   function buildRecord(type, pending, properties, index) {
     const fields = [];
     const indexValue = index && ownedType(index.type);
@@ -2914,9 +2921,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (index) shareSymbolCollection(indexValue, index.declaration ?? properties[0].declarations?.[0] ?? source);
     // A mapped type of function values (`Record<'a' | 'b', F>`) is a table of `fn` pointers (a
     // dictionary), not a record.
-    // (`Pick<Scheduler, 'flush'>` of an interface is a record of its members, methods included.)
-    const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped
-      && !properties.every(property => property.declarations?.some(decl => ts.isMethodSignature(decl) || ts.isPropertySignature(decl)));
+    const tableOfFunctions = isFunctionTable(type, properties);
     const template = bytesTemplate(type);
     const known = recordList.length;
     for (const property of properties) {
@@ -4787,6 +4792,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const made = { kind: 'objnew', class: sharing.name, fields: [value.ir] };
       return definedOf(target) ? { kind: 'some', value: made } : made;
     }
+    if (value.type === 'module' && recordOf(target)) return namespaceRecord(value, target, node);
+    if (value.type === 'module' && recordOf(definedOf(target))) return { kind: 'some', value: namespaceRecord(value, definedOf(target), node) };
     if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
     if (classOf(value.type) && recordOf(definedOf(target))) return { kind: 'some', value: methodRecord(value, definedOf(target), node) };
     const adopted = promises.coerce(value, target, node);
@@ -6636,7 +6643,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const method = property.flags & ts.SymbolFlags.Method;
       let lowered = ownedType(field);
       // A function-valued field or method member holds an owned function value.
-      if (lowered && !(ts.getObjectFlags(defined) & ts.ObjectFlags.Mapped)) lowered = toFunc(lowered);
+      if (lowered && !isFunctionTable(defined, checker.getPropertiesOfType(defined))) lowered = toFunc(lowered);
       if (!lowered && describedAlready(field)) continue;
       if (!lowered || lowered === 'bytes' || lowered === 'dataview' || hasFn(lowered)) {
         return `${name} (${method ? 'method' : 'field'} ${property.name}: ${unsupportedType(field, depth + 1)})`;
@@ -15153,6 +15160,28 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       : expression(identity.valueDeclaration.name, locals).ir;
   }
 
+  // Tests of what an object has (`key in object`, `Object.hasOwn`, its tag), by the record it is. An object
+  // made of a class instance or of a module where a type of fewer members is expected (`methodRecord`,
+  // `namespaceRecord`) has only those: a test that would tell is refused.
+  const wholeObjectTests = [];
+  function checkOwnTests() {
+    for (const { node, name, exact } of wholeObjectTests) {
+      const seen = new Set();
+      (function gather(name) {
+        if (seen.has(name)) return;
+        seen.add(name);
+        const facts = recordOrders.get(name);
+        const made = facts?.remade?.find(made => !exact(made));
+        if (made) {
+          const file = made.node.getSourceFile();
+          fail(node, `this depends on all members of the object, which may be ${made.of} given where a ${name} is expected `
+            + `(see ${file.fileName}:${file.getLineAndCharacterOfPosition(made.node.getStart()).line + 1}), and only the members of ${name} are kept`);
+        }
+        facts?.includes.forEach(gather);
+      })(name);
+    }
+  }
+
   function recordHasOwn(node, object, key, locals, inherited = false) {
     const name = '__tsr_own' + chainCount++;
     const keyName = name + '_key';
@@ -15163,6 +15192,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const fields = recordFields(object.type).filter(field => symbolNames.has(field.name) === symbol);
     if (key.ir.kind !== 'textliteral') observeRecord(object.type);
     else observeRecord(object.type, String.fromCharCode(...key.ir.units));
+    const named = key.ir.kind === 'textliteral' && Boolean(recordProperty(source, String.fromCharCode(...key.ir.units)));
+    wholeObjectTests.push({ node, name: recordOf(object.type), exact: made => named && (inherited || made.own) });
     const matchesKey = field => ({ kind: 'binary', op: '===', left: { kind: 'variable', name: keyName },
       right: recordKeyIr(field, locals) });
     const tests = fields.map(field => {
@@ -18055,8 +18086,55 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       return { kind: 'func', type: field.type, value: { kind: 'closure', type: fnFromFunc(field.type), params, body } };
     });
     orderFacts(recordOf(target)).unknown ??= node;
+    const tagged = !!(info.members.get('@@toStringTag') ?? inheritedMember(info, '@@toStringTag'));
+    (orderFacts(recordOf(target)).remade ??= []).push({ node, of: 'an instance of ' + info.tsName, tagged });
     remadeFunction = true;
     return recordLiteral(target, fields, key => recordFields(target).find(field => field.name === key)?.hidden ? FALSE : TRUE);
+  }
+
+  // A module's namespace where an object of some of its exports is expected (`new Checker(await
+  // import('./layout.js'))` of a `Pick<typeof import('./layout.js'), 'adapt'>`): a record of those. Its
+  // keys are not the namespace's, so code that lists them is refused.
+  function namespaceRecord(value, target, node) {
+    const held = node && stripAssertions(ts.isPropertyAssignment(node) ? node.initializer : ts.isShorthandPropertyAssignment(node) ? node.name : node);
+    if (!held || !ts.isExpression(held)) fail(node, `expected ${target}, got a module namespace`);
+    if (sharedRecordOf(target) && !viewOfMethods(recordOf(target))) {
+      fail(node, `expected ${target}, got a module namespace: the type's fields change or its objects are compared, which an object made of the module's exports would not share`);
+    }
+    const awaited = ts.isAwaitExpression(held) && stripParens(held.expression);
+    const call = awaited && dynamicImports.has(awaited) ? awaited : awaitedImport(held);
+    const named = call ? dynamicImports.get(call) : namespaceOf(held);
+    // (A namespace held as a value is the one module that fits its type, where there is one.)
+    const module = named?.choices ? named.choices.length === 1 && named.choices[0].symbol
+      : call ? !named.commonJs && checker.getSymbolAtLocation(call.arguments[0]) : named;
+    if (!module || commonJsNamespace(module)) {
+      fail(node, 'a module chosen at run time, or a CommonJS one, cannot be given where an object of some of its exports is expected; write the object ({ name: ns.name })');
+    }
+    const exported = new Map(checker.getExportsOfModule(module).map(item => [item.name, item]));
+    const fields = recordFields(target).map(field => {
+      const entry = !field.hidden && exported.get(field.name);
+      if (!entry) {
+        if (!field.hidden && !definedOf(field.type)) fail(node, `the module does not export ${field.name}`);
+        notePresence(presenceKey(target, field.name), { facts: ['missing'], edges: [] });
+        return { kind: 'undefined', type: field.type };
+      }
+      const symbol = canonical(entry);
+      const fn = funcs.get(symbol);
+      if (fn) return coerce(functionReference(fn, held), field.type, node);
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.Const)) {
+        fail(node, `${field.name} is no function or constant of the module, so an object of the module's exports cannot hold it; write the object ({ name: ns.name })`);
+      }
+      const read = namespaceExportRead(entry, held);
+      if (!read.ir) fail(node, `${field.name} of the module cannot be read as a value here`);
+      if (isCollection(read.type)) failShared(node, read.type, `${field.name} is shared by the module and the object it is passed as`);
+      return coerce(read, field.type, node);
+    });
+    orderFacts(recordOf(target)).unknown ??= node;
+    (orderFacts(recordOf(target)).remade ??= []).push({ node, of: 'a module', own: true, tagged: true });
+    remadeFunction = true;
+    return constantAfter(recordLiteral(target, fields, key => recordFields(target).some(field => field.name === key
+      && (field.hidden || !exported.has(key))) ? FALSE : TRUE), value.ir);
   }
 
   // Reads a local: through its cell when closures share it.
@@ -23655,6 +23733,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           test: { kind: 'union', op: 'is', value: ir, type: member }, yes: tag(member), no: rest }), tag(members.at(-1)));
       }
       if (classOf(type) || recordOf(type)) {
+        if (recordOf(type)) wholeObjectTests.push({ node, name: recordOf(type), exact: made => !made.tagged });
         const result = objectPrimitive({ type, ir }, arg, 'tag');
         if (result) return result.ir;
         // An instance in a union, of a class without a tag of its own.
@@ -37681,6 +37760,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   widening.finish();
   decideSpreads();
   decideRecordOrders();
+  checkOwnTests();
   decideBoxedFields();
   decideInspectFields();
   finalizePresence();

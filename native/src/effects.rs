@@ -1678,6 +1678,21 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                     .filter_map(|param| param.default.as_ref())
                     .map(|default| (None, Some(default), None)),
             );
+            // (A function it defaults to is one it is given.)
+            let given = declared.iter().enumerate().filter_map(|(index, param)| {
+                let default = param.default.as_ref()?;
+                matches!(default, Expr::Closure { .. } | Expr::FnRef { .. })
+                    .then_some((name, index, default))
+            });
+            nodes.push(Node {
+                owner: name,
+                closure: None,
+                block: None,
+                fatal: false,
+                calls: Vec::new(),
+                invoked: Vec::new(),
+                passed: given.collect(),
+            });
         }
         while let Some((closure, expr, body)) = pending.pop() {
             let mut effects = Effects {

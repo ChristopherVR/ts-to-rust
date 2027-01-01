@@ -85,3 +85,41 @@ export function labels(): string {
 test('defaults of parameters that may be null', async t => {
   await compareStrings(t, NULLABLE, ['lists', 'labels']);
 });
+
+// A function that may throw, given for a parameter with a default or its default.
+test('parameters that default to a function take functions that throw', t => compareStrings(t, `
+type Each = (text: string) => number;
+const plain = (text: string): number => text.length;
+function failing(text: string): number { if (text === 'bad') throw new RangeError('no ' + text); return 1; }
+function a(text: string, each: Each = item => item.length * 2): number { return each(text) + each('ab'); }
+function b(text: string, each: Each = plain): number { return each(text); }
+function c(text: string, each: Each = failing): number { return each(text); }
+function d(text: string, each: Each = item => { if (item === 'bad') throw new Error('d'); return 5; }): number { return each(text); }
+const attempt = (run: () => number): string => { try { return String(run()); } catch (error) { return String(error); } };
+const thrower: Each = text => { throw new TypeError(text); };
+interface Layout { adapt: (size: number, note?: (text: string) => void) => number }
+function adapt(size: number, note: (text: string) => void = () => {}): number { note('n' + size); return size * 10; }
+export function held(): string {
+  const noted: string[] = [];
+  const all: Layout[] = [{ adapt }, { adapt: size => size }];
+  return all.map(layout => layout.adapt(2, text => { noted.push(text); })).join() + noted.join();
+}
+export function run(): string {
+  return attempt(() => a('xyz')) + '|' + attempt(() => a('xyz', thrower)) + '|' + attempt(() => a('q', failing)) + '|' + attempt(() => b('four'))
+    + '|' + attempt(() => b('bad', failing)) + '|' + attempt(() => b('x', undefined)) + '|' + attempt(() => c('ok')) + '|' + attempt(() => c('bad'))
+    + '|' + attempt(() => c('bad', plain)) + '|' + attempt(() => d('bad')) + '|' + attempt(() => d('fine')) + '|' + attempt(() => d('t', thrower));
+}
+`, ['run', 'held']));
+
+// An object made of an instance where an interface is expected has the interface's members alone.
+const MADE = `class Key { label = 'l'; constructor(readonly title: string) {} say(): string { return this.label + this.title; } }
+interface Says { say: () => string; more?: string }
+class Held { constructor(readonly m: Says) {} }
+`;
+test('tests of the members of an instance given as an interface', async t => {
+  await compareStrings(t, MADE + "export function run(): string { const { m } = new Held(new Key('t')); return m.say() + ('say' in m) + ('more' in m); }\n", ['run']);
+  await rejects(t, [
+    ['a member the interface lacks', MADE + "export function run(): string { const { m } = new Held(new Key('t')); return String('title' in m); }", /may be an instance of Key given where a Says is expected/u],
+    ['an own member', MADE + "export function run(): string { const { m } = new Held(new Key('t')); return String(Object.hasOwn(m, 'say')); }", /may be an instance of Key given where a Says is expected/u],
+  ]);
+});

@@ -52613,21 +52613,14 @@ function findNamespaceParameters({ checker, modules, source, namespaceImports, d
   }
   const entryExports = new Set(checker.getExportsOfModule(checker.getSymbolAtLocation(source) ?? source.symbol).map((symbol) => canonical(symbol)));
   const owners = new Set([...parameters.keys()].map((parameter) => parameter.parent));
-  const typedAsNamespace = (fn) => fn.parameters.filter((parameter) => parameters.has(parameter)).every((parameter) => {
-    const type = checker.getTypeAtLocation(parameter);
-    return type.flags & typescript_default.TypeFlags.TypeParameter || namespaceTypeModules(checker, modules, type);
-  });
   const runtime = /* @__PURE__ */ new Set();
-  const refuse = (fn, node, message) => {
-    if (!typedAsNamespace(fn)) fail3(node, message);
-    runtime.add(fn);
-  };
+  const refuse = (fn) => runtime.add(fn);
   for (const fn of owners) {
     const symbol = checker.getSymbolAtLocation(fn.name);
-    if (fn.typeParameters?.length) refuse(fn, fn, "a generic function cannot take a module namespace; give the parameter a concrete type");
+    if (fn.typeParameters?.length) refuse(fn);
     if (symbol.declarations.length !== 1) fail3(fn, "an overloaded function cannot take a module namespace");
     if (entryExports.has(symbol)) {
-      refuse(fn, fn, "an entry-point function cannot take a module namespace for a structural parameter type: type it as a namespace (typeof lib), so Rust callers can pass one");
+      refuse(fn);
     }
     for (const module of modules.keys()) {
       (function scan(node) {
@@ -52636,7 +52629,7 @@ function findNamespaceParameters({ checker, modules, source, namespaceImports, d
           while (typescript_default.isParenthesizedExpression(use.parent)) use = use.parent;
           const named2 = typescript_default.isImportSpecifier(node.parent) || typescript_default.isExportSpecifier(node.parent);
           if (!named2 && !(typescript_default.isCallExpression(use.parent) && use.parent.expression === use)) {
-            refuse(fn, node, "a function that takes a module namespace must be called directly, not used as a value");
+            refuse(fn);
           }
         }
         typescript_default.forEachChild(node, scan);
@@ -52645,14 +52638,14 @@ function findNamespaceParameters({ checker, modules, source, namespaceImports, d
   }
   for (const parameter of parameters.keys()) {
     if (!typescript_default.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken || parameter.questionToken) {
-      refuse(parameter.parent, parameter, "a parameter that takes a module namespace must be a plain required name");
+      refuse(parameter.parent);
     }
     const symbol = checker.getSymbolAtLocation(parameter.name);
     (function scan(node) {
       if (typescript_default.isIdentifier(node) && node !== parameter.name && checker.getSymbolAtLocation(node) === symbol) {
         const parent = node.parent;
         const written3 = typescript_default.isBinaryExpression(parent) && parent.left === node && typescript_default.isAssignmentOperator(parent.operatorToken.kind) || (typescript_default.isPrefixUnaryExpression(parent) || typescript_default.isPostfixUnaryExpression(parent)) && parent.operand === node && (parent.operator === K46.PlusPlusToken || parent.operator === K46.MinusMinusToken);
-        if (written3) refuse(parameter.parent, node, "a parameter that takes a module namespace cannot be reassigned");
+        if (written3) refuse(parameter.parent);
       }
       typescript_default.forEachChild(node, scan);
     })(parameter.parent.body);
@@ -52677,11 +52670,11 @@ function findNamespaceParameters({ checker, modules, source, namespaceImports, d
           if (!parameters.has(parameter)) continue;
           const argument = call.arguments[index];
           if (!argument || call.arguments.slice(0, index + 1).some(typescript_default.isSpreadElement)) {
-            refuse(fn, call, "pass the module namespace parameter " + parameter.name.getText() + " directly");
+            refuse(fn);
           }
           const found = argument && modulesOf(argument);
           if (!found) {
-            refuse(fn, argument ?? call, "this parameter takes a module namespace at another call: pass a namespace import, a constant alias of one or a namespace parameter here");
+            refuse(fn);
           }
           if (runtime.has(fn)) {
             drop();
@@ -52790,6 +52783,14 @@ function findRuntimeNamespaces({ checker, modules, source, namespaceImports, dyn
   }
   if (!escaping.size) return [];
   const list = [...escaping].sort((a, b) => modules.get(a) - modules.get(b));
+  const heldExports = (node) => {
+    const [file, ...others] = namespaceTypeModules(checker, modules, checker.getTypeAtLocation(node))?.modules ?? [];
+    const expected = file && !others.length && checker.getContextualType(node);
+    return (!expected ? [] : expected.isUnion() ? expected.types : [expected]).filter((type) => type.flags & typescript_default.TypeFlags.Object && !namespaceTypeModules(checker, modules, type)).flatMap((type) => checker.getPropertiesOfType(type).map(({ name }) => canonical(checker.getExportsOfModule(file.symbol).find((item) => item.name === name)))).filter((entry) => entry?.valueDeclaration && typescript_default.isFunctionDeclaration(entry.valueDeclaration));
+  };
+  const keep = (node, targets) => {
+    if (targets.length) dynamicExportUses.set(node, [...dynamicExportUses.get(node) ?? [], ...targets]);
+  };
   for (const module of modules.keys()) {
     (function scan(node) {
       if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !isType(node)) {
@@ -52800,9 +52801,10 @@ function findRuntimeNamespaces({ checker, modules, source, namespaceImports, dyn
             const entry = canonical(checker.getExportsOfModule(file.symbol).find((item) => item.name === key));
             if (entry?.valueDeclaration && typescript_default.isFunctionDeclaration(entry.valueDeclaration)) targets.push(entry);
           }
-          if (targets.length) dynamicExportUses.set(node, [...dynamicExportUses.get(node) ?? [], ...targets]);
+          keep(node, targets);
         }
       }
+      if ((typescript_default.isAwaitExpression(node) || typescript_default.isIdentifier(node)) && typescript_default.isExpression(node) && !read4(node) && !isType(node)) keep(node, heldExports(node));
       typescript_default.forEachChild(node, scan);
     })(module);
   }
@@ -81186,12 +81188,15 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const field = symbol && template(symbol);
     return field && (definedOf(field) ?? field);
   }
+  function isFunctionTable(type, properties2) {
+    return Boolean(typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Mapped) && !properties2.every((property2) => property2.declarations?.some((decl) => typescript_default.isMethodSignature(decl) || typescript_default.isPropertySignature(decl) || typescript_default.isFunctionDeclaration(decl) || typescript_default.isVariableDeclaration(decl) && typescript_default.isVariableStatement(decl.parent.parent)));
+  }
   function buildRecord(type, pending2, properties2, index) {
     const fields = [];
     const indexValue = index && ownedType(index.type);
     if (index && (!indexValue || hasFn(indexValue) || indexValue === "dataview")) return void 0;
     if (index) shareSymbolCollection(indexValue, index.declaration ?? properties2[0].declarations?.[0] ?? source);
-    const tableOfFunctions = typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Mapped && !properties2.every((property2) => property2.declarations?.some((decl) => typescript_default.isMethodSignature(decl) || typescript_default.isPropertySignature(decl)));
+    const tableOfFunctions = isFunctionTable(type, properties2);
     const template = bytesTemplate(type);
     const known = recordList.length;
     for (const property2 of properties2) {
@@ -82680,6 +82685,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const made2 = { kind: "objnew", class: sharing.name, fields: [value.ir] };
       return definedOf(target) ? { kind: "some", value: made2 } : made2;
     }
+    if (value.type === "module" && recordOf(target)) return namespaceRecord(value, target, node);
+    if (value.type === "module" && recordOf(definedOf(target))) return { kind: "some", value: namespaceRecord(value, definedOf(target), node) };
     if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
     if (classOf(value.type) && recordOf(definedOf(target))) return { kind: "some", value: methodRecord(value, definedOf(target), node) };
     const adopted = promises.coerce(value, target, node);
@@ -84256,7 +84263,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const field = checker.getTypeOfSymbol(property2);
       const method = property2.flags & typescript_default.SymbolFlags.Method;
       let lowered = ownedType(field);
-      if (lowered && !(typescript_default.getObjectFlags(defined) & typescript_default.ObjectFlags.Mapped)) lowered = toFunc(lowered);
+      if (lowered && !isFunctionTable(defined, checker.getPropertiesOfType(defined))) lowered = toFunc(lowered);
       if (!lowered && describedAlready(field)) continue;
       if (!lowered || lowered === "bytes" || lowered === "dataview" || hasFn(lowered)) {
         return `${name} (${method ? "method" : "field"} ${property2.name}: ${unsupportedType(field, depth + 1)})`;
@@ -91618,6 +91625,23 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (typeof identity2 === "symbol") return { kind: "symbolcall", op: "wellknown", args: [literal(identity2.description)] };
     return typeof identity2 === "string" ? { kind: "symbolcall", op: "for", args: [literal(identity2)] } : expression(identity2.valueDeclaration.name, locals).ir;
   }
+  const wholeObjectTests = [];
+  function checkOwnTests() {
+    for (const { node, name, exact } of wholeObjectTests) {
+      const seen = /* @__PURE__ */ new Set();
+      (function gather(name2) {
+        if (seen.has(name2)) return;
+        seen.add(name2);
+        const facts = recordOrders.get(name2);
+        const made2 = facts?.remade?.find((made3) => !exact(made3));
+        if (made2) {
+          const file = made2.node.getSourceFile();
+          fail2(node, `this depends on all members of the object, which may be ${made2.of} given where a ${name2} is expected (see ${file.fileName}:${file.getLineAndCharacterOfPosition(made2.node.getStart()).line + 1}), and only the members of ${name2} are kept`);
+        }
+        facts?.includes.forEach(gather);
+      })(name);
+    }
+  }
   function recordHasOwn(node, object, key, locals, inherited = false) {
     const name = "__tsr_own" + chainCount++;
     const keyName = name + "_key";
@@ -91628,6 +91652,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const fields = recordFields(object.type).filter((field) => symbolNames.has(field.name) === symbol);
     if (key.ir.kind !== "textliteral") observeRecord(object.type);
     else observeRecord(object.type, String.fromCharCode(...key.ir.units));
+    const named3 = key.ir.kind === "textliteral" && Boolean(recordProperty(source2, String.fromCharCode(...key.ir.units)));
+    wholeObjectTests.push({ node, name: recordOf(object.type), exact: (made2) => named3 && (inherited || made2.own) });
     const matchesKey = (field) => ({
       kind: "binary",
       op: "===",
@@ -94217,8 +94243,48 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       return { kind: "func", type: field.type, value: { kind: "closure", type: fnFromFunc(field.type), params, body } };
     });
     orderFacts(recordOf(target)).unknown ??= node;
+    const tagged = !!(info.members.get("@@toStringTag") ?? inheritedMember(info, "@@toStringTag"));
+    (orderFacts(recordOf(target)).remade ??= []).push({ node, of: "an instance of " + info.tsName, tagged });
     remadeFunction = true;
     return recordLiteral(target, fields, (key) => recordFields(target).find((field) => field.name === key)?.hidden ? FALSE : TRUE);
+  }
+  function namespaceRecord(value, target, node) {
+    const held2 = node && stripAssertions(typescript_default.isPropertyAssignment(node) ? node.initializer : typescript_default.isShorthandPropertyAssignment(node) ? node.name : node);
+    if (!held2 || !typescript_default.isExpression(held2)) fail2(node, `expected ${target}, got a module namespace`);
+    if (sharedRecordOf(target) && !viewOfMethods(recordOf(target))) {
+      fail2(node, `expected ${target}, got a module namespace: the type's fields change or its objects are compared, which an object made of the module's exports would not share`);
+    }
+    const awaited = typescript_default.isAwaitExpression(held2) && stripParens3(held2.expression);
+    const call = awaited && dynamicImports.has(awaited) ? awaited : awaitedImport(held2);
+    const named3 = call ? dynamicImports.get(call) : namespaceOf(held2);
+    const module = named3?.choices ? named3.choices.length === 1 && named3.choices[0].symbol : call ? !named3.commonJs && checker.getSymbolAtLocation(call.arguments[0]) : named3;
+    if (!module || commonJsNamespace(module)) {
+      fail2(node, "a module chosen at run time, or a CommonJS one, cannot be given where an object of some of its exports is expected; write the object ({ name: ns.name })");
+    }
+    const exported2 = new Map(checker.getExportsOfModule(module).map((item) => [item.name, item]));
+    const fields = recordFields(target).map((field) => {
+      const entry = !field.hidden && exported2.get(field.name);
+      if (!entry) {
+        if (!field.hidden && !definedOf(field.type)) fail2(node, `the module does not export ${field.name}`);
+        notePresence(presenceKey(target, field.name), { facts: ["missing"], edges: [] });
+        return { kind: "undefined", type: field.type };
+      }
+      const symbol = canonical(entry);
+      const fn = funcs.get(symbol);
+      if (fn) return coerce(functionReference(fn, held2), field.type, node);
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !(declaration.parent.flags & typescript_default.NodeFlags.Const)) {
+        fail2(node, `${field.name} is no function or constant of the module, so an object of the module's exports cannot hold it; write the object ({ name: ns.name })`);
+      }
+      const read4 = namespaceExportRead(entry, held2);
+      if (!read4.ir) fail2(node, `${field.name} of the module cannot be read as a value here`);
+      if (isCollection(read4.type)) failShared(node, read4.type, `${field.name} is shared by the module and the object it is passed as`);
+      return coerce(read4, field.type, node);
+    });
+    orderFacts(recordOf(target)).unknown ??= node;
+    (orderFacts(recordOf(target)).remade ??= []).push({ node, of: "a module", own: true, tagged: true });
+    remadeFunction = true;
+    return constantAfter(recordLiteral(target, fields, (key) => recordFields(target).some((field) => field.name === key && (field.hidden || !exported2.has(key))) ? FALSE : TRUE), value.ir);
   }
   function localRead(local) {
     const variable2 = { kind: "variable", name: local.name };
@@ -99499,6 +99565,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }), tag(members2.at(-1)));
       }
       if (classOf(type) || recordOf(type)) {
+        if (recordOf(type)) wholeObjectTests.push({ node, name: recordOf(type), exact: (made2) => !made2.tagged });
         const result2 = objectPrimitive({ type, ir: ir2 }, arg, "tag");
         if (result2) return result2.ir;
         const kin = classOf(type) ? classList.filter((info) => info.root && classType(info.root) === type) : [];
@@ -111826,6 +111893,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   widening.finish();
   decideSpreads();
   decideRecordOrders();
+  checkOwnTests();
   decideBoxedFields();
   decideInspectFields();
   finalizePresence();
