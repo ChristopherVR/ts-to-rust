@@ -19,11 +19,13 @@ mod json;
 mod json_instance;
 mod keys;
 mod lints;
+mod literals;
 mod load;
 mod locks;
 mod moves;
 mod namespaces;
 mod outside;
+mod paths;
 mod promises;
 mod regexp;
 mod spills;
@@ -191,6 +193,8 @@ pub(crate) struct Emitter<'m> {
     inspect_functions: RefCell<std::collections::BTreeMap<usize, String>>,
     /// See `ir::Module::error_text`.
     error_text: Option<&'m str>,
+    /// `__tsr_error_of`, once something throws an instance of an error class.
+    error_maker: RefCell<Option<String>>,
     /// The output shows properties the program added to errors (`error_inspect`).
     shows_added: std::cell::Cell<bool>,
     /// Record name -> fields with their emitted Rust names.
@@ -605,6 +609,7 @@ impl<'m> Emitter<'m> {
             inspect_shapes: &module.inspect,
             inspect_functions: RefCell::default(),
             error_text: module.error_text.as_deref(),
+            error_maker: RefCell::default(),
             shows_added: std::cell::Cell::default(),
             globals,
             emitted_globals,
@@ -969,6 +974,9 @@ impl<'m> Emitter<'m> {
             emitter.output.borrow_mut().push_str(&environments);
             let cells = emitter.cell_types();
             emitter.output.borrow_mut().push_str(&cells);
+            if let Some(maker) = emitter.error_maker.take() {
+                emitter.output.borrow_mut().push_str(&maker);
+            }
             emitter.output.borrow_mut().push('\n');
             let object = object_module(emitter.keeps_slot_environment());
             emitter.output.borrow_mut().push_str(&object);
@@ -1359,8 +1367,16 @@ impl<'m> Emitter<'m> {
                 crates.push(host::WASM_BINDGEN);
             }
         }
+        let header = output.find('\n').map_or(0, |index| index + 1);
+        for (used, text) in [
+            ("join_text!(", literals::JOIN_MACRO),
+            ("js!(", literals::TEXT_MACRO),
+        ] {
+            if output.contains(used) {
+                output.insert_str(header, text);
+            }
+        }
         if output.contains("__tsr_catch!(") {
-            let header = output.find('\n').map_or(0, |index| index + 1);
             output.insert_str(header, errors::CATCH_MACRO);
         }
         // The crates the module needs, one `// Cargo dependency:` line each after the first line
@@ -1388,7 +1404,7 @@ impl<'m> Emitter<'m> {
             output.insert_str(header, &line);
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
-        Ok((lints::allow_source_shapes(&output), loops))
+        Ok((paths::shorten(&lints::allow_source_shapes(&output)), loops))
     }
 
     /// The aliases of the owned function value types the output names (`__TsrFnN`), and the
@@ -1577,8 +1593,9 @@ impl<'m> Emitter<'m> {
                 if let (Scalar::Text, Expr::TextLiteral { units }) = (*ty, value) {
                     writeln!(
                         self.output.borrow_mut(),
-                        "\n{}const {emitted}: &[u16] = &{units:?};",
-                        visibility(*exported)
+                        "\n{}const {emitted}: &[u16] = {};",
+                        visibility(*exported),
+                        literals::text_slice(units)
                     )
                     .expect("writing to a String cannot fail");
                     self.export_alias(name, *exported);
@@ -8106,7 +8123,7 @@ impl<'m> Emitter<'m> {
             return Ok(emitted.to_owned());
         }
         if let Expr::TextLiteral { units } = expression {
-            return Ok(format!("{units:?}.as_slice()"));
+            return Ok(literals::text_slice(units));
         }
         // A module string constant is a `&[u16]` already.
         if let Expr::Variable { name } = expression
@@ -11900,7 +11917,7 @@ impl<'m> Emitter<'m> {
                 };
                 (*result, call)
             }
-            Expr::TextLiteral { units } => (Scalar::Text, format!("::std::vec!{units:?}")),
+            Expr::TextLiteral { units } => (Scalar::Text, literals::owned_text(units)),
             Expr::NumberText { value } => {
                 let value = self
                     .expression(value, scope)?
@@ -12082,7 +12099,6 @@ impl<'m> Emitter<'m> {
                 (Scalar::Text, rust)
             }
             Expr::TextConcat { left, right } => {
-                self.require_helpers(&["concat", "text_vec"]);
                 // A long `a + b + c + ...` nests to the left: walk down the chain here instead of
                 // recursing once per link, which would run out of stack for a few thousand.
                 let mut rights = vec![&**right];
@@ -12094,8 +12110,9 @@ impl<'m> Emitter<'m> {
                 let mut rust = self
                     .expression(first, scope)?
                     .expect(Scalar::Text, "string concat left")?;
-                let module = self.text_module().to_owned();
                 if rights.len() > LONG_CONCAT {
+                    self.require_helpers(&["concat", "text_vec"]);
+                    let module = self.text_module().to_owned();
                     // rustc recurses once per nested call, and runs out of stack on a chain of
                     // some thousand: join a long one a statement at a time.
                     rust = format!("{{ let mut __tsr_joined = {rust};");
@@ -12113,11 +12130,15 @@ impl<'m> Emitter<'m> {
                         rust,
                     });
                 }
-                for right in rights.into_iter().rev() {
-                    let right = self.text_view(right, scope)?;
-                    rust = format!("self::{module}::concat({rust}, {right})");
-                }
-                (Scalar::Text, rust)
+                let parts = rights
+                    .into_iter()
+                    .rev()
+                    .map(|right| self.text_view(right, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    Scalar::Text,
+                    format!("join_text!({rust}, {})", parts.join(", ")),
+                )
             }
             Expr::DecodeText {
                 encoding,

@@ -1775,7 +1775,7 @@ test('shared arrays and dictionaries are handles and match JavaScript', async t 
   // The pushed buffer, the buckets and the field's array are handles; `squares`' array is not.
   assert.match(rust, /SharedArray1TsrObject/u);
   assert.match(rust, /SharedDict1TsrObject/u);
-  assert.match(rust, /fn __tsr_m\d+_squares\(n: f64\) -> ::std::vec::Vec<f64>/u);
+  assert.match(rust, /fn __tsr_m\d+_squares\(n: f64\) -> Vec<f64>/u);
 });
 
 // A record of callbacks (`walk(list, { enter: ..., exit: ... })`) read only through calls and

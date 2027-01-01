@@ -125,18 +125,14 @@ impl Emitter<'_> {
         let text = self.text_module();
         let (gap, result) = match json.space {
             Some(space) => {
-                let expected = if json.space_text {
-                    Scalar::Text
-                } else {
-                    Scalar::F64
-                };
-                let value = self
-                    .expression(space, scope)?
-                    .expect(expected, "JSON space")?;
                 let gap = if json.space_text {
+                    let value = self.text_view(space, scope)?;
                     self.require_helpers(&["json_indent", "json_gap_text"]);
-                    format!("self::{text}::json_gap_text(&{value})")
+                    format!("self::{text}::json_gap_text({value})")
                 } else {
+                    let value = self
+                        .expression(space, scope)?
+                        .expect(Scalar::F64, "JSON space")?;
                     self.require_helpers(&["json_indent", "json_gap_number"]);
                     format!("self::{text}::json_gap_number({value})")
                 };

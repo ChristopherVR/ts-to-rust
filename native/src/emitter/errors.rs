@@ -564,6 +564,7 @@ impl Emitter<'_> {
                 if handler.body.is_empty() {
                     return Ok(());
                 }
+                let handled = self.output.borrow().len();
                 match (&caught, leaves) {
                     (Some(caught), true) => {
                         self.line(depth, "{");
@@ -579,7 +580,17 @@ impl Emitter<'_> {
                     ),
                     (None, false) => self.line(depth, &format!("if {outcome}.is_err() {{")),
                 }
+                let written = self.output.borrow().len();
                 self.statements(&handler.body, scope, result, depth + 1, in_loop)?;
+                // A handler that only passes the error on is `?`.
+                if let (Some(caught), false) = (&caught, leaves)
+                    && self.output.borrow()[written..].trim()
+                        == format!("return ::core::result::Result::Err({caught});")
+                {
+                    self.output.borrow_mut().truncate(handled);
+                    self.line(depth, &format!("{outcome}?;"));
+                    return Ok(());
+                }
                 self.line(depth, "}");
                 Ok(())
             })();
@@ -730,6 +741,11 @@ impl Emitter<'_> {
         let leaves = self.leaves(std::slice::from_ref(node));
         match arms.as_slice() {
             [] => {}
+            [(_, jump)]
+                if !leaves && jump == "return ::core::result::Result::Err(__tsr_error);" =>
+            {
+                self.line(depth, &format!("{outcome}?;"));
+            }
             [(pattern, jump)] if !leaves => {
                 self.line(depth, &format!("if let {pattern} = {outcome} {{"));
                 self.line(depth + 1, jump);

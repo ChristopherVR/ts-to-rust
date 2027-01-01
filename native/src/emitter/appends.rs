@@ -156,7 +156,9 @@ impl Emitter<'_> {
         for part in parts {
             let line = match part {
                 Expr::TextLiteral { units } if units.len() == 1 => format!("push({})", units[0]),
-                Expr::TextLiteral { units } => format!("extend_from_slice(&{units:?})"),
+                Expr::TextLiteral { units } => {
+                    format!("extend_from_slice({})", super::literals::text_slice(units))
+                }
                 Expr::TextFromCodes { args, .. } => {
                     // ToUint16 takes the low 16 bits of ToUint32. Each argument
                     // is side-effect-free and cannot read the string being built.

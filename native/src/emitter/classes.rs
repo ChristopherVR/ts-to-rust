@@ -2097,7 +2097,14 @@ impl<'m> Emitter<'m> {
         let (_, name, _) = self.class_field(&root, "name")?;
         let (_, message, _) = self.class_field(&root, "message")?;
         let value = self.expression(value, scope)?.rust;
-        let temp = self.fresh_local_name("__tsr_thrown", scope);
+        let described = self.error_text(&root)?;
+        // One function makes them all, unless a class's own `toString` has to run here.
+        let shared = described.is_empty();
+        let temp = if shared {
+            "thrown".to_owned()
+        } else {
+            self.fresh_local_name("__tsr_thrown", scope)
+        };
         // An object given a `cause` passes it to the error.
         let cause = match self.class_field(&root, "tsr_cause") {
             Ok((_, cause, _)) => {
@@ -2114,11 +2121,23 @@ impl<'m> Emitter<'m> {
         } else {
             (String::new(), "")
         };
-        let described = self.error_text(&root)?;
         let error = format!(
             "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}){at}{opaque}{described}"
         );
         let cause = format!("{address}{cause}");
+        if shared {
+            let body = if cause == address {
+                format!("    {address}{error}\n")
+            } else {
+                format!(
+                    "    {cause}\n    let error = {error};\n    match __tsr_cause {{\n        ::core::option::Option::Some(cause) => error.with_cause(cause),\n        ::core::option::Option::None => error,\n    }}\n"
+                )
+            };
+            *self.error_maker.borrow_mut() = Some(format!(
+                "\n/// What a `throw` of an instance of an error class throws: the error, holding the object.\nfn __tsr_error_of(thrown: self::{root}) -> self::__tsr_error::Error {{\n{body}}}\n"
+            ));
+            return Ok(format!("__tsr_error_of({value})"));
+        }
         Ok(if cause == address {
             format!("{{ let {temp} = {value}; {address}{error} }}")
         } else {

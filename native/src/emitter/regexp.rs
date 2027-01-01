@@ -89,7 +89,7 @@ impl Emitter<'_> {
             return invalid("a RegExp pattern must be a string or a RegExp");
         }
         let literal = |expr: &Expr| match expr {
-            Expr::TextLiteral { units } => Some(format!("&{units:?}")),
+            Expr::TextLiteral { units } => Some(super::literals::text_slice(units)),
             _ => None,
         };
         let none = "::core::option::Option::None".to_owned();
