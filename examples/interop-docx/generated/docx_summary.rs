@@ -15,6 +15,7 @@
     clippy::match_like_matches_macro,
     clippy::match_same_arms,
     clippy::match_single_binding,
+    clippy::only_used_in_recursion,
     clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::redundant_closure_call,
@@ -28,6 +29,7 @@
     dead_code,
     unreachable_patterns,
     unused_assignments,
+    unused_imports,
     unused_mut,
     unused_variables,
 )]

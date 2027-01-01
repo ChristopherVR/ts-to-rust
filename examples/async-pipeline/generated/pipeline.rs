@@ -7,6 +7,7 @@
 // Shapes the TypeScript had, which Rust's tools would remark on.
 #![allow(
     clippy::duplicated_attributes,
+    clippy::only_used_in_recursion,
     clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::redundant_closure_call,
@@ -14,6 +15,7 @@
     clippy::useless_vec,
     dead_code,
     unused_assignments,
+    unused_imports,
     unused_mut,
     unused_variables,
 )]

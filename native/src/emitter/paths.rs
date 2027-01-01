@@ -404,11 +404,8 @@ fn in_module(name: &str) -> Option<&str> {
         .flatten()
 }
 
-/// `source` with the names the compiler made written plainly where nothing else there has the
-/// plain name: `total` for `__tsr_m3_total`, or `prices_total` with the name `file` gives for its
-/// module, and `item_3` for the local `__tsr_item_3`.
-pub(super) fn plain_names<'a>(source: &str, file: impl Fn(&str) -> Option<&'a str>) -> String {
-    // Every name, with whether it can be written otherwise: locals, labels and private items can.
+/// Every name of `source`, with whether it can be written otherwise: locals, labels and private items can.
+fn names(source: &str) -> BTreeMap<&str, bool> {
     let mut names = BTreeMap::<&str, bool>::new();
     let mut before = "";
     walk(source, |at, end| {
@@ -438,6 +435,14 @@ pub(super) fn plain_names<'a>(source: &str, file: impl Fn(&str) -> Option<&'a st
         before = name;
         end
     });
+    names
+}
+
+/// `source` with the names the compiler made written plainly where nothing else there has the
+/// plain name: `total` for `__tsr_m3_total`, or `prices_total` with the name `file` gives for its
+/// module, and `item_3` for the local `__tsr_item_3`.
+pub(super) fn plain_names<'a>(source: &str, file: impl Fn(&str) -> Option<&'a str>) -> String {
+    let names = names(source);
     let runtime = runtime_names(source);
     let free = |name: &str, taken: &HashMap<String, &str>| {
         name.starts_with(|first: char| first.is_ascii_alphabetic())
@@ -626,8 +631,13 @@ pub(super) fn hoist_allows(source: &str) -> String {
         *counts.entry(lint).or_default() += 1;
     }
     // (Lints say nothing of names that start with `_`, as the compiler's do until `plain_names`.)
-    if source.contains("__tsr_") || source.contains("__TSR_") {
+    let runtime = runtime_names(source);
+    if names(source).iter().any(|(name, can)| {
+        *can && !runtime.contains(name)
+            && (name.starts_with("__tsr_") || name.starts_with("__TSR_"))
+    }) {
         for lint in [
+            "clippy::only_used_in_recursion",
             "clippy::ptr_arg",
             "clippy::unnecessary_to_owned",
             "clippy::useless_vec",

@@ -32,6 +32,7 @@
     clippy::never_loop,
     clippy::no_effect,
     clippy::nonminimal_bool,
+    clippy::only_used_in_recursion,
     clippy::overly_complex_bool_expr,
     clippy::ptr_arg,
     clippy::redundant_closure,
@@ -54,6 +55,7 @@
     path_statements,
     unreachable_patterns,
     unused_assignments,
+    unused_imports,
     unused_mut,
     unused_variables,
 )]

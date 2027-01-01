@@ -329,7 +329,7 @@ test('generated borrowed subarrays match JavaScript window clamping and nesting'
 
 test('generated libraries only include helpers needed by the source and build with warnings denied', async t => {
   const cases = [
-    ['concat only', 'export function join(left: string, right: string): string { return left + right; }', ['fn concat('], ['fn integer(', 'fn window(']],
+    ['concat only', 'export function join(left: string, right: string): string { return left + right; }', ['macro_rules! join_text '], ['fn integer(', 'fn window(']],
     ['character lookup', 'export function code(text: string, i: number): number { return text.charCodeAt(i); }', ['fn char_code_at('], ['fn char_at(', 'use ::std::vec::Vec']],
     ['byte slice', 'export function length(bytes: Uint8Array, i: number): number { return bytes.subarray(i).length; }', ['fn subarray('], ['fn slice(', 'use ::std::vec::Vec']],
     ['byte read', 'export function read(bytes: DataView): number { return bytes.getUint16(0); }', ['fn read<'], ['MalformedText']],

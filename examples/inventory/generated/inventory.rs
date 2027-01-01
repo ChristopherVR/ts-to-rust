@@ -17,6 +17,7 @@
     clippy::needless_late_init,
     clippy::neg_cmp_op_on_partial_ord,
     clippy::no_effect,
+    clippy::only_used_in_recursion,
     clippy::ptr_arg,
     clippy::same_item_push,
     clippy::self_assignment,
@@ -26,6 +27,7 @@
     dead_code,
     path_statements,
     unused_assignments,
+    unused_imports,
     unused_mut,
     unused_variables,
 )]

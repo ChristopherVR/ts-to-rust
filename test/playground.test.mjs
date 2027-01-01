@@ -1,7 +1,7 @@
 // The documentation site's playground (docs/playground.md): the front end bundled for the
 // browser and the emitter built for WebAssembly (scripts/build-playground.mjs). Its engine runs
 // here as the site's Worker runs it, without Node.js's globals, and must convert every program
-// the playground offers exactly as the command line does.
+// the playground offers exactly as the command line does with `--single-file`.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -74,7 +74,7 @@ function convertWithCli(name, files, entry) {
   }
   const output = join(dir, 'out.rs');
   try {
-    return { rust: convert({ input: join(dir, entry), output, project: files['tsconfig.json'] ? join(dir, 'tsconfig.json') : undefined,
+    return { rust: convert({ input: join(dir, entry), output, singleFile: true, project: files['tsconfig.json'] ? join(dir, 'tsconfig.json') : undefined,
       emitter: process.env.TS_TO_RUST_TEST_EMITTER }) };
   } catch (error) {
     return { error: error.message };
@@ -86,9 +86,8 @@ test('the browser build converts each example the playground offers exactly as t
     const config = lf(readFileSync(join(repository, 'examples', name, 'tsconfig.json'), 'utf8'));
     const entry = JSON.parse(config).files[0];
     const generated = join(repository, 'examples', name, 'generated');
-    const module = readdirSync(generated).find(file => file.endsWith('.rs'));
     const deps = readdirSync(generated).find(file => file.endsWith('.deps.toml'));
-    return { name, entry, config, rust: readFileSync(join(generated, module), 'utf8'),
+    return { name, entry, config, rust: convertWithCli(name, { [entry]: lf(readFileSync(join(repository, 'examples', name, entry), 'utf8')), 'tsconfig.json': config }, entry).rust,
       deps: deps ? readFileSync(join(generated, deps), 'utf8') : null };
   });
   const results = convertInBrowserBuild(examples.map(({ entry, config, name }) => ({
@@ -99,7 +98,7 @@ test('the browser build converts each example the playground offers exactly as t
     const result = results[index];
     assert.deepEqual(result.diagnostics, [], example.name);
     assert.ok(result.ok, example.name);
-    assert.ok(result.rust === lf(example.rust), `${example.name}: the playground's Rust differs from examples/${example.name}/generated`);
+    assert.ok(result.rust === lf(example.rust), `${example.name}: the playground's Rust differs from the command line's`);
     if (example.deps) assert.equal(result.dependencies.replace(/of \S+\.rs/u, ''), lf(example.deps).replace(/of \S+\.rs/u, ''));
     assert.equal(result.project, 'tsconfig.json');
     for (const stage of ['check', 'lower', 'emit']) assert.ok(result.stages[stage].ok, `${example.name}: ${stage}`);

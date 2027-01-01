@@ -9,6 +9,7 @@
     clippy::duplicated_attributes,
     clippy::manual_swap,
     clippy::misrefactored_assign_op,
+    clippy::only_used_in_recursion,
     clippy::precedence,
     clippy::ptr_arg,
     clippy::self_assignment,
@@ -18,6 +19,7 @@
     clippy::while_immutable_condition,
     dead_code,
     unused_assignments,
+    unused_imports,
     unused_mut,
     unused_variables,
 )]

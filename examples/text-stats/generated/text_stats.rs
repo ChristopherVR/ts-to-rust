@@ -15,6 +15,7 @@
     clippy::neg_cmp_op_on_partial_ord,
     clippy::no_effect,
     clippy::nonminimal_bool,
+    clippy::only_used_in_recursion,
     clippy::overly_complex_bool_expr,
     clippy::ptr_arg,
     clippy::redundant_closure,
@@ -28,6 +29,7 @@
     invalid_nan_comparisons,
     path_statements,
     unused_assignments,
+    unused_imports,
     unused_mut,
     unused_variables,
 )]
