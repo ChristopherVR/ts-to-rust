@@ -640,3 +640,59 @@ export async function run(): Promise<string> {
 }
 `);
 });
+
+// (`NONE` stands for a missing dictionary: src/late-forms.mjs.)
+test('a WeakMap of objects keyed by a dictionary or a constant that stands for none', async t => {
+  await compareStrings(t, `
+interface Style { name: string }
+interface Catalog { defaultId?: string; styles: Record<string, Style> }
+const NONE = {};
+const OTHER = {};
+const cache = new WeakMap<object, Map<string, number>>();
+function count(catalog: Catalog | undefined, other: Record<string, Style> | undefined): number {
+  const key = catalog ? catalog.styles : other ?? OTHER;
+  const first = catalog ? catalog.styles : NONE;
+  if (first === NONE && Object.keys(first).length) return -1;
+  let by = cache.get(key);
+  if (!by) { by = new Map(); cache.set(key, by); }
+  const n = (by.get('a') ?? 0) + 1;
+  by.set('a', n);
+  return n;
+}
+export function main(): string {
+  const c: Catalog = { styles: { a: { name: 'x' } } };
+  const d: Catalog = { styles: { a: { name: 'x' } } };
+  return [count(undefined, undefined), count(c, undefined), count(c, undefined), count(d, undefined), count(undefined, c.styles), count(undefined, undefined)].join();
+}
+`, ['main']);
+});
+
+test('a WeakMap of WeakMaps whose values the program changes', async t => {
+  await compareStrings(t, `
+interface Style { name: string }
+interface Run { docDefaults: Style }
+interface State { mask: number; from: Style; style: Style | undefined }
+const NONE = {};
+const caches = new WeakMap<Run, WeakMap<object, Map<string, State>>>();
+function base(id: string, styles: Record<string, Style> | undefined, run: Run): State {
+  let bySheet = caches.get(run);
+  if (!bySheet) { bySheet = new WeakMap(); caches.set(run, bySheet); }
+  const key = styles ?? NONE;
+  let ids = bySheet.get(key);
+  if (!ids) { ids = new Map(); bySheet.set(key, ids); }
+  const cached = ids.get(id);
+  if (cached && cached.from === run.docDefaults) return cached;
+  const state: State = { mask: ids.size, from: run.docDefaults, style: styles?.[id] };
+  ids.set(id, state);
+  return state;
+}
+export function main(): string {
+  const run: Run = { docDefaults: { name: 'd' } };
+  const styles: Record<string, Style> = { a: { name: 'A' } };
+  const s = base('a', styles, run), t = base('b', styles, run), u = base('a', undefined, run);
+  const same = [base('a', styles, run) === s, base('a', undefined, run) === u, u === s];
+  run.docDefaults = { name: 'e' };
+  return [s.mask, t.mask, u.mask, ...same, s.style?.name, u.style?.name, base('a', styles, run) === s, base('a', styles, run).from.name].join();
+}
+`, ['main']);
+});

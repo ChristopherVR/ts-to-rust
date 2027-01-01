@@ -14,6 +14,9 @@
 //   function ro<T>(s: Signal<T>): { readonly value: T } { return s; }
 //                                       function ro<T>(s: Signal<T>): Signal<T> { return s; }
 //
+//   const NONE = {};                    const NONE: Record<string, Style> = {};
+//   cache.get(sheet ? sheet.styles : NONE)
+//
 // JavaScript throws a ReferenceError where a `const` is read that has no value yet, which stops
 // the compiled program (`!`); in one that catches errors the read is `late ?? early('sub')`, a
 // function that throws the same. JavaScript goes on with the `undefined` of the second form,
@@ -35,7 +38,7 @@ const isFunctionValue = node => ts.isArrowFunction(node) || ts.isFunctionExpress
 
 // Before object literals are written as classes (src/literal-classes.mjs), which follow the types.
 export const rewriteAssertedForms = (program, entry, host, errorsOf) =>
-  rewriteEverydayForms(program, entry, host, errorsOf, [assertedUndefined, returnedInterfaces]);
+  rewriteEverydayForms(program, entry, host, errorsOf, [assertedUndefined, returnedInterfaces, emptyPlaceholders]);
 // Of a program refused as written.
 export const rewriteLateLocals = (program, entry, host, errorsOf) => rewriteEverydayForms(program, entry, host, errorsOf, [lateLocals]);
 
@@ -43,6 +46,34 @@ const fresh = (file, name) => {
   while (file.identifiers?.has(name)) name += '_';
   return name;
 };
+// A module constant that stands for a missing dictionary, an empty object of no type of its own:
+// it is one of those it is chosen beside (the choice would have the type `{}`).
+function emptyPlaceholders(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || node.type || !ts.isIdentifier(node.name) || !node.initializer || !ts.isVariableStatement(node.parent.parent)
+      || !ts.isSourceFile(node.parent.parent.parent) || !(node.parent.flags & ts.NodeFlags.Const) || node.parent.parent.modifiers?.length) return;
+  const init = strip(node.initializer);
+  if (!ts.isObjectLiteralExpression(init) || init.properties.length) return;
+  const symbol = checker.getSymbolAtLocation(node.name);
+  const types = new Map();
+  const beside = use => {
+    const at = outermost(use);
+    const { parent } = at;
+    if (ts.isBinaryExpression(parent) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind)) return true;
+    const other = ts.isConditionalExpression(parent) && parent.condition !== at ? (parent.whenTrue === at ? parent.whenFalse : parent.whenTrue)
+      : ts.isBinaryExpression(parent) && parent.right === at && parent.operatorToken.kind === K.QuestionQuestionToken ? parent.left : undefined;
+    const type = other && checker.getNonNullableType(checker.getTypeAtLocation(other));
+    if (!type || type.isUnion() || !type.getStringIndexType() || type.getProperties().length) return false;
+    types.set(checker.typeToString(type, node, FORMAT), type);
+    return true;
+  };
+  let all = true;
+  (function visit(child) {
+    if (ts.isIdentifier(child) && child !== node.name && child.text === node.name.text && read(checker, child) === symbol) all &&= beside(child);
+    if (all) ts.forEachChild(child, visit);
+  })(node.getSourceFile());
+  if (all && types.size === 1) list.push({ start: node.name.end, end: node.name.end, text: ': ' + [...types.keys()][0] });
+}
+
 // The symbol an identifier reads, the one of the local for `{ name }`.
 const read = (checker, node) => ts.isShorthandPropertyAssignment(node.parent)
   ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);

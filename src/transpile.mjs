@@ -19577,6 +19577,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     const value = name === 'WeakMap' ? second : name === 'FinalizationRegistry' ? first : undefined;
     if (value && name === 'WeakMap') {
+      // (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`: what the inner one lacks.)
+      const held = checker.getNonNullableType(value);
+      if (WEAK_TYPES.has(held.symbol?.name) && !ownedType(held) && held.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) weakProblem(node, held);
       // A changeable collection value is shared with the map, as in JavaScript: retry with
       // shared handles of its kind.
       const plain = ownedType(value);

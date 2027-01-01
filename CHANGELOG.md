@@ -23,6 +23,10 @@ release workflow uses it as the GitHub release notes.
   can also be chosen by a condition within another.
 - A table made while the modules load may hold functions that use constants declared after it,
   `new Map([['image/gif', gifHeight]])`.
+- `const NONE = {}` can stand for a missing dictionary (`sheet ? sheet.styles : NONE`), also as a key of
+  a `WeakMap<object, V>`.
+- A `WeakMap` may hold WeakMaps whose values are changeable collections
+  (`WeakMap<Sheet, WeakMap<object, Map<string, Style>>>`).
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has
   top-level code.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
