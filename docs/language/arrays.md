@@ -70,9 +70,9 @@ With `noUncheckedIndexedAccess` off, an element or key read is typed as defined,
 
 ## Arrays of optional elements
 
-For `(T | null)[]`, an indexed read, `at`, `find` or `pop` can return either a stored `null` or `undefined` when there is no element. For example, `[null].at(0)` returns `null` and `[null].at(1)` returns `undefined`. Reading the result of `shift()` or `pop()` on an initialized array field preserves this distinction too.
+For `(T | null)[]`, an indexed read, `at`, `find` or `pop` can return either a stored `null` or `undefined` when there is no element. For example, `[null].at(0)` returns `null` and `[null].at(1)` returns `undefined`. Reading the result of `shift()` or `pop()` on an initialized array field preserves this distinction too. So does `const [a, b = null] = list`, whose default value replaces `undefined` only; a pattern nested in it needs a default value, and elements that are arrays, maps or sets the program never shares are read by index instead.
 
-Arrays of `T | undefined` and `T | null | undefined` elements (such as `NodeList.filter` results in compiled packages): element reads, `pop` and `find` flatten the missing-element and stored-`undefined` cases, which read the same in JavaScript; `join` writes `null`/`undefined` as empty strings; sorting them and destructuring fail at conversion.
+Arrays of `T | undefined` and `T | null | undefined` elements (such as `NodeList.filter` results in compiled packages): element reads, `pop` and `find` flatten the missing-element and stored-`undefined` cases, which read the same in JavaScript; `join` writes `null`/`undefined` as empty strings; sorting them fails at conversion.
 
 ## Holes
 

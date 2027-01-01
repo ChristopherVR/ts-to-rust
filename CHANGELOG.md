@@ -1567,6 +1567,8 @@ Host APIs:
 - Parameters of callbacks given to array methods can have default values, `texts.map((text = '') => text.length)`.
   A default value of a function parameter that may be `null` or `undefined` leaves `null`; the program
   stopped.
+- `const [a, b] = list` converts for arrays whose elements may be `undefined` or `null`, also with
+  default values; a missing element is `undefined` where the list holds `null`.
 
 ## 0.1.0
 

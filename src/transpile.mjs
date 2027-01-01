@@ -25707,7 +25707,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         return;
       }
       let value = { kind: 'arrayat', input: source, index: index(position) };
-      if (elementRead(expr.type) === elementOf(expr.type)) fail(item, 'destructuring optional elements is unsupported');
+      if (elementRead(expr.type) === elementOf(expr.type)) {
+        statements.push(...optionalElement(item, position, expr.type, value, mutable, locals));
+        return;
+      }
       const element = elementOf(expr.type);
       const optional = optionalOf(element);
       if (item.initializer) {
@@ -25745,6 +25748,33 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       statements.push({ kind: 'let', name: bound.name, type: bound.type, mutable: changes, value });
     });
     return statements;
+  }
+
+  // `const [a, b] = list` where the elements themselves may be undefined or null. A missing element
+  // is undefined, which an array of `T | null` keeps apart from a null it holds.
+  function optionalElement(item, position, type, ir, mutable, locals) {
+    const element = elementOf(type);
+    const inner = nullishOf(element) ?? definedOf(element);
+    if (isHoleSlot(element) || isCollection(inner) && !sharedCollectionOf(inner) || hasFn(inner)) {
+      fail(item, 'destructuring optional elements of this type is unsupported; read them by index');
+    }
+    const whole = checker.getNonNullableType(checker.getTypeAtLocation(item.parent));
+    const members = checker.getIndexTypeOfType(whole, ts.IndexKind.Number);
+    const mayBeNull = !members || (members.isUnion() ? members.types : [members]).some(part => part.flags & ts.TypeFlags.Null);
+    const read = nullishOf(element) ? { type: element, ir }
+      : mayBeNull ? { type: `nullish<${inner}>`, ir: { ...ir, nullable: true } } : { type: element, ir };
+    if (item.initializer) return bindTarget(item.name, elementDefault(item, read, locals), mutable, locals);
+    if (!ts.isIdentifier(item.name)) {
+      fail(item, 'a nested pattern of an array element needs a default value (the element may be missing)');
+    }
+    const declared = valueType(checker.getTypeAtLocation(item.name));
+    if (declared === read.type) return bindTarget(item.name, read, mutable, locals);
+    // (A required element of a tuple is always there.)
+    if (nullishOf(read.type) && declared === element && checker.isTupleType(whole) && position < whole.target.minLength) {
+      return bindTarget(item.name, { type: element, ir: { kind: 'unwrap', value: read.ir } }, mutable, locals);
+    }
+    fail(item, 'destructured array element may be missing (JavaScript then reads undefined), but its checked type '
+      + typeName(checker.getTypeAtLocation(item.name)) + ' excludes undefined (noUncheckedIndexedAccess is off); give it a default value or read it by index');
   }
 
   // `const [all, first, second] = match` (also a `for...of` binding over `matchAll`): each name is
