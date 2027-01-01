@@ -821,6 +821,36 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     for (const field of info.fields.values()) unify(info.dict, field);
     return info.dict;
   }
+  // `{ ...value }`: the literal `root` gets the properties of the plain objects that the value may be.
+  // Whether it is only such objects (or nothing at all).
+  function spreadRecord(root, property, facts, s) {
+    if (facts.some(fact => !/^(?:record:|undefined$|null$)/u.test(fact))) return false;
+    const missing = facts.some(fact => !fact.startsWith('record:'));
+    for (const source of recordsOf(facts)) {
+      if (find(source) === find(root)) continue;
+      const from = recordInfo(source);
+      if (from.dict !== undefined) {
+        makeDictionary(root, from.dict);
+        continue;
+      }
+      for (const [key, field] of from.fields) {
+        const into = recordInfo(root);
+        if (into.dict === undefined && !into.fields.has(key)) {
+          const made = slot(`field:${nodeId(property)}:${key}${s}`, key);
+          into.fields.set(key, made);
+          changed = true;
+          if (missing || from.optional.has(key)) {
+            into.optional.add(key);
+            addAbsent(made, ['undefined']);
+          }
+        }
+        // (The spread copies references to what the properties hold.)
+        if (collectionFacts(read(field)).length) sharing.aliased.push(collectionFacts(read(field)));
+        add(into.dict ?? into.fields.get(key), read(field));
+      }
+    }
+    return true;
+  }
   // A field of a record; one the record's literals lack is optional (absent until written).
   function recordField(root, key) {
     const info = recordInfo(root);
@@ -4360,6 +4390,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         recordLiterals.set(nodeId(node) + s, [node, root]);
         recordInfo(root);
         for (const property of node.properties) {
+          if (ts.isSpreadAssignment(property)) {
+            if (spreadRecord(root, property, typeOf(property.expression, context), s)) continue;
+            note(property, 'an object spread of something other than plain objects');
+            return [];
+          }
           const name = property.name;
           const key = name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) ? name.text : undefined;
           let value;

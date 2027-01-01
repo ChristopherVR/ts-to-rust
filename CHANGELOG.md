@@ -1675,6 +1675,22 @@ Host APIs:
 - `JSON.stringify` with a replacer function of an object whose arrays the program shares is refused. The Rust program stopped there.
 - Converting a large program takes less time: its names are looked up in one walk of the program, and what has to be shared is
   found in fewer passes.
+- Objects of several types held together (a `TextRun` given where its `RunFormatting` is taken, or a union whose objects
+  change) can have properties deleted (`delete run.color`) and written by key (`run[key] = true`), and several of them can be
+  spread in one literal (`{ ...base, ...own }`), also one that may be `undefined`. Deleting could stop the Rust program before.
+- Functions that merge the properties that are not `undefined` (`mergeDefined(base, own)`), or copy them one key at a time
+  (`if (from[key] !== undefined) to[key] = from[key]`), are written out for the types they are called with.
+- `{ ...(options ?? {}), id }` and `{ ...(options || {}) }` convert as `{ ...options, id }`, and `{ ...{ a: 1 }, ...rest }` where
+  the first literal has only some of the properties of the object made.
+- `for (const key in object)` over an object of declared properties, and `const { a, ...rest } = object` whose `rest` is given
+  where the wider type is expected.
+- An object keeps a property that its type does not declare where that is a union (`soft?: true | readonly number[]`).
+- `{ ...item }` of an object the program changes is no longer refused for a property that may be `undefined`, where no code can
+  set that property to `undefined`.
+- `Object.hasOwn(table, key)` and `JSON.stringify(items)` beside code that changes the object, and functions that return
+  functions through other functions.
+- Packages compiled with `--compile-package`: object spreads get a type, and so do helpers that merge two objects with
+  `for...in` loops. A merge of an object with a prototype is still refused.
 
 ## 0.1.0
 

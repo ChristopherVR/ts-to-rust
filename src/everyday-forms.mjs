@@ -7,6 +7,7 @@
 //   Array.from<number>({ length: n }).fill(0)  Array.from({ length: n }, () => 0)
 //   (c ? set : map).has(k)                (c ? set.has(k) : map.has(k))
 //   { ...{ a, b }, c }                    { a, b, c }
+//   { ...(options ?? {}), c }             { ...options, c }
 //   const xs = c ? [] : list();           const xs = c ? [] as T[] : list();
 //   Array.from({ length: n }, worker)     Array.from({ length: n }, () => worker())
 //   function* g(n: number) { n = f(n); }  function* g(p: number) { let n: typeof p = p; n = f(n); }
@@ -22,6 +23,8 @@
 //   interface P { a: X; [k: string]: unknown }  interface P { a: X }, where nothing uses the rest
 //   type P = Record<string, X | Y> & { a?: X }  type P = Record<string, X | Y>, reading `p.a as X`
 //   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
+//   const { a: _a, ...rest } = o.t ?? {}; o.t = rest;  const rest: T = { ...(o.t ?? {}) }; delete rest.a; o.t = rest;
+//   for (const key in object) f(key);     for (const key of Object.keys(object)) f(key);
 //   list.forEach((x, i) => (out[i] = x))  list.forEach((x, i) => { out[i] = x; })
 //   delete dictionary.key                 delete dictionary['key']
 //   Object.values(slots)                  (Object.values(slots) as Slot[]), which TypeScript types any[] of an interface
@@ -58,7 +61,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 // Those that types written in place of a type parameter can call for (src/specialize.mjs).
 export const SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
@@ -869,6 +872,98 @@ function restParts(node, checker) {
     { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(';') ? '' : ';'} ${keyword}${parts.reads.join(', ')};${parts.deletes}` }];
 }
 
+// `for...in` over an object of declared properties: the names it has when the loop starts. One that
+// the body may have deleted by its turn is left out.
+function objectKeyLoops(node, list, { checker, isLibrary }) {
+  if (!ts.isForInStatement(node) || !ts.isVariableDeclarationList(node.initializer) || !(node.initializer.flags & ts.NodeFlags.BlockScoped)) return;
+  const source = bare(node.expression);
+  if (!ts.isIdentifier(source) && !(ts.isPropertyAccessExpression(source) && !source.questionDotToken && ts.isIdentifier(source.expression))) return;
+  const given = checker.getTypeAtLocation(source);
+  const type = checker.getNonNullableType(given);
+  if (!(type.flags & ts.TypeFlags.Object) || checker.isArrayLikeType(type) || checker.getIndexInfosOfType(type).length || type.getCallSignatures().length
+      || type.symbol?.flags & ts.SymbolFlags.Class || !checker.getPropertiesOfType(type).length
+      || type.symbol?.declarations?.some(declaration => isLibrary(declaration.getSourceFile()) && !ts.isMappedTypeNode(declaration))) return;
+  const text = source.getText();
+  const name = node.initializer.declarations[0].name.getText();
+  // (A call could reach the object too, other than one of a built-in function that calls nothing back.)
+  const quiet = call => {
+    const declaration = checker.getResolvedSignature(call)?.declaration;
+    return Boolean(declaration) && isLibrary(declaration.getSourceFile()) && !/^(?:Reflect|Object)\b/u.test(call.expression.getText())
+      && call.arguments.every(argument => !checker.getTypeAtLocation(argument).getCallSignatures().length);
+  };
+  let deletes = false;
+  (function visit(child) {
+    if (ts.isDeleteExpression(child) || ts.isCallExpression(child) && !quiet(child)) deletes = true;
+    else ts.forEachChild(child, visit);
+  })(node.statement);
+  const anywhere = deletes && /\bdelete\b|\bReflect\b/u.test(node.getSourceFile().text);
+  const [inWord] = node.getChildren().filter(child => child.kind === K.InKeyword);
+  list.push({ start: inWord.getStart(), end: node.expression.end, text: `of Object.keys(${text}${given === type ? '' : ' ?? {}'})` });
+  if (anywhere) {
+    const test = `if (!(${name} in ${text}${given === type ? '' : '!'})) continue;`;
+    list.push(ts.isBlock(node.statement) ? { start: node.statement.getStart() + 1, end: node.statement.getStart() + 1, text: ` ${test}` }
+      : { start: node.statement.getStart(), end: node.statement.getStart(), text: `{ ${test} ` });
+    if (!ts.isBlock(node.statement)) list.push({ start: node.statement.end, end: node.statement.end, text: ' }' });
+  }
+}
+
+// The rest of an object given where one of the wider type is expected, in a program that deletes
+// properties of such objects: a copy of the object, from which the named properties are deleted.
+// (The object then has one type wherever it is held.)
+function widerRests(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || !ts.isObjectBindingPattern(node.name) || !node.initializer || node.type
+      || !node.name.elements.at(-1)?.dotDotDotToken || node.name.elements.length < 2) return;
+  const statement = node.parent.parent;
+  if (!ts.isVariableStatement(statement) || statement.modifiers?.length || node.parent.declarations.length !== 1
+      || !(ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent))) return;
+  const named = node.name.elements.slice(0, -1);
+  const rest = node.name.elements.at(-1).name;
+  if (named.some(element => !ts.isIdentifier(element.name) || element.initializer || element.propertyName && !ts.isIdentifier(element.propertyName))) return;
+  const symbols = new Set(named.map(element => checker.getSymbolAtLocation(element.name)));
+  const kept = checker.getSymbolAtLocation(rest);
+  let used = false;
+  const wanted = new Set();
+  (function visit(child) {
+    if (ts.isIdentifier(child) && child.parent.parent !== node.name) {
+      const symbol = checker.getSymbolAtLocation(child);
+      if (symbols.has(symbol)) used = true;
+      const given = symbol === kept && ts.isExpression(child) && checker.getContextualType(child);
+      if (given) wanted.add(checker.getNonNullableType(given));
+    }
+    ts.forEachChild(child, visit);
+  })(statement.parent);
+  const deleted = deletedFrom(node.getSourceFile(), checker);
+  const [type, ...others] = [...wanted].filter(type => deleted.has(propertyNames(type, checker)));
+  if (used || !type || others.length || type === checker.getTypeAtLocation(rest)) return;
+  const names = named.map(element => (element.propertyName ?? element.name).text);
+  if (!names.every(name => checker.getPropertyOfType(type, name)?.flags & ts.SymbolFlags.Optional)) return;
+  list.push({ start: node.name.getStart(), end: node.initializer.getStart(), text: `${rest.text}: ${printed(checker, type, node)} = { ...(` },
+    { start: node.initializer.end, end: node.initializer.end, text: ') }' },
+    { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(';') ? '' : ';'}${names.map(name => ` delete ${rest.text}.${name};`).join('')}` });
+}
+
+const propertyNames = (type, checker) => checker.getPropertiesOfType(type).map(property => property.name).sort().join();
+
+// The objects that a file deletes properties of, by the names of their properties (`theme` of
+// `const theme = { ...prior, ...own }; delete theme.cs; result.theme = theme;` has a type of its own).
+const DELETED = new WeakMap();
+function deletedFrom(file, checker) {
+  let types = DELETED.get(file);
+  if (types?.checker === checker) return types.found;
+  types = { checker, found: new Set() };
+  if (file.text.includes('delete ')) {
+    (function visit(node) {
+      const target = ts.isDeleteExpression(node) && bare(node.expression);
+      if (target && ts.isPropertyAccessExpression(target)) {
+        types.found.add(propertyNames(checker.getNonNullableType(checker.getTypeAtLocation(target.expression)), checker));
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  DELETED.set(file, types);
+  return types.found;
+}
+
 // An assignment as the whole body of an arrow `forEach` calls: its value goes nowhere, so it is a
 // statement.
 function statementCallbacks(node, list, { checker, isLibrary }) {
@@ -1167,6 +1262,20 @@ function literalSpreads(node, list) {
         || ts.isPropertyAssignment(property) && property.name.text !== '__proto__')) return;
   list.push({ start: node.getStart(), end: literal.properties[0].getStart(), text: '' },
     { start: literal.properties.at(-1).end, end: node.end, text: '' });
+}
+
+// `{ ...(options ?? {}) }`, `{ ...(options || {}) }`: spreading an object that is not there copies nothing either.
+function emptySpreads(node, list, { checker }) {
+  if (!ts.isSpreadAssignment(node)) return;
+  const choice = strip(node.expression);
+  if (!ts.isBinaryExpression(choice) || ![K.QuestionQuestionToken, K.BarBarToken].includes(choice.operatorToken.kind)) return;
+  const other = strip(choice.right);
+  if (!ts.isObjectLiteralExpression(other) || other.properties.length) return;
+  const type = checker.getTypeAtLocation(choice.left);
+  const parts = type.isUnion() ? type.types : [type];
+  if (!parts.every(part => part.flags & (ts.TypeFlags.Object | ts.TypeFlags.Undefined | ts.TypeFlags.Null))
+      || !parts.some(part => part.flags & ts.TypeFlags.Object)) return;
+  list.push({ start: node.expression.getStart(), end: node.expression.end, text: choice.left.getText() });
 }
 
 // `test ? [] : list()`: an empty array nothing gives a type is one of the kind beside it.

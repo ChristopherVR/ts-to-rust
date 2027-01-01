@@ -2,10 +2,16 @@
 import assert from 'node:assert/strict';
 import { dependencies, runRustMain, success, workspace } from './host.mjs';
 
-// Runs the script both ways, and gives its Rust.
-export function script(t, source) {
+// Runs the script both ways, and gives its Rust. `compilerOptions` override the strict defaults in
+// tsconfig.json (`{ exactOptionalPropertyTypes: false }`).
+export function script(t, source, compilerOptions = {}) {
   const space = workspace(t);
   space.write('entry.ts', source);
+  if (Object.keys(compilerOptions).length) {
+    const config = JSON.parse(space.read('tsconfig.json'));
+    Object.assign(config.compilerOptions, compilerOptions);
+    space.write('tsconfig.json', JSON.stringify(config));
+  }
   const node = success(space.run(process.execPath, ['--experimental-transform-types', '--no-warnings', 'entry.ts']));
   success(space.compile());
   const rust = space.read('generated.rs');
