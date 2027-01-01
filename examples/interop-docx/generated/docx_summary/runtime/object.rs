@@ -31,7 +31,9 @@
 
 use ::std::cell::{Cell, OnceCell, RefCell};
 use ::std::sync::atomic::{AtomicBool, Ordering};
-use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
+use ::std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak,
+};
 use ::std::vec::Vec;
 
 /// The object type of one class hierarchy (the enum of its concrete classes).
@@ -298,7 +300,11 @@ impl<T: Object> WeakHandle<T> {
     /// counts as one held from outside, which keeps the object alive.
     pub fn upgrade(&self) -> Option<Handle<T>> {
         let node = self.0.upgrade()?;
-        let reclaimed = node.value.read().unwrap_or_else(PoisonError::into_inner).is_none();
+        let reclaimed = node
+            .value
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none();
         if reclaimed { None } else { Some(Handle(node)) }
     }
 
@@ -407,7 +413,9 @@ impl<O: Holds> Shared<O> {
     }
 
     pub fn set(&self, value: O::Value) {
-        let old = self.0.with_mut(|object| ::core::mem::replace(object.value_mut(), value));
+        let old = self
+            .0
+            .with_mut(|object| ::core::mem::replace(object.value_mut(), value));
         drop(old);
     }
 
@@ -550,7 +558,11 @@ impl<S: Send + Sync + 'static> Frame<S> {
     /// frame when it suspends) in a cell the body owns and the frame traces while the
     /// body is its only holder. The value never changes: the body and the functions read
     /// it through a borrow of the cell, so the handles it holds are the cell's own.
-    pub fn local<V: Send + Sync + 'static>(&self, value: V, trace: fn(&V, &mut Tracer)) -> FrameLocal<V> {
+    pub fn local<V: Send + Sync + 'static>(
+        &self,
+        value: V,
+        trace: fn(&V, &mut Tracer),
+    ) -> FrameLocal<V> {
         let cell = Arc::new(LocalCell { value, trace });
         let traced: Arc<dyn Traced> = cell.clone();
         let mut locals = self.0.locals.lock().unwrap_or_else(PoisonError::into_inner);
@@ -709,7 +721,9 @@ pub trait Locked {
 
 impl<T: Object> Erased for Node<T> {
     fn buffer_once(&self) -> bool {
-        T::CYCLIC && !self.buffered.load(Ordering::Relaxed) && !self.buffered.swap(true, Ordering::Relaxed)
+        T::CYCLIC
+            && !self.buffered.load(Ordering::Relaxed)
+            && !self.buffered.swap(true, Ordering::Relaxed)
     }
 
     fn unbuffer(&self) {
@@ -832,7 +846,9 @@ fn run(collector: &Collector, running: ::std::sync::MutexGuard<'_, ()>) {
     // it) for the next collection.
     let (visited, survivors) = scan(roots);
     drop(running);
-    collector.threshold.set(visited.saturating_add(survivors).max(MIN_THRESHOLD));
+    collector
+        .threshold
+        .set(visited.saturating_add(survivors).max(MIN_THRESHOLD));
 }
 
 /// Each frontier holds its references at stable addresses until the write
@@ -875,7 +891,10 @@ fn scan(roots: Vec<Weak<dyn Erased>>) -> (usize, usize) {
         edges: Vec::with_capacity(nodes.len()),
     };
     let mut starts = Vec::with_capacity(nodes.len() + 1);
-    let first = Batch { nodes, next: OnceCell::new() };
+    let first = Batch {
+        nodes,
+        next: OnceCell::new(),
+    };
     let mut batch = &first;
     let mut nodes = Vec::with_capacity(first.nodes.len());
     let mut locked = Vec::with_capacity(first.nodes.len());
@@ -892,10 +911,12 @@ fn scan(roots: Vec<Weak<dyn Erased>>) -> (usize, usize) {
         if tracer.found.is_empty() {
             break;
         }
-        batch = batch.next.get_or_init(|| Box::new(Batch {
-            nodes: ::std::mem::take(&mut tracer.found),
-            next: OnceCell::new(),
-        }));
+        batch = batch.next.get_or_init(|| {
+            Box::new(Batch {
+                nodes: ::std::mem::take(&mut tracer.found),
+                next: OnceCell::new(),
+            })
+        });
     }
     starts.push(tracer.edges.len());
     // Alive: an object the collector could not lock, one with a handle held from outside

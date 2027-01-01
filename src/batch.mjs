@@ -10,6 +10,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Worker, parentPort } from 'node:worker_threads';
 import { convert, writeAtomically } from './convert.mjs';
+import { NO_RUSTFMT, formatAll } from './format.mjs';
 import { withFilesUnchanged } from './lib-cache.mjs';
 import { resetUnitCache } from './package-units.mjs';
 
@@ -62,7 +63,7 @@ export async function runBatch(args, module) {
         project: { type: 'string' }, emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
         'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },
         'interop-package': { type: 'string', multiple: true }, 'builtin-package': { type: 'string', multiple: true },
-        'isolated-exports': { type: 'boolean' }, 'virtual-clock': { type: 'boolean' }, 'single-file': { type: 'boolean', default: true }, target: { type: 'string' }, help: { type: 'boolean' } },
+        'isolated-exports': { type: 'boolean' }, 'virtual-clock': { type: 'boolean' }, 'single-file': { type: 'boolean', default: true }, 'no-format': { type: 'boolean' }, target: { type: 'string' }, help: { type: 'boolean' } },
     });
     if (values.help) return { status: 0, stdout: usage + '\n', stderr: '' };
     if (!values['output-dir'] || !positionals.length || values.jobs !== undefined && !/^[1-9]\d{0,2}$/u.test(values.jobs)
@@ -93,6 +94,7 @@ export async function runBatch(args, module) {
       : Math.max(1, Math.min(availableParallelism(), Math.floor(freemem() / THREAD_BYTES))));
     const results = await convertAll(jobs, options, threads, module);
     const refused = results.filter(({ error }) => error !== undefined);
+    const formatted = values['no-format'] || await formatAll(results.filter(({ error }) => error === undefined).map(({ output }) => output), Math.min(threads, availableParallelism()));
     if (values.report) {
       writeAtomically(resolve(values.report), JSON.stringify(results.map(({ input, output, ms, error }) => ({
         input: relative(root, input).replaceAll(sep, '/'), ...error === undefined ? { status: 'converted', output: relative(resolve(values['output-dir']), output).replaceAll(sep, '/') }
@@ -100,7 +102,7 @@ export async function runBatch(args, module) {
     }
     return { status: refused.length ? 1 : 0,
       stdout: `Converted ${files.length - refused.length} of ${files.length} files in ${((performance.now() - started) / 1000).toFixed(1)} s${skipped.length ? `, leaving out ${skipped.length} test files` : ''}.\n`,
-      stderr: refused.map(({ input, error }) => `${relative(root, input).replaceAll(sep, '/')}: refused\n  ${error.trimEnd().replaceAll('\n', '\n  ')}\n`).join('') };
+      stderr: refused.map(({ input, error }) => `${relative(root, input).replaceAll(sep, '/')}: refused\n  ${error.trimEnd().replaceAll('\n', '\n  ')}\n`).join('') + (formatted ? '' : NO_RUSTFMT) };
   } catch (error) {
     return { status: 1, stdout: '', stderr: `${error.message}\n` };
   }

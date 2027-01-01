@@ -45,7 +45,9 @@ fn shortest(value: f64) -> (::std::string::String, i32) {
         .split_once('e')
         .expect("LowerExp always writes an exponent");
     let mut digits: ::std::string::String = mantissa.chars().filter(|c| *c != '.').collect();
-    let exponent: i32 = exponent.parse().expect("LowerExp writes a decimal exponent");
+    let exponent: i32 = exponent
+        .parse()
+        .expect("LowerExp writes a decimal exponent");
     even_tie(value.abs(), &mut digits, exponent);
     (digits, exponent)
 }
@@ -73,7 +75,11 @@ pub(super) fn number_text(value: f64) -> ::std::vec::Vec<u16> {
             let point = if rest.is_empty() { "" } else { "." };
             ::std::format!("{first}{point}{rest}e{sign}{}", (n - 1).abs())
         };
-        if value < 0.0 { ::std::format!("-{body}") } else { body }
+        if value < 0.0 {
+            ::std::format!("-{body}")
+        } else {
+            body
+        }
     };
     text.encode_utf16().collect()
 }

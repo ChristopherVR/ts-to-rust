@@ -41,9 +41,9 @@ fn find_units(remaining: &[u16], needle: &[u16]) -> Option<usize> {
     // Common short separators and tags need no prefix allocation. Bound
     // the amount of work per position even on repeated prefixes.
     if needle.len() <= 16 {
-        return remaining.windows(needle.len()).position(|part| {
-            part[0] == needle[0] && part == needle
-        });
+        return remaining
+            .windows(needle.len())
+            .position(|part| part[0] == needle[0] && part == needle);
     }
     // A prefix table lets mismatches reuse matching units instead of rescanning the haystack.
     let mut prefix = ::std::vec![0_usize; needle.len()];

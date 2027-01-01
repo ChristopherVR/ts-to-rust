@@ -125,9 +125,9 @@ pub(super) fn parse_int(text: &[u16], radix: f64) -> f64 {
             }
         }
         if overflow {
-            digits
-                .iter()
-                .fold(0.0, |value, digit| value * f64::from(radix) + f64::from(*digit))
+            digits.iter().fold(0.0, |value, digit| {
+                value * f64::from(radix) + f64::from(*digit)
+            })
         } else {
             exact as f64
         }
@@ -291,7 +291,9 @@ pub(super) fn parse_float(text: &[u16]) -> f64 {
     }
     if end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
         let mut exponent_end = end + 1;
-        if exponent_end < bytes.len() && (bytes[exponent_end] == b'+' || bytes[exponent_end] == b'-') {
+        if exponent_end < bytes.len()
+            && (bytes[exponent_end] == b'+' || bytes[exponent_end] == b'-')
+        {
             exponent_end += 1;
         }
         let digits = exponent_end;
@@ -329,7 +331,11 @@ pub(super) fn json_quote(out: &mut Vec<u16>, text: &[u16]) {
             0x0D => out.extend_from_slice(&[92, 114]),
             0x09 => out.extend_from_slice(&[92, 116]),
             0..=0x1F => hex(out, unit),
-            0xD800..=0xDBFF if text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next)) => {
+            0xD800..=0xDBFF
+                if text
+                    .get(index + 1)
+                    .is_some_and(|next| (0xDC00..0xE000).contains(next)) =>
+            {
                 out.extend_from_slice(&text[index..index + 2]);
                 index += 1;
             }

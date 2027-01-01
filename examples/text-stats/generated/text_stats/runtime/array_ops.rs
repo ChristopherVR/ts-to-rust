@@ -13,7 +13,9 @@ pub(super) fn slice<T: ::core::clone::Clone>(
             position.trunc()
         };
         if position < 0.0 {
-            items.len().saturating_sub((-position).min(usize::MAX as f64) as usize)
+            items
+                .len()
+                .saturating_sub((-position).min(usize::MAX as f64) as usize)
         } else {
             (position.min(usize::MAX as f64) as usize).min(items.len())
         }
@@ -31,7 +33,12 @@ pub(super) fn timsort<E>(
     length: usize,
     compare: &mut dyn FnMut(usize, usize) -> ::core::result::Result<f64, E>,
 ) -> ::core::result::Result<::std::vec::Vec<usize>, E> {
-    let mut sort = TimSort { work: (0..length).collect(), runs: ::std::vec::Vec::new(), min_gallop: 7, compare };
+    let mut sort = TimSort {
+        work: (0..length).collect(),
+        runs: ::std::vec::Vec::new(),
+        min_gallop: 7,
+        compare,
+    };
     if length < 2 {
         return Ok(sort.work);
     }
@@ -107,7 +114,12 @@ impl<E> TimSort<'_, E> {
         Ok(run)
     }
 
-    fn binary_insertion_sort(&mut self, low: usize, start: usize, high: usize) -> ::core::result::Result<(), E> {
+    fn binary_insertion_sort(
+        &mut self,
+        low: usize,
+        start: usize,
+        high: usize,
+    ) -> ::core::result::Result<(), E> {
         let mut start = if low == start { start + 1 } else { start };
         while start < high {
             let mut left = low;
@@ -317,7 +329,13 @@ impl<E> TimSort<'_, E> {
         Ok(offset)
     }
 
-    fn merge_low(&mut self, base_a: usize, mut length_a: usize, base_b: usize, mut length_b: usize) -> ::core::result::Result<(), E> {
+    fn merge_low(
+        &mut self,
+        base_a: usize,
+        mut length_a: usize,
+        base_b: usize,
+        mut length_b: usize,
+    ) -> ::core::result::Result<(), E> {
         let temp: ::std::vec::Vec<usize> = self.work[base_a..base_a + length_a].to_vec();
         let mut dest = base_a;
         let mut cursor_temp = 0;
@@ -377,7 +395,8 @@ impl<E> TimSort<'_, E> {
                     let key = self.work[cursor_b];
                     wins_a = self.gallop_right_in(Some(&temp), key, cursor_temp, length_a, 0)?;
                     if wins_a > 0 {
-                        self.work[dest..dest + wins_a].copy_from_slice(&temp[cursor_temp..cursor_temp + wins_a]);
+                        self.work[dest..dest + wins_a]
+                            .copy_from_slice(&temp[cursor_temp..cursor_temp + wins_a]);
                         dest += wins_a;
                         cursor_temp += wins_a;
                         length_a -= wins_a;
@@ -422,12 +441,19 @@ impl<E> TimSort<'_, E> {
             self.work.copy_within(cursor_b..cursor_b + length_b, dest);
             self.work[dest + length_b] = temp[cursor_temp];
         } else if length_a > 0 {
-            self.work[dest..dest + length_a].copy_from_slice(&temp[cursor_temp..cursor_temp + length_a]);
+            self.work[dest..dest + length_a]
+                .copy_from_slice(&temp[cursor_temp..cursor_temp + length_a]);
         }
         Ok(())
     }
 
-    fn merge_high(&mut self, base_a: usize, mut length_a: usize, base_b: usize, mut length_b: usize) -> ::core::result::Result<(), E> {
+    fn merge_high(
+        &mut self,
+        base_a: usize,
+        mut length_a: usize,
+        base_b: usize,
+        mut length_b: usize,
+    ) -> ::core::result::Result<(), E> {
         let temp: ::std::vec::Vec<usize> = self.work[base_b..base_b + length_b].to_vec();
         // Cursors are one past the position they name, so they never go below zero.
         let mut dest = base_b + length_b;
@@ -509,7 +535,8 @@ impl<E> TimSort<'_, E> {
                     if wins_b > 0 {
                         dest -= wins_b;
                         cursor_temp -= wins_b;
-                        self.work[dest..dest + wins_b].copy_from_slice(&temp[cursor_temp..cursor_temp + wins_b]);
+                        self.work[dest..dest + wins_b]
+                            .copy_from_slice(&temp[cursor_temp..cursor_temp + wins_b]);
                         length_b -= wins_b;
                         if length_b == 1 {
                             break 'merge true;

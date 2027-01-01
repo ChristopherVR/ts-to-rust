@@ -29,7 +29,7 @@
     unused_assignments,
     unused_imports,
     unused_mut,
-    unused_variables,
+    unused_variables
 )]
 
 use self::__tsr_date::Date;
@@ -62,7 +62,13 @@ const fn __tsr_utf16_len(text: &str) -> usize {
     let (mut at, mut len) = (0, 0);
     while at < bytes.len() {
         // A character of four bytes takes two units; the later bytes of a character take none.
-        len += if bytes[at] >= 0xF0 { 2 } else if bytes[at] & 0xC0 == 0x80 { 0 } else { 1 };
+        len += if bytes[at] >= 0xF0 {
+            2
+        } else if bytes[at] & 0xC0 == 0x80 {
+            0
+        } else {
+            1
+        };
         at += 1;
     }
     len
@@ -101,8 +107,9 @@ const fn __tsr_utf16<const LEN: usize>(text: &str) -> [u16; LEN] {
 /// The parts of a template or a `+` of strings, joined from left to right.
 macro_rules! join_text {
     ($first:expr $(, $part:expr)+ $(,)?) => {{
-        let mut text: Vec<u16> = $first;
-        $(text.extend_from_slice($part);)+
+        // (Text of its own is added to where it is, borrowed text is copied first.)
+        let mut text: Vec<u16> = Into::into($first);
+        $(text.extend_from_slice(&$part);)+
         text
     }};
 }
@@ -165,22 +172,36 @@ impl JsErrorTsrObject {
     }
     pub fn ref_tsr_own_message(&self) -> &bool {
         match self {
-            Self::InventoryError { tsr_own_message, .. } | Self::OutOfStockError { tsr_own_message, .. } => tsr_own_message,
+            Self::InventoryError {
+                tsr_own_message, ..
+            }
+            | Self::OutOfStockError {
+                tsr_own_message, ..
+            } => tsr_own_message,
         }
     }
     pub fn mut_tsr_own_message(&mut self) -> &mut bool {
         match self {
-            Self::InventoryError { tsr_own_message, .. } | Self::OutOfStockError { tsr_own_message, .. } => tsr_own_message,
+            Self::InventoryError {
+                tsr_own_message, ..
+            }
+            | Self::OutOfStockError {
+                tsr_own_message, ..
+            } => tsr_own_message,
         }
     }
     pub fn ref_tsr_cause(&self) -> &Option<Error> {
         match self {
-            Self::InventoryError { tsr_cause, .. } | Self::OutOfStockError { tsr_cause, .. } => tsr_cause,
+            Self::InventoryError { tsr_cause, .. } | Self::OutOfStockError { tsr_cause, .. } => {
+                tsr_cause
+            }
         }
     }
     pub fn mut_tsr_cause(&mut self) -> &mut Option<Error> {
         match self {
-            Self::InventoryError { tsr_cause, .. } | Self::OutOfStockError { tsr_cause, .. } => tsr_cause,
+            Self::InventoryError { tsr_cause, .. } | Self::OutOfStockError { tsr_cause, .. } => {
+                tsr_cause
+            }
         }
     }
 }
@@ -323,7 +344,8 @@ pub fn inventory_error_new(message: Vec<u16>) -> JsError {
     let mut field_name: Vec<u16>;
     let mut field_message: Vec<u16>;
     let mut field_tsru_ownu_message: bool;
-    #[allow(unused_assignments)] let mut field_tsru_cause: Option<Error> = None;
+    #[allow(unused_assignments)]
+    let mut field_tsru_cause: Option<Error> = None;
     field_name = js!("Error").to_vec();
     field_message = vec![];
     field_tsru_ownu_message = false;
@@ -331,7 +353,12 @@ pub fn inventory_error_new(message: Vec<u16>) -> JsError {
     field_message = message.clone();
     field_tsru_ownu_message = true;
     field_name = js!("InventoryError").to_vec();
-    let this: JsError = Handle::new(JsErrorTsrObject::InventoryError { name: field_name, message: field_message, tsr_own_message: field_tsru_ownu_message, tsr_cause: field_tsru_cause });
+    let this: JsError = Handle::new(JsErrorTsrObject::InventoryError {
+        name: field_name,
+        message: field_message,
+        tsr_own_message: field_tsru_ownu_message,
+        tsr_cause: field_tsru_cause,
+    });
     this
 }
 
@@ -339,8 +366,16 @@ pub fn out_of_stock_error_new(sku: Vec<u16>, requested: f64, available: f64) -> 
     let mut field_name: Vec<u16>;
     let mut field_message: Vec<u16>;
     let mut field_tsru_ownu_message: bool;
-    #[allow(unused_assignments)] let mut field_tsru_cause: Option<Error> = None;
-    let message_1: Vec<u16> = join_text!(vec![], sku.as_slice(), js!(": requested "), (__tsr_int_ops::number_text(requested)).as_slice(), js!(", only "), (__tsr_int_ops::number_text(available)).as_slice(), js!(" in stock"));
+    #[allow(unused_assignments)]
+    let mut field_tsru_cause: Option<Error> = None;
+    let message_1: Vec<u16> = join_text!(
+        sku.as_slice(),
+        js!(": requested "),
+        __tsr_int_ops::number_text(requested),
+        js!(", only "),
+        __tsr_int_ops::number_text(available),
+        js!(" in stock")
+    );
     field_name = js!("Error").to_vec();
     field_message = vec![];
     field_tsru_ownu_message = false;
@@ -349,7 +384,12 @@ pub fn out_of_stock_error_new(sku: Vec<u16>, requested: f64, available: f64) -> 
     field_tsru_ownu_message = true;
     field_name = js!("InventoryError").to_vec();
     field_name = js!("OutOfStockError").to_vec();
-    let this: JsError = Handle::new(JsErrorTsrObject::OutOfStockError { name: field_name, message: field_message, tsr_own_message: field_tsru_ownu_message, tsr_cause: field_tsru_cause });
+    let this: JsError = Handle::new(JsErrorTsrObject::OutOfStockError {
+        name: field_name,
+        message: field_message,
+        tsr_own_message: field_tsru_ownu_message,
+        tsr_cause: field_tsru_cause,
+    });
     this
 }
 
@@ -358,7 +398,13 @@ pub fn item_price_on(this: &Item, __day: Date) -> f64 {
     this.with(|o| *o.ref_unit_cents())
 }
 
-pub fn book_new(sku: Vec<u16>, name: Vec<u16>, unit_cents: f64, quantity: f64, author: Vec<u16>) -> Item {
+pub fn book_new(
+    sku: Vec<u16>,
+    name: Vec<u16>,
+    unit_cents: f64,
+    quantity: f64,
+    author: Vec<u16>,
+) -> Item {
     let mut field_sku: Vec<u16>;
     let mut field_name: Vec<u16>;
     let mut field_unit_cents: f64;
@@ -373,7 +419,13 @@ pub fn book_new(sku: Vec<u16>, name: Vec<u16>, unit_cents: f64, quantity: f64, a
     field_unit_cents = unit_cents_2;
     field_quantity = quantity_2;
     field_author = author.clone();
-    let this: Item = Handle::new(ItemTsrObject::Book { sku: field_sku, name: field_name, unit_cents: field_unit_cents, quantity: field_quantity, author: field_author });
+    let this: Item = Handle::new(ItemTsrObject::Book {
+        sku: field_sku,
+        name: field_name,
+        unit_cents: field_unit_cents,
+        quantity: field_quantity,
+        author: field_author,
+    });
     this
 }
 
@@ -381,7 +433,13 @@ pub fn book_get_category(_this: &Item) -> Vec<u16> {
     js!("book").to_vec()
 }
 
-pub fn perishable_new(sku: Vec<u16>, name: Vec<u16>, unit_cents: f64, quantity: f64, best_before: Date) -> Item {
+pub fn perishable_new(
+    sku: Vec<u16>,
+    name: Vec<u16>,
+    unit_cents: f64,
+    quantity: f64,
+    best_before: Date,
+) -> Item {
     let mut field_sku: Vec<u16>;
     let mut field_name: Vec<u16>;
     let mut field_unit_cents: f64;
@@ -396,7 +454,13 @@ pub fn perishable_new(sku: Vec<u16>, name: Vec<u16>, unit_cents: f64, quantity: 
     field_unit_cents = unit_cents_3;
     field_quantity = quantity_3;
     field_best_before = best_before.clone();
-    let this: Item = Handle::new(ItemTsrObject::Perishable { sku: field_sku, name: field_name, unit_cents: field_unit_cents, quantity: field_quantity, best_before: field_best_before });
+    let this: Item = Handle::new(ItemTsrObject::Perishable {
+        sku: field_sku,
+        name: field_name,
+        unit_cents: field_unit_cents,
+        quantity: field_quantity,
+        best_before: field_best_before,
+    });
     this
 }
 
@@ -405,14 +469,34 @@ pub fn perishable_get_category(_this: &Item) -> Vec<u16> {
 }
 
 /// Half price within three days of the best-before date, free (to clear) after it.
-#[allow(clippy::manual_clamp, clippy::branches_sharing_code, clippy::manual_midpoint, clippy::manual_div_ceil)]
+#[allow(
+    clippy::manual_clamp,
+    clippy::branches_sharing_code,
+    clippy::manual_midpoint,
+    clippy::manual_div_ceil
+)]
 pub fn perishable_price_on(this: &Item, day: Date) -> f64 {
-    let days_left: f64 = ((this.with(|o| o.ref_best_before().clone()).time() - day.time()) / DAY_MS).floor();
+    let days_left: f64 =
+        ((this.with(|o| o.ref_best_before().clone()).time() - day.time()) / DAY_MS).floor();
     if days_left < 0.0 {
         return 0.0;
     }
     if days_left <= 3.0 {
-        return { let round_number = this.with(|o| *o.ref_unit_cents()) / 2_f64; if !round_number.is_finite() || round_number == 0.0 { round_number } else if (-0.5..0.0).contains(&round_number) { -0.0_f64 } else { let round_floor = round_number.floor(); if round_number - round_floor < 0.5 { round_floor } else { round_floor + 1.0 } } };
+        return {
+            let round_number = this.with(|o| *o.ref_unit_cents()) / 2_f64;
+            if !round_number.is_finite() || round_number == 0.0 {
+                round_number
+            } else if (-0.5..0.0).contains(&round_number) {
+                -0.0_f64
+            } else {
+                let round_floor = round_number.floor();
+                if round_number - round_floor < 0.5 {
+                    round_floor
+                } else {
+                    round_floor + 1.0
+                }
+            }
+        };
     }
     this.with(|o| *o.ref_unit_cents())
 }
@@ -422,35 +506,96 @@ pub fn inventory_new() -> Inventory {
     let mut field_movements: Vec<Movement>;
     field_items = Map::<Vec<u16>, Item>::new();
     field_movements = Vec::<Movement>::new();
-    let this: Inventory = Handle::new(InventoryTsrObject::Inventory { items: field_items, movements: field_movements });
+    let this: Inventory = Handle::new(InventoryTsrObject::Inventory {
+        items: field_items,
+        movements: field_movements,
+    });
     this
 }
 
 #[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 pub fn inventory_add(this: &Inventory, item: &Item, at: Date) -> Result<(), Error> {
-    if __tsr_object::operand((item.with(|o| o.ref_sku().clone())).as_slice(), |__tsr_key| this.with(|o| o.ref_items().has(__tsr_key))) {
-        return Err(__tsr_error_of(inventory_error_new(join_text!(js!("duplicate SKU ").to_vec(), (item.with(|o| o.ref_sku().clone())).as_slice()))));
+    if __tsr_object::operand(
+        (item.with(|o| o.ref_sku().clone())).as_slice(),
+        |__tsr_key| this.with(|o| o.ref_items().has(__tsr_key)),
+    ) {
+        return Err(__tsr_error_of(inventory_error_new(join_text!(
+            js!("duplicate SKU "),
+            item.with(|o| o.ref_sku().clone())
+        ))));
     }
-    { let arg0 = item.with(|o| o.ref_sku().clone()); let arg1 = item.clone(); this.with_mut(|o| { o.mut_items().set(arg0, arg1); }) };
-    { let arg0 = Movement { sku: item.with(|o| o.ref_sku().clone()), change: item.with(|o| *o.ref_quantity()), at: at.clone() }; this.with_mut(|o| o.mut_movements().push(arg0)) };
+    {
+        let arg0 = item.with(|o| o.ref_sku().clone());
+        let arg1 = item.clone();
+        this.with_mut(|o| {
+            o.mut_items().set(arg0, arg1);
+        })
+    };
+    {
+        let arg0 = Movement {
+            sku: item.with(|o| o.ref_sku().clone()),
+            change: item.with(|o| *o.ref_quantity()),
+            at: at.clone(),
+        };
+        this.with_mut(|o| o.mut_movements().push(arg0))
+    };
     Ok(())
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
+#[allow(
+    clippy::let_unit_value,
+    clippy::unit_arg,
+    clippy::unit_cmp,
+    clippy::nonminimal_bool,
+    clippy::overly_complex_bool_expr
+)]
 pub fn inventory_take(this: &Inventory, sku: Vec<u16>, count: f64, at: Date) -> Result<(), Error> {
     let item: Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
     if item.is_none() {
-        return Err(__tsr_error_of(inventory_error_new(join_text!(js!("unknown SKU ").to_vec(), sku.as_slice()))));
+        return Err(__tsr_error_of(inventory_error_new(join_text!(
+            js!("unknown SKU "),
+            sku
+        ))));
     }
     if (!(count.fract() == 0.0)) || (count <= 0.0) {
-        return Err(Error::new("RangeError", join_text!(js!("invalid count ").to_vec(), (__tsr_int_ops::number_text(count)).as_slice())));
+        return Err(Error::new(
+            "RangeError",
+            join_text!(js!("invalid count "), __tsr_int_ops::number_text(count)),
+        ));
     }
-    if count > item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity()) {
-        return Err(__tsr_error_of(out_of_stock_error_new(sku.clone(), count, item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity()))));
+    if count
+        > item
+            .as_ref()
+            .expect("value is not undefined")
+            .with(|o| *o.ref_quantity())
+    {
+        return Err(__tsr_error_of(out_of_stock_error_new(
+            sku.clone(),
+            count,
+            item.as_ref()
+                .expect("value is not undefined")
+                .with(|o| *o.ref_quantity()),
+        )));
     }
-    { let __tsr_value = item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity()) - count; item.as_ref().expect("value is not undefined").with_mut(|o| *o.mut_quantity() = __tsr_value); }
-    { let arg0 = Movement { sku: sku.clone(), change: -count, at: at.clone() }; this.with_mut(|o| o.mut_movements().push(arg0)) };
+    {
+        let __tsr_value = item
+            .as_ref()
+            .expect("value is not undefined")
+            .with(|o| *o.ref_quantity())
+            - count;
+        item.as_ref()
+            .expect("value is not undefined")
+            .with_mut(|o| *o.mut_quantity() = __tsr_value);
+    }
+    {
+        let arg0 = Movement {
+            sku: sku.clone(),
+            change: -count,
+            at: at.clone(),
+        };
+        this.with_mut(|o| o.mut_movements().push(arg0))
+    };
     Ok(())
 }
 
@@ -466,26 +611,116 @@ pub fn inventory_value_on(this: &Inventory, day: Date) -> f64 {
 pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> {
     let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
     for item in this.with(|o| o.ref_items().clone()).values() {
-        let extra: Vec<u16> = if item.with(|o| matches!(o, ItemTsrObject::Book { .. })) { join_text!(js!(", \"author\": \"").to_vec(), (item.with(|o| o.ref_author().clone())).as_slice(), js!("\"")) } else { if item.with(|o| matches!(o, ItemTsrObject::Perishable { .. })) { join_text!(js!(", \"bestBefore\": \"").to_vec(), (__tsr_text_ops::slice((item.with(|o| o.ref_best_before().clone()).to_json().ok_or_else(|| Error::new("RangeError", "Invalid time value".encode_utf16().collect()))?).as_slice(), 0.0, 10_f64)).as_slice(), js!("\"")) } else { vec![] } };
-        lines.push(join_text!(js!("    { \"sku\": \"").to_vec(), (item.with(|o| o.ref_sku().clone())).as_slice(), js!("\", \"category\": \""), (item_get_category_dyn(item)).as_slice(), js!("\", \"quantity\": "), (__tsr_int_ops::number_text(item.with(|o| *o.ref_quantity()))).as_slice(), js!(", "), (join_text!(js!("\"price\": ").to_vec(), (format_cents(item_price_on_dyn(item, day.clone()))).as_slice(), extra.as_slice(), js!(" }"))).as_slice()));
+        let extra: Vec<u16> = if item.with(|o| matches!(o, ItemTsrObject::Book { .. })) {
+            join_text!(
+                js!(", \"author\": \""),
+                item.with(|o| o.ref_author().clone()),
+                js!("\"")
+            )
+        } else {
+            if item.with(|o| matches!(o, ItemTsrObject::Perishable { .. })) {
+                join_text!(
+                    js!(", \"bestBefore\": \""),
+                    __tsr_text_ops::slice(
+                        (item
+                            .with(|o| o.ref_best_before().clone())
+                            .to_json()
+                            .ok_or_else(|| Error::new(
+                                "RangeError",
+                                "Invalid time value".encode_utf16().collect()
+                            ))?)
+                        .as_slice(),
+                        0.0,
+                        10.0
+                    ),
+                    js!("\"")
+                )
+            } else {
+                vec![]
+            }
+        };
+        lines.push(join_text!(
+            js!("    { \"sku\": \""),
+            item.with(|o| o.ref_sku().clone()),
+            js!("\", \"category\": \""),
+            item_get_category_dyn(item),
+            js!("\", \"quantity\": "),
+            __tsr_int_ops::number_text(item.with(|o| *o.ref_quantity())),
+            js!(", "),
+            join_text!(
+                js!("\"price\": "),
+                format_cents(item_price_on_dyn(item, day.clone())),
+                extra,
+                js!(" }")
+            )
+        ));
     }
     let history: Vec<Vec<u16>> = {
         let mut out_0: Vec<Vec<u16>> = Vec::new();
         for item_0 in this.with(|o| o.ref_movements().clone()).as_slice().iter() {
             let m = item_0;
             let value_0: Vec<u16> = {
-                join_text!(js!("    \"").to_vec(), (m.at.to_json().ok_or_else(|| Error::new("RangeError", "Invalid time value".encode_utf16().collect()))?).as_slice(), js!(" "), m.sku.as_slice(), js!(" "), (if m.change > 0.0 { js!("+").to_vec() } else { vec![] }).as_slice(), (__tsr_int_ops::number_text(m.change)).as_slice(), js!("\""))
+                join_text!(
+                    js!("    \""),
+                    m.at.to_json().ok_or_else(|| Error::new(
+                        "RangeError",
+                        "Invalid time value".encode_utf16().collect()
+                    ))?,
+                    js!(" "),
+                    m.sku,
+                    js!(" "),
+                    if m.change > 0.0 {
+                        js!("+").to_vec()
+                    } else {
+                        vec![]
+                    },
+                    __tsr_int_ops::number_text(m.change),
+                    js!("\"")
+                )
             };
             out_0.push(value_0);
         }
         out_0
     };
-    Ok(vec![js!("{").to_vec(), join_text!(js!("  \"asOf\": \"").to_vec(), (day.to_json().ok_or_else(|| Error::new("RangeError", "Invalid time value".encode_utf16().collect()))?).as_slice(), js!("\",")), join_text!(js!("  \"totalValue\": ").to_vec(), (format_cents(inventory_value_on(this, day.clone()))).as_slice(), js!(",")), js!("  \"items\": [").to_vec(), lines.as_slice().join(js!(",\n")), js!("  ],").to_vec(), js!("  \"movements\": [").to_vec(), history.as_slice().join(js!(",\n")), js!("  ]").to_vec(), js!("}").to_vec()].as_slice().join(js!("\n")))
+    Ok(vec![
+        js!("{").to_vec(),
+        join_text!(
+            js!("  \"asOf\": \""),
+            day.to_json().ok_or_else(|| Error::new(
+                "RangeError",
+                "Invalid time value".encode_utf16().collect()
+            ))?,
+            js!("\",")
+        ),
+        join_text!(
+            js!("  \"totalValue\": "),
+            format_cents(inventory_value_on(this, day.clone())),
+            js!(",")
+        ),
+        js!("  \"items\": [").to_vec(),
+        lines.as_slice().join(js!(",\n")),
+        js!("  ],").to_vec(),
+        js!("  \"movements\": [").to_vec(),
+        history.as_slice().join(js!(",\n")),
+        js!("  ]").to_vec(),
+        js!("}").to_vec(),
+    ]
+    .as_slice()
+    .join(js!("\n")))
 }
 
 pub fn format_cents(cents: f64) -> Vec<u16> {
     let whole: f64 = (cents / 100_f64).floor();
-    join_text!(vec![], (__tsr_int_ops::number_text(whole)).as_slice(), js!("."), (__tsr_text_ops::pad((__tsr_int_ops::number_text(cents % 100_f64)).as_slice(), 2.0, js!("0"), true)).as_slice())
+    join_text!(
+        (__tsr_int_ops::number_text(whole)).as_slice(),
+        js!("."),
+        __tsr_text_ops::pad(
+            (__tsr_int_ops::number_text(cents % 100_f64)).as_slice(),
+            2.0,
+            js!("0"),
+            true
+        )
+    )
 }
 
 pub use self::format_cents as formatCents;
@@ -496,28 +731,122 @@ pub fn utc(year: f64, month: f64, day: f64, hour: Option<f64>) -> Date {
 }
 
 /// Runs a day of trading; failed requests are logged and skipped, as a service would.
-#[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]
+#[allow(
+    clippy::needless_return,
+    clippy::collapsible_if,
+    clippy::diverging_sub_expression
+)]
 #[allow(unused_labels)]
 pub fn simulate() -> Result<Vec<u16>, Error> {
     let inventory: Inventory = inventory_new();
     let opened: Date = utc(2026.0, 3.0, 2.0, Some(8.0));
-    inventory_add(&inventory, &book_new(js!("BK-001").to_vec(), js!("The Rust Programming Language").to_vec(), 3999.0, 12.0, js!("Klabnik & Nichols").to_vec()), opened.clone())?;
-    inventory_add(&inventory, &book_new(js!("BK-002").to_vec(), js!("Programming TypeScript").to_vec(), 4450.0, 5.0, js!("Cherny").to_vec()), opened.clone())?;
-    inventory_add(&inventory, &perishable_new(js!("PR-100").to_vec(), js!("Espresso beans 1kg").to_vec(), 2400.0, 30.0, utc(2026.0, 3.0, 5.0, None)), opened.clone())?;
-    inventory_add(&inventory, &perishable_new(js!("PR-200").to_vec(), js!("Sourdough loaf").to_vec(), 650.0, 8.0, utc(2026.0, 3.0, 1.0, None)), opened.clone())?;
+    inventory_add(
+        &inventory,
+        &book_new(
+            js!("BK-001").to_vec(),
+            js!("The Rust Programming Language").to_vec(),
+            3999.0,
+            12.0,
+            js!("Klabnik & Nichols").to_vec(),
+        ),
+        opened.clone(),
+    )?;
+    inventory_add(
+        &inventory,
+        &book_new(
+            js!("BK-002").to_vec(),
+            js!("Programming TypeScript").to_vec(),
+            4450.0,
+            5.0,
+            js!("Cherny").to_vec(),
+        ),
+        opened.clone(),
+    )?;
+    inventory_add(
+        &inventory,
+        &perishable_new(
+            js!("PR-100").to_vec(),
+            js!("Espresso beans 1kg").to_vec(),
+            2400.0,
+            30.0,
+            utc(2026.0, 3.0, 5.0, None),
+        ),
+        opened.clone(),
+    )?;
+    inventory_add(
+        &inventory,
+        &perishable_new(
+            js!("PR-200").to_vec(),
+            js!("Sourdough loaf").to_vec(),
+            650.0,
+            8.0,
+            utc(2026.0, 3.0, 1.0, None),
+        ),
+        opened.clone(),
+    )?;
     let mut log: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
-    let requests: Vec<Tuple2> = vec![Tuple2 { _0: js!("BK-001").to_vec(), _1: 3.0 }, Tuple2 { _0: js!("PR-100").to_vec(), _1: 12.0 }, Tuple2 { _0: js!("BK-002").to_vec(), _1: 9.0 }, Tuple2 { _0: js!("XX-999").to_vec(), _1: 1.0 }, Tuple2 { _0: js!("PR-100").to_vec(), _1: 2.5_f64 }, Tuple2 { _0: js!("BK-002").to_vec(), _1: 5.0 }];
+    let requests: Vec<Tuple2> = vec![
+        Tuple2 {
+            _0: js!("BK-001").to_vec(),
+            _1: 3.0,
+        },
+        Tuple2 {
+            _0: js!("PR-100").to_vec(),
+            _1: 12.0,
+        },
+        Tuple2 {
+            _0: js!("BK-002").to_vec(),
+            _1: 9.0,
+        },
+        Tuple2 {
+            _0: js!("XX-999").to_vec(),
+            _1: 1.0,
+        },
+        Tuple2 {
+            _0: js!("PR-100").to_vec(),
+            _1: 2.5_f64,
+        },
+        Tuple2 {
+            _0: js!("BK-002").to_vec(),
+            _1: 5.0,
+        },
+    ];
     let mut hour: f64 = 9.0;
     for entry0 in requests.as_slice().iter() {
         let sku: Vec<u16> = entry0._0.clone();
         let count: f64 = entry0._1;
         let outcome_3: Result<(), Error> = 'try_3: {
             __tsr_catch!(inventory_take(&inventory, sku.clone(), count, utc(2026.0, 3.0, 2.0, Some(__tsr_int_ops::increment(&mut hour, 1.0_f64, false)))), 'try_3);
-            log.push(join_text!(js!("ok    take ").to_vec(), (__tsr_int_ops::number_text(count)).as_slice(), js!(" x "), sku.as_slice()));
+            log.push(join_text!(
+                js!("ok    take "),
+                __tsr_int_ops::number_text(count),
+                js!(" x "),
+                sku
+            ));
             Ok(())
         };
         if let Err(error) = outcome_3 {
-            log.push(join_text!(js!("error ").to_vec(), ({ let reason = error.clone(); __tsr_error::text(&reason.value.as_deref().and_then(|value| value.downcast_ref::<JsError>()).map_or_else(|| reason.name(), |object| object.with(|o| o.ref_name().clone())), &reason.value.as_deref().and_then(|value| value.downcast_ref::<JsError>()).map_or_else(|| reason.message(), |object| object.with(|o| o.ref_message().clone()))) }).as_slice()));
+            log.push(join_text!(js!("error "), {
+                let reason = error.clone();
+                __tsr_error::text(
+                    &reason
+                        .value
+                        .as_deref()
+                        .and_then(|value| value.downcast_ref::<JsError>())
+                        .map_or_else(
+                            || reason.name(),
+                            |object| object.with(|o| o.ref_name().clone()),
+                        ),
+                    &reason
+                        .value
+                        .as_deref()
+                        .and_then(|value| value.downcast_ref::<JsError>())
+                        .map_or_else(
+                            || reason.message(),
+                            |object| object.with(|o| o.ref_message().clone()),
+                        ),
+                )
+            }));
         }
     }
     let outcome_4: Result<(), Error> = 'try_4: {
@@ -525,9 +854,33 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
         Ok(())
     };
     if let Err(error) = outcome_4 {
-        log.push(join_text!(js!("error ").to_vec(), ({ let reason = error.clone(); __tsr_error::text(&reason.value.as_deref().and_then(|value| value.downcast_ref::<JsError>()).map_or_else(|| reason.name(), |object| object.with(|o| o.ref_name().clone())), &reason.value.as_deref().and_then(|value| value.downcast_ref::<JsError>()).map_or_else(|| reason.message(), |object| object.with(|o| o.ref_message().clone()))) }).as_slice()));
+        log.push(join_text!(js!("error "), {
+            let reason = error.clone();
+            __tsr_error::text(
+                &reason
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.downcast_ref::<JsError>())
+                    .map_or_else(
+                        || reason.name(),
+                        |object| object.with(|o| o.ref_name().clone()),
+                    ),
+                &reason
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.downcast_ref::<JsError>())
+                    .map_or_else(
+                        || reason.message(),
+                        |object| object.with(|o| o.ref_message().clone()),
+                    ),
+            )
+        }));
     }
-    Ok(join_text!(vec![], (log.as_slice().join(js!("\n"))).as_slice(), js!("\n"), (inventory_report(&inventory, utc(2026_f64, 3_f64, 2_f64, Some(18_f64)))?).as_slice()))
+    Ok(join_text!(
+        (log.as_slice().join(js!("\n"))).as_slice(),
+        js!("\n"),
+        inventory_report(&inventory, utc(2026_f64, 3_f64, 2_f64, Some(18_f64)))?
+    ))
 }
 
 fn item_price_on_dyn(this: &Item, a0: Date) -> f64 {
@@ -551,10 +904,23 @@ fn item_get_category_dyn(this: &Item) -> Vec<u16> {
 pub mod __tsr_error;
 
 /// What a `throw` of an instance of an error class throws: the error, holding the object.
-#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
+#[allow(
+    unreachable_patterns,
+    clippy::single_match,
+    clippy::single_match_else,
+    clippy::match_same_arms,
+    clippy::match_bool,
+    clippy::match_like_matches_macro,
+    clippy::collapsible_match,
+    clippy::redundant_pattern_matching
+)]
 fn __tsr_error_of(thrown: JsError) -> Error {
     let __tsr_cause = thrown.with(|o| o.ref_tsr_cause().clone());
-    let error = Error::object(thrown.with(|o| o.ref_name().clone()), thrown.with(|o| o.ref_message().clone()), thrown);
+    let error = Error::object(
+        thrown.with(|o| o.ref_name().clone()),
+        thrown.with(|o| o.ref_message().clone()),
+        thrown,
+    );
     match __tsr_cause {
         Some(cause) => error.with_cause(cause),
         None => error,
@@ -611,10 +977,10 @@ impl<T: __tsr_object::Object> __tsr_map::Key for Handle<T> {
         self
     }
 }
-#[path = "inventory/runtime/text_ops.rs"]
-mod __tsr_text_ops;
 #[path = "inventory/runtime/int_ops.rs"]
 mod __tsr_int_ops;
+#[path = "inventory/runtime/text_ops.rs"]
+mod __tsr_text_ops;
 
 #[path = "inventory/runtime/uncaught.rs"]
 pub mod __tsr_uncaught;

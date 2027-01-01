@@ -40,7 +40,9 @@ pub(super) fn radix_text(value: f64, radix: f64) -> Vec<u16> {
         return "NaN".encode_utf16().collect();
     }
     if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.encode_utf16().collect();
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }
+            .encode_utf16()
+            .collect();
     }
     let digit = |d: u32| ::core::char::from_digit(d, radix).expect("digit below radix") as u8;
     let negative = value < 0.0;

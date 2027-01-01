@@ -60,6 +60,7 @@ Conversion options:
   --interop-package name    keep a package as JavaScript, run by embedded QuickJS
   --emitter path            use another native emitter
   --single-file             write everything into the output, not into files beside it
+  --no-format               leave the lines as they are written, without rustfmt
   --virtual-clock           run timers on a virtual clock (deterministic tests)
 
 Environment: TS_TO_RUST_NODE (Node.js executable), TS_TO_RUST_TYPESCRIPT (typescript

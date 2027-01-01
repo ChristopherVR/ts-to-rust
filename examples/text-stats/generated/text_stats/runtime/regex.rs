@@ -40,7 +40,10 @@ pub enum Node {
     LineEnd(bool),
     /// `\b` (or `\B` when negated). `extra` (`u` and `i` together): U+017F and U+212A are
     /// also word characters, because they canonicalize to `s` and `k`.
-    WordBoundary { negate: bool, extra: bool },
+    WordBoundary {
+        negate: bool,
+        extra: bool,
+    },
     Look {
         ahead: bool,
         negate: bool,
@@ -223,8 +226,8 @@ impl<'a> Matcher<'a> {
                 ok && k(self, pos, caps)
             }
             Node::LineEnd(multiline) => {
-                let ok = pos == self.input.len()
-                    || (*multiline && is_line_terminator(self.input[pos]));
+                let ok =
+                    pos == self.input.len() || (*multiline && is_line_terminator(self.input[pos]));
                 ok && k(self, pos, caps)
             }
             Node::WordBoundary { negate, extra } => {
@@ -292,7 +295,11 @@ impl<'a> Matcher<'a> {
         };
         // Character by character, canonicalized; backward from the ends in lookbehind.
         let captured = &input[start..end];
-        let (mut i, mut at) = if forward { (0, pos) } else { (captured.len(), pos) };
+        let (mut i, mut at) = if forward {
+            (0, pos)
+        } else {
+            (captured.len(), pos)
+        };
         loop {
             if (forward && i == captured.len()) || (!forward && i == 0) {
                 return Some(at);
@@ -353,7 +360,9 @@ impl<'a> Matcher<'a> {
         if rest.is_empty() {
             return self.node(next, pos, forward, caps, k);
         }
-        self.node(next, pos, forward, caps, &mut |m, p, caps| m.seq(rest, p, forward, caps, k))
+        self.node(next, pos, forward, caps, &mut |m, p, caps| {
+            m.seq(rest, p, forward, caps, k)
+        })
     }
 
     /// A repeated single character: scan the run once, then back off without recursion.
@@ -369,7 +378,14 @@ impl<'a> Matcher<'a> {
         caps: &mut Captures,
         k: &mut Continuation<'_, 'a>,
     ) -> bool {
-        let (min, max) = (min as usize, if max == UNBOUNDED { usize::MAX } else { max as usize });
+        let (min, max) = (
+            min as usize,
+            if max == UNBOUNDED {
+                usize::MAX
+            } else {
+                max as usize
+            },
+        );
         let next = |m: &Self, at: usize| match m.read(at, forward) {
             Some((value, width)) if contains(set, value) => {
                 Some(if forward { at + width } else { at - width })
@@ -414,7 +430,9 @@ impl<'a> Matcher<'a> {
             if ends.len() - 1 < min {
                 return false;
             }
-            (min..ends.len()).rev().any(|count| k(self, ends[count], caps))
+            (min..ends.len())
+                .rev()
+                .any(|count| k(self, ends[count], caps))
         } else {
             let mut at = pos;
             for _ in 0..min {
@@ -692,7 +710,13 @@ fn exec_into(
     // no captures, alternatives or assertions to backtrack through.
     if !re.unicode && !re.sticky && re.groups == 0 {
         let (node, repeat) = match &re.node {
-            Node::Repeat { min: 1, max: UNBOUNDED, greedy: true, body, .. } => (&**body, true),
+            Node::Repeat {
+                min: 1,
+                max: UNBOUNDED,
+                greedy: true,
+                body,
+                ..
+            } => (&**body, true),
             node => (node, false),
         };
         if let Node::Set(ranges) = node
@@ -1084,7 +1108,11 @@ pub struct MatchRef<'a> {
 impl<'a> MatchRef<'a> {
     /// Capture `index` in place.
     pub fn slice(&self, index: usize) -> Option<&'a [u16]> {
-        let (start, end) = if index == 0 { self.whole } else { (*self.groups.get(index - 1)?)? };
+        let (start, end) = if index == 0 {
+            self.whole
+        } else {
+            (*self.groups.get(index - 1)?)?
+        };
         Some(&self.input[start..end])
     }
 
@@ -1175,7 +1203,9 @@ fn substitute(
                 i += 2;
             }
             0x3C if !names.is_empty() => {
-                let close = replacement[i + 2..].iter().position(|&unit| unit == u16::from(b'>'));
+                let close = replacement[i + 2..]
+                    .iter()
+                    .position(|&unit| unit == u16::from(b'>'));
                 match close {
                     None => {
                         output.extend_from_slice(&replacement[i..i + 2]);
@@ -1296,7 +1326,9 @@ pub fn split(re: &Regex, input: &[u16], limit: Option<u32>) -> Vec<Vec<u16>> {
                 break;
             }
         }
-        if !first.as_ref().is_none_or(|first| first.admits(re, input, q))
+        if !first
+            .as_ref()
+            .is_none_or(|first| first.admits(re, input, q))
             || !match_into(re, input, q, &mut caps)
         {
             q = advance(re.unicode, input, q);
@@ -1482,12 +1514,20 @@ impl RegExp {
     }
 
     pub fn last_index(&self) -> f64 {
-        *self.0.last_index.lock().unwrap_or_else(PoisonError::into_inner)
+        *self
+            .0
+            .last_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `re.lastIndex = value`; the value assigned.
     pub fn set_last_index(&self, value: f64) -> f64 {
-        *self.0.last_index.lock().unwrap_or_else(PoisonError::into_inner) = value;
+        *self
+            .0
+            .last_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = value;
         value
     }
 
@@ -1515,7 +1555,10 @@ impl RegExp {
     }
 
     fn first(&self) -> Option<&First> {
-        self.0.first.get_or_init(|| First::of(self.regex())).as_ref()
+        self.0
+            .first
+            .get_or_init(|| First::of(self.regex()))
+            .as_ref()
     }
 
     /// The first match at or after `last_index` (only at it when sticky).
@@ -1538,7 +1581,12 @@ impl RegExp {
             return None;
         }
         // V8 starts a `u` regex inside a surrogate pair at the pair.
-        if re.unicode && last > 0 && last < input.len() && is_lead(input[last - 1]) && is_trail(input[last]) {
+        if re.unicode
+            && last > 0
+            && last < input.len()
+            && is_lead(input[last - 1])
+            && is_trail(input[last])
+        {
             last -= 1;
         }
         match self.exec_from(input, last) {
@@ -1591,7 +1639,10 @@ impl RegExp {
         if found.is_empty() {
             return None;
         }
-        Some(Match::list_of(Arc::from(input), found.iter().map(|caps| caps[0]).collect()))
+        Some(Match::list_of(
+            Arc::from(input),
+            found.iter().map(|caps| caps[0]).collect(),
+        ))
     }
 
     /// `input.matchAll(re)`, collected: the matches of a copy of the regex that starts
@@ -1653,7 +1704,12 @@ impl RegExp {
     }
 
     /// `input.replace(re, replacement)`, or `replaceAll` when `all`.
-    pub fn replace(&self, input: &[u16], replacement: &[u16], all: bool) -> Result<Vec<u16>, Thrown> {
+    pub fn replace(
+        &self,
+        input: &[u16],
+        replacement: &[u16],
+        all: bool,
+    ) -> Result<Vec<u16>, Thrown> {
         let found = self.replaced(input, all)?;
         let names = &self.regex().names;
         Ok(splice(input, &found, |caps, output| {
@@ -1728,7 +1784,11 @@ pub fn string_replace(input: &[u16], re: &RegExp, replacement: &[u16]) -> Vec<u1
 }
 
 /// `input.replaceAll(re, replacement)`: a TypeError unless `re` is global.
-pub fn string_replace_all(input: &[u16], re: &RegExp, replacement: &[u16]) -> Result<Vec<u16>, Thrown> {
+pub fn string_replace_all(
+    input: &[u16],
+    re: &RegExp,
+    replacement: &[u16],
+) -> Result<Vec<u16>, Thrown> {
     re.replace(input, replacement, true)
 }
 

@@ -11,7 +11,7 @@ The compiler is configured entirely by command-line flags and by the project's `
 ```text
 node bin/ts-to-rust.mjs [--project tsconfig.json] [--emitter path] [--allow-package name]...
   [--compile-package name]... [--package-source name=dir]... [--interop-package name]...
-  [--builtin-package builtin=package]... [--virtual-clock] [--single-file] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs
+  [--builtin-package builtin=package]... [--virtual-clock] [--single-file] [--no-format] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs
 ```
 
 The synopses on this page run the front end from a checkout (`node bin/ts-to-rust.mjs`); the [installed binary](#the-installed-binary) takes the same arguments as `ts-to-rust ...`.
@@ -28,6 +28,7 @@ The synopses on this page run the front end from a checkout (`node bin/ts-to-rus
 | `--builtin-package` | `builtin=package` or `builtin=` | yes | Change the built-in map of `--compile-package`: compile the Node.js built-in module `builtin`, when a compiled package requires it, from the npm package `package`; `builtin=` keeps Node.js's own module (not compiled). See [Node.js built-in modules](modules/javascript-packages.md#node-js-built-in-modules). |
 | `--interop-package` | exact package name | yes | Keep the package as JavaScript, run by embedded QuickJS. Cannot be combined with `--compile-package` for the same package. See [Interop mode](modules/interop.md). |
 | `--single-file` | | no | Write everything into the output itself, instead of a file for each source file and the runtime beside it (`entry/**/*.rs`). See [Generated code](generated-code.md#what-the-output-is). |
+| `--no-format` | | no | Leave the lines as the compiler writes them. Without it, `rustfmt` sets the lines of every file written, under the project's `rustfmt.toml`, if `rustfmt` is installed (`rustup component add rustfmt`). |
 | `--virtual-clock` | | no | Run timers on a virtual clock instead of the wall clock, for deterministic tests: a program never waits for a timer. See [Timers](language/async.md#timers). |
 | `--target` | `node` (default) or `browser` | no | The JavaScript host the program is written for. `node` has Node.js's globals; `browser` adds `document`, `window`, `OffscreenCanvas`, `Path2D` and `ImageData` for [Canvas 2D](language/host-apis.md#canvas), drawn natively with tiny-skia and on `wasm32` with the page's canvas. |
 | `--help` | | | Print usage and exit. |

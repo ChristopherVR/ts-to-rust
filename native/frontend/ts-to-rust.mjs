@@ -48723,8 +48723,8 @@ function createCompilerHost(options, setParentNodes) {
   const getSourceFile = host.getSourceFile;
   const bound = unchanged && JSON.stringify(options);
   host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
-    const installed2 = isInstalledDeclaration(fileName) && !isLibFile(fileName);
-    const own = !installed2 && !isLibFile(fileName);
+    const installed3 = isInstalledDeclaration(fileName) && !isLibFile(fileName);
+    const own = !installed3 && !isLibFile(fileName);
     if (shouldCreateNewSourceFile || own && !unchanged) {
       return getSourceFile.call(host, fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
     }
@@ -48744,7 +48744,7 @@ function createCompilerHost(options, setParentNodes) {
       }
       return sources.get(name);
     }
-    if (installed2) {
+    if (installed3) {
       const last = installedFiles.get(key);
       if (last && unchanged?.declarations.has(key)) return last.file;
       unchanged?.declarations.add(key);
@@ -112848,6 +112848,37 @@ ${found.get(target).join("\n")}
 ${sections.join("\n")}` : void 0;
 }
 
+// src/format.mjs
+import { spawn, spawnSync as spawnSync3 } from "node:child_process";
+var ARGUMENTS = ["--edition", "2024", "--quiet"];
+var OPTIONS = { stdio: "ignore", windowsHide: true };
+var LONGEST_LINE = 24e3;
+var NO_RUSTFMT = "note: the lines are as the compiler writes them, as `rustfmt` is not installed (rustup component add rustfmt); --no-format leaves this note out.\n";
+var installed2 = () => spawnSync3("rustfmt", ["--version"], OPTIONS).status === 0;
+function formatRust(path) {
+  return spawnSync3("rustfmt", [...ARGUMENTS, path], { ...OPTIONS, timeout: 3e5 }).status === 0 || installed2();
+}
+async function formatAll(paths, jobs) {
+  if (!paths.length) return true;
+  if (!installed2()) return false;
+  const share = Math.ceil(paths.length / jobs);
+  const groups = [];
+  for (const path of paths) {
+    const group2 = groups.at(-1);
+    if (group2 && group2.paths.length < share && group2.length + path.length < LONGEST_LINE) {
+      group2.paths.push(path);
+      group2.length += path.length + 3;
+    } else groups.push({ paths: [path], length: path.length });
+  }
+  const next = async () => {
+    for (let group2; group2 = groups.shift(); ) {
+      await new Promise((done) => spawn("rustfmt", [...ARGUMENTS, ...group2.paths], OPTIONS).on("error", done).on("close", done));
+    }
+  };
+  await Promise.all(Array.from({ length: jobs }, next));
+  return true;
+}
+
 // src/batch.mjs
 var BATCH = "ts-to-rust batch conversion";
 var usage = "Usage: ts-to-rust batch --output-dir dir [--root dir] [--jobs n] [--report report.json] [the options of a single conversion] file.ts|dir...";
@@ -112898,6 +112929,7 @@ async function runBatch(args, module) {
         "isolated-exports": { type: "boolean" },
         "virtual-clock": { type: "boolean" },
         "single-file": { type: "boolean", default: true },
+        "no-format": { type: "boolean" },
         target: { type: "string" },
         help: { type: "boolean" }
       }
@@ -112938,6 +112970,7 @@ async function runBatch(args, module) {
     const threads = Math.min(files.length, values.jobs ? Number(values.jobs) : Math.max(1, Math.min(availableParallelism(), Math.floor(freemem() / THREAD_BYTES))));
     const results2 = await convertAll(jobs, options, threads, module);
     const refused = results2.filter(({ error }) => error !== void 0);
+    const formatted = values["no-format"] || await formatAll(results2.filter(({ error }) => error === void 0).map(({ output }) => output), Math.min(threads, availableParallelism()));
     if (values.report) {
       writeAtomically(resolve22(values.report), JSON.stringify(results2.map(({ input, output, ms, error }) => ({
         input: relative16(root2, input).replaceAll(sep5, "/"),
@@ -112951,7 +112984,7 @@ async function runBatch(args, module) {
 `,
       stderr: refused.map(({ input, error }) => `${relative16(root2, input).replaceAll(sep5, "/")}: refused
   ${error.trimEnd().replaceAll("\n", "\n  ")}
-`).join("")
+`).join("") + (formatted ? "" : NO_RUSTFMT)
     };
   } catch (error) {
     return { status: 1, stdout: "", stderr: `${error.message}
@@ -113322,7 +113355,7 @@ function auditProjects(configPaths, emit, {
 
 // src/cli.mjs
 var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]... [--entry file.ts]... [--entries-only] [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--target node|browser]";
-var usage2 = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--isolated-exports] [--virtual-clock] [--single-file] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs";
+var usage2 = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--isolated-exports] [--virtual-clock] [--single-file] [--no-format] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs";
 var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...";
 var DEEP_STACK_MB = 512;
 var DEEP = "ts-to-rust deep conversion";
@@ -113398,6 +113431,7 @@ function deepWorker({ args, signal, port }) {
 function runHere(args) {
   resetUnitCache();
   let stdout = "";
+  let stderr = "";
   let status = 0;
   try {
     if (args[0] === "infer") {
@@ -113480,6 +113514,7 @@ function runHere(args) {
           "isolated-exports": { type: "boolean" },
           "virtual-clock": { type: "boolean" },
           "single-file": { type: "boolean" },
+          "no-format": { type: "boolean" },
           target: { type: "string" },
           help: { type: "boolean" }
         }
@@ -113504,6 +113539,7 @@ function runHere(args) {
           virtualClock: values["virtual-clock"],
           target: values.target ?? "node"
         });
+        if (!values["no-format"] && !formatRust(resolve24(values.output))) stderr = NO_RUSTFMT;
       }
     }
   } catch (error) {
@@ -113511,7 +113547,7 @@ function runHere(args) {
     return { status: 1, stdout, stderr: `${error.message}
 ` };
   }
-  return { status, stdout, stderr: "" };
+  return { status, stdout, stderr };
 }
 var runBatchCli = (args) => runBatch(args, import.meta.url);
 if (!isMainThread && workerData?.[DEEP]) deepWorker(workerData[DEEP]);

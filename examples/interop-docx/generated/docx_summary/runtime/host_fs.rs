@@ -166,13 +166,20 @@ fn units(text: &str) -> Vec<u16> {
 
 /// Node.js's error for a failed system call on `path` (and `dest`): `errno`, `code`,
 /// `syscall`, `path` and `dest` are its own properties.
-fn system_failure(code: (&str, &str), syscall: &'static str, path: Option<&str>, dest: Option<&str>) -> Error {
+fn system_failure(
+    code: (&str, &str),
+    syscall: &'static str,
+    path: Option<&str>,
+    dest: Option<&str>,
+) -> Error {
     use super::__tsr_error::Property;
     let (code, description) = code;
     let path = path.map(shown);
     let dest = dest.map(shown);
     let message = match (&path, &dest) {
-        (Some(path), Some(dest)) => ::std::format!("{code}: {description}, {syscall} '{path}' -> '{dest}'"),
+        (Some(path), Some(dest)) => {
+            ::std::format!("{code}: {description}, {syscall} '{path}' -> '{dest}'")
+        }
         (Some(path), None) => ::std::format!("{code}: {description}, {syscall} '{path}'"),
         _ => ::std::format!("{code}: {description}, {syscall}"),
     };
@@ -217,7 +224,13 @@ fn rm_directory(path: &str) -> Error {
         ("syscall", Property::Text(units("rm"))),
         ("path", Property::Text(units(path))),
     ];
-    Error::system("SystemError", units(&message), "ERR_FS_EISDIR", true, properties)
+    Error::system(
+        "SystemError",
+        units(&message),
+        "ERR_FS_EISDIR",
+        true,
+        properties,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -233,8 +246,7 @@ fn read(path: &str) -> Result<Vec<u8>, Error> {
     if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(failure(IS_DIRECTORY, "read", None));
     }
-    let mut file =
-        ::std::fs::File::open(path).map_err(|error| io_failure(&error, "open", path))?;
+    let mut file = ::std::fs::File::open(path).map_err(|error| io_failure(&error, "open", path))?;
     let mut data = Vec::new();
     ::std::io::Read::read_to_end(&mut file, &mut data)
         .map_err(|error| failure(code(&error), "read", None))?;
@@ -262,8 +274,7 @@ fn write(path: &str, data: &[u8]) -> Result<(), Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn list(path: &str) -> Result<Vec<Vec<u16>>, Error> {
-    let entries =
-        ::std::fs::read_dir(path).map_err(|error| io_failure(&error, "scandir", path))?;
+    let entries = ::std::fs::read_dir(path).map_err(|error| io_failure(&error, "scandir", path))?;
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| io_failure(&error, "scandir", path))?;
@@ -414,9 +425,11 @@ mod node {
     /// `process.getBuiltinModule('node:fs')`, or a panic outside Node.js.
     fn builtin() -> JsValue {
         let global = ::js_sys::global();
-        let process = Reflect::get(&global, &JsValue::from_str("process")).unwrap_or(JsValue::UNDEFINED);
+        let process =
+            Reflect::get(&global, &JsValue::from_str("process")).unwrap_or(JsValue::UNDEFINED);
         let loader = if process.is_object() {
-            Reflect::get(&process, &JsValue::from_str("getBuiltinModule")).unwrap_or(JsValue::UNDEFINED)
+            Reflect::get(&process, &JsValue::from_str("getBuiltinModule"))
+                .unwrap_or(JsValue::UNDEFINED)
         } else {
             JsValue::UNDEFINED
         };
@@ -450,10 +463,19 @@ mod node {
             if let Some(number) = value.as_f64() {
                 properties.push((key, super::super::__tsr_error::Property::Number(number)));
             } else if let Some(text) = value.as_string() {
-                properties.push((key, super::super::__tsr_error::Property::Text(text.encode_utf16().collect())));
+                properties.push((
+                    key,
+                    super::super::__tsr_error::Property::Text(text.encode_utf16().collect()),
+                ));
             }
         }
-        Error::system(&name, message.encode_utf16().collect(), &code, name != "Error", properties)
+        Error::system(
+            &name,
+            message.encode_utf16().collect(),
+            &code,
+            name != "Error",
+            properties,
+        )
     }
 
     /// `fs[name](...args)`.
@@ -478,14 +500,22 @@ mod node {
     fn options(entries: &[(&str, bool)]) -> JsValue {
         let object = Object::new();
         for (key, value) in entries {
-            Reflect::set(&object, &JsValue::from_str(key), &JsValue::from_bool(*value))
-                .expect("a plain object takes a property");
+            Reflect::set(
+                &object,
+                &JsValue::from_str(key),
+                &JsValue::from_bool(*value),
+            )
+            .expect("a plain object takes a property");
         }
         object.into()
     }
 
     fn string(value: JsValue) -> Vec<u16> {
-        value.as_string().unwrap_or_default().encode_utf16().collect()
+        value
+            .as_string()
+            .unwrap_or_default()
+            .encode_utf16()
+            .collect()
     }
 
     pub(super) fn read(path: &str) -> Result<Vec<u8>, Error> {
@@ -506,9 +536,11 @@ mod node {
     }
 
     pub(super) fn list_recursive(path: &str) -> Result<Vec<Vec<u16>>, Error> {
-        let names: Array =
-            call("readdirSync", &[text(path), options(&[("recursive", true)])])?
-                .unchecked_into();
+        let names: Array = call(
+            "readdirSync",
+            &[text(path), options(&[("recursive", true)])],
+        )?
+        .unchecked_into();
         Ok(names.iter().map(string).collect())
     }
 
@@ -542,7 +574,11 @@ mod node {
     }
 
     pub(super) fn make(path: &str, recursive: bool) -> Result<(), Error> {
-        call("mkdirSync", &[text(path), options(&[("recursive", recursive)])]).map(drop)
+        call(
+            "mkdirSync",
+            &[text(path), options(&[("recursive", recursive)])],
+        )
+        .map(drop)
     }
 
     pub(super) fn exists_at(path: &str) -> bool {
@@ -554,7 +590,14 @@ mod node {
     }
 
     pub(super) fn remove_entry(path: &str, recursive: bool, force: bool) -> Result<(), Error> {
-        call("rmSync", &[text(path), options(&[("recursive", recursive), ("force", force)])]).map(drop)
+        call(
+            "rmSync",
+            &[
+                text(path),
+                options(&[("recursive", recursive), ("force", force)]),
+            ],
+        )
+        .map(drop)
     }
 
     pub(super) fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
@@ -587,7 +630,11 @@ mod node {
 
     pub(super) fn stat_entry_optional(path: &str, follow: bool) -> Result<Option<Stats>, Error> {
         let options = Object::new();
-        let _ = Reflect::set(&options, &JsValue::from_str("throwIfNoEntry"), &JsValue::FALSE);
+        let _ = Reflect::set(
+            &options,
+            &JsValue::from_str("throwIfNoEntry"),
+            &JsValue::FALSE,
+        );
         let stats = call(
             if follow { "statSync" } else { "lstatSync" },
             &[text(path), options.into()],
@@ -651,7 +698,11 @@ mod node {
     pub(super) fn utimes_entry(path: &str, atime: f64, mtime: f64) -> Result<(), Error> {
         call(
             "utimesSync",
-            &[text(path), JsValue::from_f64(atime), JsValue::from_f64(mtime)],
+            &[
+                text(path),
+                JsValue::from_f64(atime),
+                JsValue::from_f64(mtime),
+            ],
         )
         .map(drop)
     }
@@ -665,7 +716,11 @@ mod node {
     }
 
     pub(super) fn truncate_entry(path: &str, len: f64) -> Result<(), Error> {
-        let size = if len.is_finite() && len > 0.0 { len.trunc() } else { 0.0 };
+        let size = if len.is_finite() && len > 0.0 {
+            len.trunc()
+        } else {
+            0.0
+        };
         call("truncateSync", &[text(path), JsValue::from_f64(size)]).map(drop)
     }
 
@@ -776,9 +831,8 @@ fn remove_entry(path: &str, recursive: bool, force: bool) -> Result<(), Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
-    ::std::fs::rename(old_path, new_path).map_err(|error| {
-        system_failure(code(&error), "rename", Some(old_path), Some(new_path))
-    })
+    ::std::fs::rename(old_path, new_path)
+        .map_err(|error| system_failure(code(&error), "rename", Some(old_path), Some(new_path)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -881,20 +935,17 @@ fn cp_entry(
     error_on_exist: bool,
 ) -> Result<(), Error> {
     let sep = if cfg!(windows) { '\\' } else { '/' };
-    let meta = ::std::fs::metadata(src)
-        .map_err(|error| io_failure(&error, "stat", src))?;
+    let meta = ::std::fs::metadata(src).map_err(|error| io_failure(&error, "stat", src))?;
     if meta.is_dir() && !recursive {
         return Err(failure(IS_DIRECTORY, "cp", Some(src)));
     }
     let mut stack: Vec<(String, String)> = ::std::vec![(String::from(src), String::from(dest))];
     while let Some((from, to)) = stack.pop() {
-        let m = ::std::fs::metadata(&from)
-            .map_err(|error| io_failure(&error, "stat", &from))?;
+        let m = ::std::fs::metadata(&from).map_err(|error| io_failure(&error, "stat", &from))?;
         if m.is_dir() {
-            ::std::fs::create_dir_all(&to)
-                .map_err(|error| io_failure(&error, "mkdir", &to))?;
-            let entries = ::std::fs::read_dir(&from)
-                .map_err(|error| io_failure(&error, "scandir", &from))?;
+            ::std::fs::create_dir_all(&to).map_err(|error| io_failure(&error, "mkdir", &to))?;
+            let entries =
+                ::std::fs::read_dir(&from).map_err(|error| io_failure(&error, "scandir", &from))?;
             for entry in entries {
                 let entry = entry.map_err(|error| io_failure(&error, "scandir", &from))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -917,9 +968,9 @@ fn cp_entry(
             {
                 let _ = ::std::fs::create_dir_all(parent);
             }
-            ::std::fs::copy(&from, &to)
-                .map(|_| ())
-                .map_err(|error| system_failure(code(&error), "copyfile", Some(&from), Some(&to)))?;
+            ::std::fs::copy(&from, &to).map(|_| ()).map_err(|error| {
+                system_failure(code(&error), "copyfile", Some(&from), Some(&to))
+            })?;
         }
     }
     Ok(())
@@ -1036,8 +1087,7 @@ fn stat_entry_optional(path: &str, follow: bool) -> Result<Option<Stats>, Error>
 
 #[cfg(not(target_arch = "wasm32"))]
 fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
-    let canon = ::std::fs::canonicalize(path)
-        .map_err(|error| io_failure(&error, "lstat", path))?;
+    let canon = ::std::fs::canonicalize(path).map_err(|error| io_failure(&error, "lstat", path))?;
     let s = canon.to_string_lossy();
     let trimmed = if cfg!(windows) {
         s.strip_prefix(r"\\?\").unwrap_or(&s)
@@ -1060,7 +1110,9 @@ fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
         for _ in 0..6 {
             let idx = (seed as usize) % ALPHABET.len();
             candidate.push(ALPHABET[idx] as char);
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
         }
         match ::std::fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate.encode_utf16().collect()),
@@ -1068,7 +1120,11 @@ fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
             Err(e) => return Err(io_failure(&e, "mkdtemp", &candidate)),
         }
     }
-    Err(failure(("EEXIST", "file already exists"), "mkdtemp", Some(prefix)))
+    Err(failure(
+        ("EEXIST", "file already exists"),
+        "mkdtemp",
+        Some(prefix),
+    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1078,7 +1134,11 @@ fn rmdir_entry(path: &str) -> Result<(), Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn truncate_entry(path: &str, len: f64) -> Result<(), Error> {
-    let size = if len.is_finite() && len > 0.0 { len as u64 } else { 0 };
+    let size = if len.is_finite() && len > 0.0 {
+        len as u64
+    } else {
+        0
+    };
     let file = ::std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -1164,14 +1224,30 @@ pub fn access(path: &[u16]) -> Result<(), Error> {
     access_entry(&path_of(path))
 }
 
-pub fn stats_is_file(s: Stats) -> bool { s.is_file }
-pub fn stats_is_dir(s: Stats) -> bool { s.is_dir }
-pub fn stats_is_symlink(s: Stats) -> bool { s.is_symlink }
-pub fn stats_size(s: Stats) -> f64 { s.size }
-pub fn stats_mtime_ms(s: Stats) -> f64 { s.mtime_ms }
-pub fn stats_atime_ms(s: Stats) -> f64 { s.atime_ms }
-pub fn stats_ctime_ms(s: Stats) -> f64 { s.ctime_ms }
-pub fn stats_birthtime_ms(s: Stats) -> f64 { s.birthtime_ms }
+pub fn stats_is_file(s: Stats) -> bool {
+    s.is_file
+}
+pub fn stats_is_dir(s: Stats) -> bool {
+    s.is_dir
+}
+pub fn stats_is_symlink(s: Stats) -> bool {
+    s.is_symlink
+}
+pub fn stats_size(s: Stats) -> f64 {
+    s.size
+}
+pub fn stats_mtime_ms(s: Stats) -> f64 {
+    s.mtime_ms
+}
+pub fn stats_atime_ms(s: Stats) -> f64 {
+    s.atime_ms
+}
+pub fn stats_ctime_ms(s: Stats) -> f64 {
+    s.ctime_ms
+}
+pub fn stats_birthtime_ms(s: Stats) -> f64 {
+    s.birthtime_ms
+}
 
 /// `copyFileSync(src, dest)`.
 pub fn copy_file(src: &[u16], dest: &[u16]) -> Result<(), Error> {
@@ -1186,5 +1262,11 @@ pub fn cp(
     force: bool,
     error_on_exist: bool,
 ) -> Result<(), Error> {
-    cp_entry(&path_of(src), &path_of(dest), recursive, force, error_on_exist)
+    cp_entry(
+        &path_of(src),
+        &path_of(dest),
+        recursive,
+        force,
+        error_on_exist,
+    )
 }

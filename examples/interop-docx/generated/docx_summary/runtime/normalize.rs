@@ -90,8 +90,7 @@ fn decompose(tables: &Tables, point: u32, compatibility: bool, out: &mut Vec<u32
 }
 
 fn compose(tables: &Tables, first: u32, last: u32) -> Option<u32> {
-    if (L_BASE..L_BASE + L_COUNT).contains(&first) && (V_BASE..V_BASE + V_COUNT).contains(&last)
-    {
+    if (L_BASE..L_BASE + L_COUNT).contains(&first) && (V_BASE..V_BASE + V_COUNT).contains(&last) {
         return Some(S_BASE + ((first - L_BASE) * V_COUNT + (last - V_BASE)) * T_COUNT);
     }
     if (S_BASE..S_BASE + S_COUNT).contains(&first)

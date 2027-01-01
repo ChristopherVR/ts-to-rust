@@ -47,7 +47,9 @@ fn array_index(key: &[u16]) -> Option<u32> {
     }
     let mut value: u64 = 0;
     for &unit in key {
-        let digit = unit.checked_sub(u16::from(b'0')).filter(|digit| *digit < 10)?;
+        let digit = unit
+            .checked_sub(u16::from(b'0'))
+            .filter(|digit| *digit < 10)?;
         value = value * 10 + u64::from(digit);
     }
     u32::try_from(value).ok().filter(|index| *index != u32::MAX)
@@ -65,7 +67,6 @@ fn number_index(key: f64) -> Option<u32> {
 fn index_text(index: u32) -> Vec<u16> {
     index.to_string().encode_utf16().collect()
 }
-
 
 impl<T: Clone> Dict<T> {
     pub fn from_entries(entries: Vec<(Vec<u16>, T)>) -> Self {
@@ -140,7 +141,6 @@ impl<E: Clone> Dict<Option<Vec<E>>> {
 }
 
 impl<T: Clone> Dict<T> {
-
     pub fn get(&self, key: &[u16]) -> Option<T> {
         if let Some(index) = array_index(key) {
             return self.ints.get(&index).cloned();
@@ -210,7 +210,8 @@ impl<T: Clone> Dict<T> {
 
     /// Trace each stored reference once, including numeric property names.
     pub fn each(&self) -> impl Iterator<Item = &T> {
-        self.ints.values().chain(self.entries.iter().map(|(_, value)| value))
+        self.ints
+            .values()
+            .chain(self.entries.iter().map(|(_, value)| value))
     }
-
 }

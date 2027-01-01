@@ -106,7 +106,11 @@ pub(super) fn pad(text: &[u16], length: f64, fill: &[u16], start: bool) -> Vec<u
 
 // Split at a single unit, omitting an optional prefix only when a delimiter
 // follows. The last piece keeps a trailing prefix and may itself be empty.
-pub(super) fn split_prefixed(text: &[u16], prefix: u16, delimiter: u16) -> impl Iterator<Item = &[u16]> {
+pub(super) fn split_prefixed(
+    text: &[u16],
+    prefix: u16,
+    delimiter: u16,
+) -> impl Iterator<Item = &[u16]> {
     let mut remaining = text.len();
     text.split(move |&unit| unit == delimiter).map(move |part| {
         if part.len() == remaining {

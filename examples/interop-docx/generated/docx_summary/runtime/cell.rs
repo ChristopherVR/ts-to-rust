@@ -26,10 +26,16 @@ impl<T: Clone> Cell<T> {
     }
 
     pub fn get(&self) -> T {
-        self.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner).clone()
+        self.0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn set(&self, value: T) {
-        *self.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = value;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner) = value;
     }
 }

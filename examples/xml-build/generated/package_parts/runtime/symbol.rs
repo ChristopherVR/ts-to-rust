@@ -79,7 +79,11 @@ impl Symbol {
 
     pub fn is_well_known(self) -> bool {
         let tables = tables();
-        tables.descriptions.get(&self.0).and_then(|d| tables.well_known.get(d)) == Some(&self.0)
+        tables
+            .descriptions
+            .get(&self.0)
+            .and_then(|d| tables.well_known.get(d))
+            == Some(&self.0)
     }
 
     /// `Symbol.keyFor(symbol)`.

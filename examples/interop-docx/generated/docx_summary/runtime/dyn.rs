@@ -143,20 +143,28 @@ impl Object {
 
     /// CopyDataProperties takes the current own enumerable values, including symbols.
     pub fn spread(&mut self, source: &Value) {
-        if source.is_nullish() { return; }
+        if source.is_nullish() {
+            return;
+        }
         for (key, value) in source.entries().expect("non-nullish spread source") {
             self.define(key, value);
         }
-        source.read_symbols(|entries| {
-            for (id, value) in entries {
-                self.define_symbol(*id, value.clone());
-            }
-        }).expect("non-nullish spread source");
+        source
+            .read_symbols(|entries| {
+                for (id, value) in entries {
+                    self.define_symbol(*id, value.clone());
+                }
+            })
+            .expect("non-nullish spread source");
     }
 
     /// `Object.create(null)`.
     pub fn without_prototype() -> Value {
-        Self { bare: true, ..Self::default() }.finish()
+        Self {
+            bare: true,
+            ..Self::default()
+        }
+        .finish()
     }
 
     pub fn finish(self) -> Value {
@@ -295,123 +303,172 @@ pub(super) const DENSE_LIMIT: usize = 1 << 26;
 /// `Object.getOwnPropertyNames` of the prototypes in Node 24; `trimLeft` and `trimRight`
 /// are the functions `trimStart` and `trimEnd`.
 const BUILTINS: &[(&str, &str, &str, &str, u8)] = &[
-        ("Object", "constructor", "", "Object", 1),
-        ("Object", "__defineGetter__", "Object", "__defineGetter__", 2),
-        ("Object", "__defineSetter__", "Object", "__defineSetter__", 2),
-        ("Object", "hasOwnProperty", "Object", "hasOwnProperty", 1),
-        ("Object", "__lookupGetter__", "Object", "__lookupGetter__", 1),
-        ("Object", "__lookupSetter__", "Object", "__lookupSetter__", 1),
-        ("Object", "isPrototypeOf", "Object", "isPrototypeOf", 1),
-        ("Object", "propertyIsEnumerable", "Object", "propertyIsEnumerable", 1),
-        ("Object", "toString", "Object", "toString", 0),
-        ("Object", "valueOf", "Object", "valueOf", 0),
-        ("Object", "toLocaleString", "Object", "toLocaleString", 0),
-        ("Array", "constructor", "", "Array", 1),
-        ("Array", "at", "Array", "at", 1),
-        ("Array", "concat", "Array", "concat", 1),
-        ("Array", "copyWithin", "Array", "copyWithin", 2),
-        ("Array", "fill", "Array", "fill", 1),
-        ("Array", "find", "Array", "find", 1),
-        ("Array", "findIndex", "Array", "findIndex", 1),
-        ("Array", "findLast", "Array", "findLast", 1),
-        ("Array", "findLastIndex", "Array", "findLastIndex", 1),
-        ("Array", "lastIndexOf", "Array", "lastIndexOf", 1),
-        ("Array", "pop", "Array", "pop", 0),
-        ("Array", "push", "Array", "push", 1),
-        ("Array", "reverse", "Array", "reverse", 0),
-        ("Array", "shift", "Array", "shift", 0),
-        ("Array", "unshift", "Array", "unshift", 1),
-        ("Array", "slice", "Array", "slice", 2),
-        ("Array", "sort", "Array", "sort", 1),
-        ("Array", "splice", "Array", "splice", 2),
-        ("Array", "includes", "Array", "includes", 1),
-        ("Array", "indexOf", "Array", "indexOf", 1),
-        ("Array", "join", "Array", "join", 1),
-        ("Array", "keys", "Array", "keys", 0),
-        ("Array", "entries", "Array", "entries", 0),
-        ("Array", "values", "Array", "values", 0),
-        ("Array", "forEach", "Array", "forEach", 1),
-        ("Array", "filter", "Array", "filter", 1),
-        ("Array", "flat", "Array", "flat", 0),
-        ("Array", "flatMap", "Array", "flatMap", 1),
-        ("Array", "map", "Array", "map", 1),
-        ("Array", "every", "Array", "every", 1),
-        ("Array", "some", "Array", "some", 1),
-        ("Array", "reduce", "Array", "reduce", 1),
-        ("Array", "reduceRight", "Array", "reduceRight", 1),
-        ("Array", "toReversed", "Array", "toReversed", 0),
-        ("Array", "toSorted", "Array", "toSorted", 1),
-        ("Array", "toSpliced", "Array", "toSpliced", 2),
-        ("Array", "with", "Array", "with", 2),
-        ("Array", "toLocaleString", "Array", "toLocaleString", 0),
-        ("Array", "toString", "Array", "toString", 0),
-        ("String", "constructor", "", "String", 1),
-        ("String", "anchor", "String", "anchor", 1),
-        ("String", "at", "String", "at", 1),
-        ("String", "big", "String", "big", 0),
-        ("String", "blink", "String", "blink", 0),
-        ("String", "bold", "String", "bold", 0),
-        ("String", "charAt", "String", "charAt", 1),
-        ("String", "charCodeAt", "String", "charCodeAt", 1),
-        ("String", "codePointAt", "String", "codePointAt", 1),
-        ("String", "concat", "String", "concat", 1),
-        ("String", "endsWith", "String", "endsWith", 1),
-        ("String", "fontcolor", "String", "fontcolor", 1),
-        ("String", "fontsize", "String", "fontsize", 1),
-        ("String", "fixed", "String", "fixed", 0),
-        ("String", "includes", "String", "includes", 1),
-        ("String", "indexOf", "String", "indexOf", 1),
-        ("String", "isWellFormed", "String", "isWellFormed", 0),
-        ("String", "italics", "String", "italics", 0),
-        ("String", "lastIndexOf", "String", "lastIndexOf", 1),
-        ("String", "link", "String", "link", 1),
-        ("String", "localeCompare", "String", "localeCompare", 1),
-        ("String", "match", "String", "match", 1),
-        ("String", "matchAll", "String", "matchAll", 1),
-        ("String", "normalize", "String", "normalize", 0),
-        ("String", "padEnd", "String", "padEnd", 1),
-        ("String", "padStart", "String", "padStart", 1),
-        ("String", "repeat", "String", "repeat", 1),
-        ("String", "replace", "String", "replace", 2),
-        ("String", "replaceAll", "String", "replaceAll", 2),
-        ("String", "search", "String", "search", 1),
-        ("String", "slice", "String", "slice", 2),
-        ("String", "small", "String", "small", 0),
-        ("String", "split", "String", "split", 2),
-        ("String", "strike", "String", "strike", 0),
-        ("String", "sub", "String", "sub", 0),
-        ("String", "substr", "String", "substr", 2),
-        ("String", "substring", "String", "substring", 2),
-        ("String", "sup", "String", "sup", 0),
-        ("String", "startsWith", "String", "startsWith", 1),
-        ("String", "toString", "String", "toString", 0),
-        ("String", "toWellFormed", "String", "toWellFormed", 0),
-        ("String", "trim", "String", "trim", 0),
-        ("String", "trimStart", "String", "trimStart", 0),
-        ("String", "trimLeft", "String", "trimStart", 0),
-        ("String", "trimEnd", "String", "trimEnd", 0),
-        ("String", "trimRight", "String", "trimEnd", 0),
-        ("String", "toLocaleLowerCase", "String", "toLocaleLowerCase", 0),
-        ("String", "toLocaleUpperCase", "String", "toLocaleUpperCase", 0),
-        ("String", "toLowerCase", "String", "toLowerCase", 0),
-        ("String", "toUpperCase", "String", "toUpperCase", 0),
-        ("String", "valueOf", "String", "valueOf", 0),
-        ("Number", "constructor", "", "Number", 1),
-        ("Number", "toExponential", "Number", "toExponential", 1),
-        ("Number", "toFixed", "Number", "toFixed", 1),
-        ("Number", "toPrecision", "Number", "toPrecision", 1),
-        ("Number", "toString", "Number", "toString", 1),
-        ("Number", "valueOf", "Number", "valueOf", 0),
-        ("Number", "toLocaleString", "Number", "toLocaleString", 0),
-        ("Boolean", "constructor", "", "Boolean", 1),
-        ("Boolean", "toString", "Boolean", "toString", 0),
-        ("Boolean", "valueOf", "Boolean", "valueOf", 0)
+    ("Object", "constructor", "", "Object", 1),
+    (
+        "Object",
+        "__defineGetter__",
+        "Object",
+        "__defineGetter__",
+        2,
+    ),
+    (
+        "Object",
+        "__defineSetter__",
+        "Object",
+        "__defineSetter__",
+        2,
+    ),
+    ("Object", "hasOwnProperty", "Object", "hasOwnProperty", 1),
+    (
+        "Object",
+        "__lookupGetter__",
+        "Object",
+        "__lookupGetter__",
+        1,
+    ),
+    (
+        "Object",
+        "__lookupSetter__",
+        "Object",
+        "__lookupSetter__",
+        1,
+    ),
+    ("Object", "isPrototypeOf", "Object", "isPrototypeOf", 1),
+    (
+        "Object",
+        "propertyIsEnumerable",
+        "Object",
+        "propertyIsEnumerable",
+        1,
+    ),
+    ("Object", "toString", "Object", "toString", 0),
+    ("Object", "valueOf", "Object", "valueOf", 0),
+    ("Object", "toLocaleString", "Object", "toLocaleString", 0),
+    ("Array", "constructor", "", "Array", 1),
+    ("Array", "at", "Array", "at", 1),
+    ("Array", "concat", "Array", "concat", 1),
+    ("Array", "copyWithin", "Array", "copyWithin", 2),
+    ("Array", "fill", "Array", "fill", 1),
+    ("Array", "find", "Array", "find", 1),
+    ("Array", "findIndex", "Array", "findIndex", 1),
+    ("Array", "findLast", "Array", "findLast", 1),
+    ("Array", "findLastIndex", "Array", "findLastIndex", 1),
+    ("Array", "lastIndexOf", "Array", "lastIndexOf", 1),
+    ("Array", "pop", "Array", "pop", 0),
+    ("Array", "push", "Array", "push", 1),
+    ("Array", "reverse", "Array", "reverse", 0),
+    ("Array", "shift", "Array", "shift", 0),
+    ("Array", "unshift", "Array", "unshift", 1),
+    ("Array", "slice", "Array", "slice", 2),
+    ("Array", "sort", "Array", "sort", 1),
+    ("Array", "splice", "Array", "splice", 2),
+    ("Array", "includes", "Array", "includes", 1),
+    ("Array", "indexOf", "Array", "indexOf", 1),
+    ("Array", "join", "Array", "join", 1),
+    ("Array", "keys", "Array", "keys", 0),
+    ("Array", "entries", "Array", "entries", 0),
+    ("Array", "values", "Array", "values", 0),
+    ("Array", "forEach", "Array", "forEach", 1),
+    ("Array", "filter", "Array", "filter", 1),
+    ("Array", "flat", "Array", "flat", 0),
+    ("Array", "flatMap", "Array", "flatMap", 1),
+    ("Array", "map", "Array", "map", 1),
+    ("Array", "every", "Array", "every", 1),
+    ("Array", "some", "Array", "some", 1),
+    ("Array", "reduce", "Array", "reduce", 1),
+    ("Array", "reduceRight", "Array", "reduceRight", 1),
+    ("Array", "toReversed", "Array", "toReversed", 0),
+    ("Array", "toSorted", "Array", "toSorted", 1),
+    ("Array", "toSpliced", "Array", "toSpliced", 2),
+    ("Array", "with", "Array", "with", 2),
+    ("Array", "toLocaleString", "Array", "toLocaleString", 0),
+    ("Array", "toString", "Array", "toString", 0),
+    ("String", "constructor", "", "String", 1),
+    ("String", "anchor", "String", "anchor", 1),
+    ("String", "at", "String", "at", 1),
+    ("String", "big", "String", "big", 0),
+    ("String", "blink", "String", "blink", 0),
+    ("String", "bold", "String", "bold", 0),
+    ("String", "charAt", "String", "charAt", 1),
+    ("String", "charCodeAt", "String", "charCodeAt", 1),
+    ("String", "codePointAt", "String", "codePointAt", 1),
+    ("String", "concat", "String", "concat", 1),
+    ("String", "endsWith", "String", "endsWith", 1),
+    ("String", "fontcolor", "String", "fontcolor", 1),
+    ("String", "fontsize", "String", "fontsize", 1),
+    ("String", "fixed", "String", "fixed", 0),
+    ("String", "includes", "String", "includes", 1),
+    ("String", "indexOf", "String", "indexOf", 1),
+    ("String", "isWellFormed", "String", "isWellFormed", 0),
+    ("String", "italics", "String", "italics", 0),
+    ("String", "lastIndexOf", "String", "lastIndexOf", 1),
+    ("String", "link", "String", "link", 1),
+    ("String", "localeCompare", "String", "localeCompare", 1),
+    ("String", "match", "String", "match", 1),
+    ("String", "matchAll", "String", "matchAll", 1),
+    ("String", "normalize", "String", "normalize", 0),
+    ("String", "padEnd", "String", "padEnd", 1),
+    ("String", "padStart", "String", "padStart", 1),
+    ("String", "repeat", "String", "repeat", 1),
+    ("String", "replace", "String", "replace", 2),
+    ("String", "replaceAll", "String", "replaceAll", 2),
+    ("String", "search", "String", "search", 1),
+    ("String", "slice", "String", "slice", 2),
+    ("String", "small", "String", "small", 0),
+    ("String", "split", "String", "split", 2),
+    ("String", "strike", "String", "strike", 0),
+    ("String", "sub", "String", "sub", 0),
+    ("String", "substr", "String", "substr", 2),
+    ("String", "substring", "String", "substring", 2),
+    ("String", "sup", "String", "sup", 0),
+    ("String", "startsWith", "String", "startsWith", 1),
+    ("String", "toString", "String", "toString", 0),
+    ("String", "toWellFormed", "String", "toWellFormed", 0),
+    ("String", "trim", "String", "trim", 0),
+    ("String", "trimStart", "String", "trimStart", 0),
+    ("String", "trimLeft", "String", "trimStart", 0),
+    ("String", "trimEnd", "String", "trimEnd", 0),
+    ("String", "trimRight", "String", "trimEnd", 0),
+    (
+        "String",
+        "toLocaleLowerCase",
+        "String",
+        "toLocaleLowerCase",
+        0,
+    ),
+    (
+        "String",
+        "toLocaleUpperCase",
+        "String",
+        "toLocaleUpperCase",
+        0,
+    ),
+    ("String", "toLowerCase", "String", "toLowerCase", 0),
+    ("String", "toUpperCase", "String", "toUpperCase", 0),
+    ("String", "valueOf", "String", "valueOf", 0),
+    ("Number", "constructor", "", "Number", 1),
+    ("Number", "toExponential", "Number", "toExponential", 1),
+    ("Number", "toFixed", "Number", "toFixed", 1),
+    ("Number", "toPrecision", "Number", "toPrecision", 1),
+    ("Number", "toString", "Number", "toString", 1),
+    ("Number", "valueOf", "Number", "valueOf", 0),
+    ("Number", "toLocaleString", "Number", "toLocaleString", 0),
+    ("Boolean", "constructor", "", "Boolean", 1),
+    ("Boolean", "toString", "Boolean", "toString", 0),
+    ("Boolean", "valueOf", "Boolean", "valueOf", 0),
 ];
 
 /// Names a function inherits from `Function.prototype` (or has as own properties), which
 /// reading as values is not modelled.
 const FUNCTION_NAMES: &[&str] = &[
-    "apply", "bind", "call", "toString", "constructor", "arguments", "caller", "prototype",
+    "apply",
+    "bind",
+    "call",
+    "toString",
+    "constructor",
+    "arguments",
+    "caller",
+    "prototype",
 ];
 
 /// The prototypes a value of this kind inherits from, nearest first.
@@ -443,7 +500,9 @@ fn inherited(value: &Value, key: &[u16]) -> bool {
         Value::Undefined | Value::Null => false,
         Value::Function(_) => {
             FUNCTION_NAMES.iter().any(|name| is(key, name))
-                || BUILTINS.iter().any(|row| row.0 == "Object" && is(key, row.1))
+                || BUILTINS
+                    .iter()
+                    .any(|row| row.0 == "Object" && is(key, row.1))
                 || is(key, "__proto__")
         }
         Value::Object(object) if read(object).bare => false,
@@ -452,7 +511,10 @@ fn inherited(value: &Value, key: &[u16]) -> bool {
 }
 
 fn unsupported(what: &str, key: &[u16]) -> ! {
-    panic!("{what} {:?} of a dynamically typed value is unsupported", lossy(key))
+    panic!(
+        "{what} {:?} of a dynamically typed value is unsupported",
+        lossy(key)
+    )
 }
 
 type Thrown = super::__tsr_error::Error;
@@ -479,7 +541,10 @@ pub fn into_reason(value: Value) -> Thrown {
     match value {
         Value::Undefined => Thrown::primitive(Primitive::Undefined, units("undefined")),
         Value::Null => Thrown::primitive(Primitive::Null, units("null")),
-        Value::Bool(b) => Thrown::primitive(Primitive::Boolean(b), units(if b { "true" } else { "false" })),
+        Value::Bool(b) => Thrown::primitive(
+            Primitive::Boolean(b),
+            units(if b { "true" } else { "false" }),
+        ),
         Value::Number(n) => Thrown::primitive(Primitive::Number(n), number_text(n)),
         Value::Text(s) => Thrown::primitive(Primitive::String, s),
         Value::Reason(reason) => (*reason).clone(),
@@ -490,7 +555,10 @@ pub fn into_reason(value: Value) -> Thrown {
 /// The object of the program's class `T` a caught value is, thrown as the object or as a
 /// dynamic value holding it.
 pub fn reason_object<T: ::core::clone::Clone + 'static>(reason: &Thrown) -> Option<T> {
-    reason.instance_object::<T>().cloned().or_else(|| data(reason)?.host_object())
+    reason
+        .instance_object::<T>()
+        .cloned()
+        .or_else(|| data(reason)?.host_object())
 }
 
 pub fn data(reason: &Thrown) -> Option<&Value> {
@@ -517,7 +585,10 @@ fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_host_c
             let address = Arc::as_ptr(items) as *const () as usize;
             {
                 let properties = read(&items.properties);
-                if stack.contains(&address) || !properties.keys.is_empty() || !properties.symbols.is_empty() {
+                if stack.contains(&address)
+                    || !properties.keys.is_empty()
+                    || !properties.symbols.is_empty()
+                {
                     return None;
                 }
             }
@@ -540,7 +611,11 @@ fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_host_c
                 if stack.contains(&address) || !object.symbols.is_empty() {
                     return None;
                 }
-                object.order().into_iter().map(|at| (object.keys[at].clone(), object.values[at].clone())).collect()
+                object
+                    .order()
+                    .into_iter()
+                    .map(|at| (object.keys[at].clone(), object.values[at].clone()))
+                    .collect()
             };
             if entries.iter().any(|(key, _)| *key == units("__proto__")) {
                 return None;
@@ -548,11 +623,18 @@ fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_host_c
             stack.push(address);
             let fields = entries
                 .into_iter()
-                .map(|(key, value)| Some((::std::borrow::Cow::Owned(key), shown_in(&value, stack)?)))
+                .map(|(key, value)| {
+                    Some((::std::borrow::Cow::Owned(key), shown_in(&value, stack)?))
+                })
                 .collect::<Option<Vec<_>>>();
             stack.pop();
             let class = value.is_bare().then_some("[Object: null prototype]");
-            Shown::Object(Object { id: 0, class, fields: fields?, accessors: &[] })
+            Shown::Object(Object {
+                id: 0,
+                class,
+                fields: fields?,
+                accessors: &[],
+            })
         }
         Value::Function(_) | Value::Reason(_) => return None,
         Value::Host(object) => *object.shown(stack)?.downcast::<Shown>().ok()?,
@@ -575,14 +657,22 @@ pub fn same_reason(left: &Thrown, right: &Thrown) -> bool {
 
 pub fn reason_value(reason: &Thrown) -> Value {
     use super::__tsr_error::Primitive;
-    if let Some(value) = data(reason) { return value.clone(); }
+    if let Some(value) = data(reason) {
+        return value.clone();
+    }
     match reason.reason() {
         Some(Primitive::Undefined) => Value::Undefined,
         Some(Primitive::Null) => Value::Null,
         Some(Primitive::Boolean(b)) => Value::Bool(*b),
         Some(Primitive::Number(n)) => Value::Number(*n),
         Some(Primitive::String) => Value::Text(reason.message.clone()),
-        Some(Primitive::BigInt | Primitive::Symbol(_) | Primitive::Object(_) | Primitive::Function(_)) | None => Value::Reason(Arc::new(reason.clone())),
+        Some(
+            Primitive::BigInt
+            | Primitive::Symbol(_)
+            | Primitive::Object(_)
+            | Primitive::Function(_),
+        )
+        | None => Value::Reason(Arc::new(reason.clone())),
     }
 }
 
@@ -604,9 +694,12 @@ fn reason_property(property: &super::__tsr_error::Property) -> Value {
             super::__tsr_error::Primitive::BigInt,
             digits.clone(),
         ))),
-        Property::Object(entries) => {
-            Value::object(entries.iter().map(|(key, value)| (units(key), reason_property(value))).collect())
-        }
+        Property::Object(entries) => Value::object(
+            entries
+                .iter()
+                .map(|(key, value)| (units(key), reason_property(value)))
+                .collect(),
+        ),
     }
 }
 
@@ -632,7 +725,9 @@ fn viewed(reason: &Thrown) -> Option<(Value, bool)> {
 /// The own property `key` of a viewed object: `Some(None)` where reading it gives what an
 /// object without it gives, `None` where the view cannot tell.
 fn view_property(reason: &Thrown, key: &[u16]) -> Option<Option<Value>> {
-    let (Value::Object(object), complete) = viewed(reason)? else { return None };
+    let (Value::Object(object), complete) = viewed(reason)? else {
+        return None;
+    };
     match read(&object).get(key) {
         Some(value) => Some(Some(value.clone())),
         None => complete.then_some(None),
@@ -642,14 +737,24 @@ fn view_property(reason: &Thrown, key: &[u16]) -> Option<Option<Value>> {
 fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
     let mut properties: Vec<(Vec<u16>, Value)> = if reason.is_opaque() {
         let Some((Value::Object(object), _)) = viewed(reason) else {
-            panic!("listing the properties of a caught object of this class as unknown is unsupported; narrow it with instanceof first");
+            panic!(
+                "listing the properties of a caught object of this class as unknown is unsupported; narrow it with instanceof first"
+            );
         };
         let object = read(&object);
-        object.order().into_iter().map(|at| (object.keys[at].clone(), object.values[at].clone())).collect()
+        object
+            .order()
+            .into_iter()
+            .map(|at| (object.keys[at].clone(), object.values[at].clone()))
+            .collect()
     } else if reason.reason().is_some() {
         return Vec::new();
     } else {
-        reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+        reason
+            .own_properties()
+            .iter()
+            .map(|(key, value)| (units(key), reason_property(value)))
+            .collect()
     };
     for (key, value) in added(reason) {
         // An assigned `message` keeps the enumerability of the one the constructor defined.
@@ -684,7 +789,10 @@ fn added(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
 }
 
 fn added_property(reason: &Thrown, key: &[u16]) -> Option<Value> {
-    added(reason).into_iter().find(|(name, _)| name.as_slice() == key).map(|(_, value)| value)
+    added(reason)
+        .into_iter()
+        .find(|(name, _)| name.as_slice() == key)
+        .map(|(_, value)| value)
 }
 
 impl Value {
@@ -707,7 +815,11 @@ fn joined(parts: &[&[u16]]) -> Vec<u16> {
 
 /// `undefined` or `null`, as V8 names them in messages.
 fn empty_name(value: &Value) -> &'static str {
-    if matches!(value, Value::Null) { "null" } else { "undefined" }
+    if matches!(value, Value::Null) {
+        "null"
+    } else {
+        "undefined"
+    }
 }
 
 fn not_object() -> Thrown {
@@ -742,14 +854,19 @@ pub fn uncaught<T>(result: Result<T, Thrown>) -> T {
 fn array_length(value: &Value) -> Result<usize, Thrown> {
     let number = value.to_number()?;
     if !(number >= 0.0 && number < 4_294_967_296.0 && number.trunc() == number) {
-        return Err(super::__tsr_error::Error::new("RangeError", units("Invalid array length")));
+        return Err(super::__tsr_error::Error::new(
+            "RangeError",
+            units("Invalid array length"),
+        ));
     }
     Ok(number as usize)
 }
 
 fn dense(length: usize) {
     if length > DENSE_LIMIT {
-        panic!("a dynamically typed array of length {length} is unsupported (JavaScript would keep it sparse)");
+        panic!(
+            "a dynamically typed array of length {length} is unsupported (JavaScript would keep it sparse)"
+        );
     }
 }
 
@@ -780,13 +897,23 @@ impl Value {
                 if let Some(copy) = copies.get(&at) {
                     return copy.clone();
                 }
-                let copy = Arc::new(Array { slots: RwLock::default(), properties: RwLock::default() });
+                let copy = Arc::new(Array {
+                    slots: RwLock::default(),
+                    properties: RwLock::default(),
+                });
                 copies.insert(at, Self::Array(Arc::clone(&copy)));
                 let slots = read(&array.slots).clone();
-                let slots = slots.iter().map(|slot| slot.as_ref().map(|value| value.structured_clone(copies))).collect();
+                let slots = slots
+                    .iter()
+                    .map(|slot| slot.as_ref().map(|value| value.structured_clone(copies)))
+                    .collect();
                 *write(&copy.slots) = slots;
-                let properties = read(&array.properties).keys.iter().cloned()
-                    .zip(read(&array.properties).values.iter().cloned()).collect::<Vec<_>>();
+                let properties = read(&array.properties)
+                    .keys
+                    .iter()
+                    .cloned()
+                    .zip(read(&array.properties).values.iter().cloned())
+                    .collect::<Vec<_>>();
                 for (key, value) in properties {
                     let value = value.structured_clone(copies);
                     write(&copy.properties).insert(&key, value);
@@ -800,8 +927,12 @@ impl Value {
                 }
                 let copy = Arc::new(RwLock::new(Object::default()));
                 copies.insert(at, Self::Object(Arc::clone(&copy)));
-                let entries = read(object).keys.iter().cloned()
-                    .zip(read(object).values.iter().cloned()).collect::<Vec<_>>();
+                let entries = read(object)
+                    .keys
+                    .iter()
+                    .cloned()
+                    .zip(read(object).values.iter().cloned())
+                    .collect::<Vec<_>>();
                 for (key, value) in entries {
                     let value = value.structured_clone(copies);
                     write(&copy).insert(&key, value);
@@ -817,13 +948,20 @@ impl Value {
                 let copy = Arc::new(RwLock::new(Object::default()));
                 copies.insert(host.address(), Self::Object(Arc::clone(&copy)));
                 for key in host.keys() {
-                    let value = host.property(&key).unwrap_or(Self::Undefined).structured_clone(copies);
+                    let value = host
+                        .property(&key)
+                        .unwrap_or(Self::Undefined)
+                        .structured_clone(copies);
                     write(&copy).insert(&key, value);
                 }
                 Self::Object(copy)
             }
-            Self::Host(_) => panic!("copying an object of the program held by a dynamic value is unsupported"),
-            Self::Reason(_) if self.type_of() == "object" => panic!("copying an Error held by a dynamic value is unsupported"),
+            Self::Host(_) => {
+                panic!("copying an object of the program held by a dynamic value is unsupported")
+            }
+            Self::Reason(_) if self.type_of() == "object" => {
+                panic!("copying an Error held by a dynamic value is unsupported")
+            }
             other => other.clone(),
         }
     }
@@ -835,14 +973,22 @@ impl Value {
         match self {
             Self::Array(array) => {
                 let slots = read(&array.slots).clone();
-                Self::slots(slots.iter().map(|slot| Some(slot.as_ref().map_or(Self::Undefined, Self::tree_clone))).collect())
+                Self::slots(
+                    slots
+                        .iter()
+                        .map(|slot| Some(slot.as_ref().map_or(Self::Undefined, Self::tree_clone)))
+                        .collect(),
+                )
             }
             Self::Object(object) => {
                 let (keys, values, bare) = {
                     let object = read(object);
                     (object.keys.clone(), object.values.clone(), object.bare)
                 };
-                let mut copy = Object { bare, ..Object::default() };
+                let mut copy = Object {
+                    bare,
+                    ..Object::default()
+                };
                 for (key, value) in keys.iter().zip(&values) {
                     copy.insert(key, value.tree_clone());
                 }
@@ -854,7 +1000,10 @@ impl Value {
     }
 
     pub fn slots(items: Vec<Option<Value>>) -> Self {
-        Self::Array(Arc::new(Array { slots: RwLock::new(items), properties: RwLock::default() }))
+        Self::Array(Arc::new(Array {
+            slots: RwLock::new(items),
+            properties: RwLock::default(),
+        }))
     }
 
     /// An object literal: each key set in turn (a repeated key keeps its first position).
@@ -867,7 +1016,9 @@ impl Value {
     }
 
     pub fn with_symbols(self, entries: Vec<(u64, Value)>) -> Self {
-        let Self::Object(object) = &self else { unreachable!("boxed record") };
+        let Self::Object(object) = &self else {
+            unreachable!("boxed record")
+        };
         write(object).symbols = entries;
         self
     }
@@ -886,9 +1037,12 @@ impl Value {
     }
 
     pub fn get_symbol(&self, id: u64) -> Result<Value, Thrown> {
-        self.read_symbols(|entries| entries.iter()
-            .find(|(key, _)| *key == id)
-            .map_or(Self::Undefined, |(_, value)| value.clone()))
+        self.read_symbols(|entries| {
+            entries
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map_or(Self::Undefined, |(_, value)| value.clone())
+        })
     }
 
     pub fn set_symbol(&self, id: u64, item: Value) -> Result<(), Thrown> {
@@ -904,7 +1058,9 @@ impl Value {
     pub fn delete_symbol(&self, id: u64) -> Result<bool, Thrown> {
         match self {
             Self::Object(object) => write(object).symbols.retain(|(key, _)| *key != id),
-            Self::Array(array) => write(&array.properties).symbols.retain(|(key, _)| *key != id),
+            Self::Array(array) => write(&array.properties)
+                .symbols
+                .retain(|(key, _)| *key != id),
             Self::Undefined | Self::Null => return Err(not_object()),
             _ => {}
         }
@@ -945,8 +1101,13 @@ impl Value {
                 *write(&items.properties) = properties;
             }
             Self::Object(object) => {
-                let mut next = Object { bare: read(object).bare, ..Object::default() };
-                for (key, item) in entries { next.insert(&key, item); }
+                let mut next = Object {
+                    bare: read(object).bare,
+                    ..Object::default()
+                };
+                for (key, item) in entries {
+                    next.insert(&key, item);
+                }
                 *write(object) = next;
             }
             _ => unreachable!(),
@@ -993,7 +1154,9 @@ impl Value {
     /// The object of the program's own type `T` the value is, if it is one.
     pub fn host_object<T: ::core::clone::Clone + 'static>(&self) -> Option<T> {
         match self {
-            Self::Host(object) => (&**object as &dyn ::core::any::Any).downcast_ref::<T>().cloned(),
+            Self::Host(object) => (&**object as &dyn ::core::any::Any)
+                .downcast_ref::<T>()
+                .cloned(),
             // (One a `throw` took and a `catch` gave back.)
             Self::Reason(reason) => reason.instance_object::<T>().cloned(),
             _ => None,
@@ -1004,7 +1167,10 @@ impl Value {
     pub fn as_host<T: ::core::clone::Clone + 'static>(&self) -> T {
         match self.host_object() {
             Some(object) => object,
-            None => panic!("expected an object of the program's type, got {}", self.type_of()),
+            None => panic!(
+                "expected an object of the program's type, got {}",
+                self.type_of()
+            ),
         }
     }
 
@@ -1015,9 +1181,14 @@ impl Value {
             panic!("expected an array, got {}", self.type_of());
         };
         let Ok(array) = Arc::try_unwrap(items) else {
-            panic!("reading an array held by a dynamic value as a static array is unsupported while something else refers to it (it would be a copy)");
+            panic!(
+                "reading an array held by a dynamic value as a static array is unsupported while something else refers to it (it would be a copy)"
+            );
         };
-        let properties = array.properties.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let properties = array
+            .properties
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         assert!(
             properties.keys.is_empty() && properties.symbols.is_empty(),
             "reading an array with other properties held by a dynamic value as a static array is unsupported"
@@ -1026,7 +1197,11 @@ impl Value {
             .map(|item| item.expect("reading an array with holes held by a dynamic value as a static array is unsupported"))
             .collect();
         if let Some(length) = tuple {
-            assert!(items.len() == length, "expected a tuple of {length} elements, got {}", items.len());
+            assert!(
+                items.len() == length,
+                "expected a tuple of {length} elements, got {}",
+                items.len()
+            );
         }
         items
     }
@@ -1077,7 +1252,9 @@ impl Value {
             Self::Host(object) => Some(object.address()),
             Self::Function(row) => {
                 let named = BUILTINS[*row as usize];
-                let first = BUILTINS.iter().position(|other| other.2 == named.2 && other.3 == named.3);
+                let first = BUILTINS
+                    .iter()
+                    .position(|other| other.2 == named.2 && other.3 == named.3);
                 first.map(|at| ::core::ptr::from_ref(&BUILTINS[at]) as usize)
             }
             Self::Reason(reason) => match reason.reason() {
@@ -1123,7 +1300,8 @@ impl Value {
             (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
             (Self::Reason(a), Self::Reason(b)) => a.same_reason(b),
             (Self::Host(a), Self::Host(b)) => a.address() == b.address(),
-            (Self::Host(object), Self::Reason(reason)) | (Self::Reason(reason), Self::Host(object)) => {
+            (Self::Host(object), Self::Reason(reason))
+            | (Self::Reason(reason), Self::Host(object)) => {
                 matches!(reason.reason(), Some(super::__tsr_error::Primitive::Object(address)) if *address == object.address())
             }
             (Self::Function(a), Self::Function(b)) => {
@@ -1205,28 +1383,53 @@ impl Value {
                 // properties. Another name may be a method or getter.
                 if reason.is_opaque()
                     && !(reason.reason().is_none()
-                        && (is(key, "name") || is(key, "message") || is(key, "cause") && reason.cause.is_some()))
+                        && (is(key, "name")
+                            || is(key, "message")
+                            || is(key, "cause") && reason.cause.is_some()))
                 {
                     match view_property(reason, key) {
                         Some(Some(value)) => return Ok(value),
                         // (Then read as of any object without the property.)
                         Some(None) => {}
-                        None => unsupported("reading the property of a caught object of a class as unknown (narrow it with instanceof):", key),
+                        None => unsupported(
+                            "reading the property of a caught object of a class as unknown (narrow it with instanceof):",
+                            key,
+                        ),
                     }
                 }
                 if reason.reason().is_none() {
-                    if is(key, "message") { return Ok(Self::Text(reason.message())); }
-                    if is(key, "name") { return Ok(Self::Text(reason.name())); }
-                    if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
-                    if let Some(value) = added_property(reason, key) { return Ok(value); }
-                    if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
-                    if is(key, "cause") && let Some(cause) = &reason.cause { return Ok(reason_value(cause)); }
+                    if is(key, "message") {
+                        return Ok(Self::Text(reason.message()));
+                    }
+                    if is(key, "name") {
+                        return Ok(Self::Text(reason.name()));
+                    }
+                    if is(key, "code") && reason.is_dom_exception() {
+                        return Ok(Self::Number(reason.dom_code()));
+                    }
+                    if let Some(value) = added_property(reason, key) {
+                        return Ok(value);
+                    }
+                    if let Some(property) = reason.own_property(key) {
+                        return Ok(reason_property(property));
+                    }
+                    if is(key, "cause")
+                        && let Some(cause) = &reason.cause
+                    {
+                        return Ok(reason_value(cause));
+                    }
                     // A new array for every read would not be the one `error.errors` is.
-                    if is(key, "errors") && reason.errors.is_some() { unsupported("reading the property", key); }
-                    if is(key, "stack") && reason.is_builtin() { return Ok(Self::Text(reason.stack())); }
+                    if is(key, "errors") && reason.errors.is_some() {
+                        unsupported("reading the property", key);
+                    }
+                    if is(key, "stack") && reason.is_builtin() {
+                        return Ok(Self::Text(reason.stack()));
+                    }
                     // An object of a class extending Error keeps its own stack; an error's
                     // constructor is only read for its name.
-                    if is(key, "stack") || is(key, "constructor") { unsupported("reading the property", key); }
+                    if is(key, "stack") || is(key, "constructor") {
+                        unsupported("reading the property", key);
+                    }
                 }
             }
             Self::Function(row) => {
@@ -1265,7 +1468,9 @@ impl Value {
     /// `value[key] = item` (strict mode).
     pub fn set(&self, key: &[u16], item: Value) -> Result<(), Thrown> {
         if let Self::Reason(reason) = self
-            && let Some(written) = FOREIGN.get().and_then(|foreign| (foreign.set)(reason, key, &item))
+            && let Some(written) = FOREIGN
+                .get()
+                .and_then(|foreign| (foreign.set)(reason, key, &item))
         {
             return written;
         }
@@ -1307,7 +1512,9 @@ impl Value {
                     && (is(key, "name") || is(key, "message"))
                     && matches!(item, Self::Text(_)) =>
             {
-                let Self::Text(text) = item else { unreachable!() };
+                let Self::Text(text) = item else {
+                    unreachable!()
+                };
                 reason.assign(if is(key, "name") { "name" } else { "message" }, text);
             }
             // An error gains an own property (its name, message, stack, cause and errors, and a
@@ -1315,23 +1522,41 @@ impl Value {
             Self::Reason(reason)
                 if reason.reason().is_none()
                     && !reason.is_dom_exception()
-                    && !["name", "message", "stack", "cause", "errors", "__proto__"].iter().any(|name| is(key, name)) =>
+                    && !["name", "message", "stack", "cause", "errors", "__proto__"]
+                        .iter()
+                        .any(|name| is(key, name)) =>
             {
                 reason.add(key, Arc::new(item));
             }
-            Self::Reason(reason) if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt | super::__tsr_error::Primitive::Symbol(_))) => {
+            Self::Reason(reason)
+                if matches!(
+                    reason.reason(),
+                    Some(
+                        super::__tsr_error::Primitive::BigInt
+                            | super::__tsr_error::Primitive::Symbol(_)
+                    )
+                ) =>
+            {
                 return Err(type_error(joined(&[
                     &units("Cannot create property '"),
                     key,
                     &units("' on "),
-                    &units(if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt)) { "bigint" } else { "symbol" }),
+                    &units(
+                        if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt)) {
+                            "bigint"
+                        } else {
+                            "symbol"
+                        },
+                    ),
                     &units(" '"),
                     &self.primitive_text(),
                     &units("'"),
                 ])));
             }
             Self::Host(object) if object.assign(key, &item) => {}
-            Self::Function(_) | Self::Reason(_) | Self::Host(_) => unsupported("setting the property", key),
+            Self::Function(_) | Self::Reason(_) | Self::Host(_) => {
+                unsupported("setting the property", key)
+            }
             Self::Undefined | Self::Null => {
                 return Err(type_error(joined(&[
                     &units("Cannot set properties of "),
@@ -1377,7 +1602,9 @@ impl Value {
     /// `delete value[key]` (strict mode).
     pub fn delete(&self, key: &[u16]) -> Result<bool, Thrown> {
         if let Self::Reason(reason) = self
-            && let Some(deleted) = FOREIGN.get().and_then(|foreign| (foreign.delete)(reason, key))
+            && let Some(deleted) = FOREIGN
+                .get()
+                .and_then(|foreign| (foreign.delete)(reason, key))
         {
             return deleted;
         }
@@ -1407,7 +1634,9 @@ impl Value {
                 }
                 Ok(true)
             }
-            Self::Function(_) | Self::Reason(_) | Self::Host(_) => unsupported("deleting the property", key),
+            Self::Function(_) | Self::Reason(_) | Self::Host(_) => {
+                unsupported("deleting the property", key)
+            }
             _ => Ok(true),
         }
     }
@@ -1415,27 +1644,39 @@ impl Value {
     /// `key in value`.
     pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
         if let Self::Reason(reason) = self
-            && let Some(found) = FOREIGN.get().and_then(|foreign| (foreign.has)(reason, key, false))
+            && let Some(found) = FOREIGN
+                .get()
+                .and_then(|foreign| (foreign.has)(reason, key, false))
         {
             return found;
         }
         let own = match self {
             Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
             Self::Reason(reason) if reason.is_opaque() => {
-                if reason.reason().is_none() && (is(key, "name") || is(key, "message") || is(key, "stack")) {
+                if reason.reason().is_none()
+                    && (is(key, "name") || is(key, "message") || is(key, "stack"))
+                {
                     true
                 } else {
                     match view_property(reason, key) {
                         Some(found) => found.is_some(),
-                        None => unsupported("testing for the property of a caught object of a class:", key),
+                        None => unsupported(
+                            "testing for the property of a caught object of a class:",
+                            key,
+                        ),
                     }
                 }
             }
             Self::Host(object) => self.has_own(key)? || object.inherits(key),
-            Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
-                || constructor_property(reason, key)
-                || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
-                || added_property(reason, key).is_some(),
+            Self::Reason(reason) if reason.reason().is_none() => {
+                is(key, "name")
+                    || is(key, "message")
+                    || is(key, "stack")
+                    || constructor_property(reason, key)
+                    || is(key, "code") && reason.is_dom_exception()
+                    || reason.own_property(key).is_some()
+                    || added_property(reason, key).is_some()
+            }
             _ => {
                 return Err(type_error(joined(&[
                     &units("Cannot use 'in' operator to search for '"),
@@ -1452,7 +1693,9 @@ impl Value {
     /// `Object.hasOwn(value, key)`.
     pub fn has_own(&self, key: &[u16]) -> Result<bool, Thrown> {
         if let Self::Reason(reason) = self
-            && let Some(found) = FOREIGN.get().and_then(|foreign| (foreign.has)(reason, key, true))
+            && let Some(found) = FOREIGN
+                .get()
+                .and_then(|foreign| (foreign.has)(reason, key, true))
         {
             return found;
         }
@@ -1469,17 +1712,32 @@ impl Value {
             Self::Text(text) => self.text_own(text, key),
             Self::Reason(reason) if reason.is_opaque() => {
                 let Some((Value::Object(object), _)) = viewed(reason) else {
-                    unsupported("testing for the property of a caught object of a class:", key);
+                    unsupported(
+                        "testing for the property of a caught object of a class:",
+                        key,
+                    );
                 };
                 read(&object).get(key).is_some()
-                    || reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
-                        || is(key, "message") && reason.has_own_message() || added_property(reason, key).is_some())
+                    || reason.reason().is_none()
+                        && (is(key, "stack")
+                            || constructor_property(reason, key)
+                            || is(key, "message") && reason.has_own_message()
+                            || added_property(reason, key).is_some())
             }
-            Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
-                || is(key, "message") && !reason.is_dom_exception() && reason.has_own_message()
-                || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
+            Self::Reason(reason) => {
+                reason.reason().is_none()
+                    && (is(key, "stack")
+                        || constructor_property(reason, key)
+                        || is(key, "message")
+                            && !reason.is_dom_exception()
+                            && reason.has_own_message()
+                        || reason.own_property(key).is_some()
+                        || added_property(reason, key).is_some())
+            }
             Self::Function(row) => {
-                is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
+                is(key, "name")
+                    || is(key, "length")
+                    || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
             }
             Self::Bool(_) | Self::Number(_) => false,
             Self::Host(object) => object.keys().iter().any(|own| own == key),
@@ -1520,7 +1778,8 @@ impl Value {
         match self.own_method("toString") {
             None => {}
             Some(Value::Function(row))
-                if BUILTINS[row as usize].2 == "Object" && BUILTINS[row as usize].3 == "toString" => {}
+                if BUILTINS[row as usize].2 == "Object"
+                    && BUILTINS[row as usize].3 == "toString" => {}
             Some(Value::Function(_)) => panic!(
                 "calling a built-in function stored as a property of a dynamically typed value is unsupported"
             ),
@@ -1572,7 +1831,10 @@ impl Value {
     /// `TypeError` V8 throws (`e.describe is not a function`), after reading the property.
     pub fn call_missing(&self, key: &[u16], callee: Option<&str>) -> Result<Value, Thrown> {
         match self.get(key)? {
-            Value::Function(_) => panic!("calling the built-in method {:?} of a caught value is unsupported", lossy(key)),
+            Value::Function(_) => panic!(
+                "calling the built-in method {:?} of a caught value is unsupported",
+                lossy(key)
+            ),
             _ => Err(not_function(callee)),
         }
     }
@@ -1603,7 +1865,11 @@ impl Value {
 
     /// `Object.values(value)`.
     pub fn values(&self) -> Result<Vec<Value>, Thrown> {
-        Ok(self.entries()?.into_iter().map(|(_, value)| value).collect())
+        Ok(self
+            .entries()?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect())
     }
 
     /// `Object.entries(value)`.
@@ -1624,7 +1890,13 @@ impl Value {
                     .filter_map(|(index, item)| Some((number_text(index as f64), item.clone()?)))
                     .collect();
                 let properties = read(&items.properties);
-                entries.extend(properties.keys.iter().cloned().zip(properties.values.iter().cloned()));
+                entries.extend(
+                    properties
+                        .keys
+                        .iter()
+                        .cloned()
+                        .zip(properties.values.iter().cloned()),
+                );
                 entries
             }
             Self::Text(text) => text
@@ -1633,10 +1905,12 @@ impl Value {
                 .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                 .collect(),
             Self::Undefined | Self::Null => return Err(not_object()),
-            Self::Reason(reason) => match FOREIGN.get().and_then(|foreign| (foreign.entries)(reason)) {
-                Some(entries) => entries?,
-                None => reason_properties(reason),
-            },
+            Self::Reason(reason) => {
+                match FOREIGN.get().and_then(|foreign| (foreign.entries)(reason)) {
+                    Some(entries) => entries?,
+                    None => reason_properties(reason),
+                }
+            }
             Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
             Self::Host(object) => object
                 .keys()
@@ -1664,7 +1938,10 @@ impl Value {
                 items.push(Some(item));
                 items.len() as f64
             }
-            other => panic!("push of a dynamically typed {} is unsupported", other.type_of()),
+            other => panic!(
+                "push of a dynamically typed {} is unsupported",
+                other.type_of()
+            ),
         }
     }
 
@@ -1678,14 +1955,24 @@ impl Value {
     /// `array.pop()`: the last element (`undefined` for a hole or an empty array).
     pub fn pop(&self) -> Value {
         match self {
-            Self::Array(items) => write(&items.slots).pop().flatten().unwrap_or(Value::Undefined),
-            other => panic!("pop of a dynamically typed {} is unsupported", other.type_of()),
+            Self::Array(items) => write(&items.slots)
+                .pop()
+                .flatten()
+                .unwrap_or(Value::Undefined),
+            other => panic!(
+                "pop of a dynamically typed {} is unsupported",
+                other.type_of()
+            ),
         }
     }
 
     pub fn shift(&self) -> Value {
         let mut slots = write(self.elements());
-        if slots.is_empty() { Value::Undefined } else { slots.remove(0).unwrap_or(Value::Undefined) }
+        if slots.is_empty() {
+            Value::Undefined
+        } else {
+            slots.remove(0).unwrap_or(Value::Undefined)
+        }
     }
 
     pub fn unshift(&self, items: Vec<Value>) -> f64 {
@@ -1747,7 +2034,9 @@ impl Value {
         let insert = args.into_iter().skip(2).map(Some);
         dense(length - count + insert.len());
         let mut slots = write(self.elements());
-        Ok(Self::slots(slots.splice(start..start + count, insert).collect()))
+        Ok(Self::slots(
+            slots.splice(start..start + count, insert).collect(),
+        ))
     }
 
     /// The receiver of `receiver.method(...)` of an `any` value: `self` when `fits` (it has
@@ -1760,7 +2049,9 @@ impl Value {
                 empty_name(self)
             )))),
             // Its class may have a method of this name, which is not called from here.
-            Self::Host(_) => panic!("calling {method} on an object of the program through `any` is unsupported"),
+            Self::Host(_) => {
+                panic!("calling {method} on an object of the program through `any` is unsupported")
+            }
             _ => Err(not_function(callee)),
         }
     }
@@ -1771,19 +2062,27 @@ impl Value {
     }
 
     pub fn expect_sequence(&self, method: &str, callee: Option<&str>) -> Result<Value, Thrown> {
-        self.expect_method(matches!(self, Self::Array(_) | Self::Text(_)), method, callee)?;
+        self.expect_method(
+            matches!(self, Self::Array(_) | Self::Text(_)),
+            method,
+            callee,
+        )?;
         Ok(self.clone())
     }
 
     pub fn expect_text(&self, method: &str, callee: Option<&str>) -> Result<Vec<u16>, Thrown> {
         self.expect_method(matches!(self, Self::Text(_)), method, callee)?;
-        let Self::Text(text) = self else { unreachable!("tested above") };
+        let Self::Text(text) = self else {
+            unreachable!("tested above")
+        };
         Ok(text.clone())
     }
 
     pub fn expect_number(&self, method: &str, callee: Option<&str>) -> Result<f64, Thrown> {
         self.expect_method(matches!(self, Self::Number(_)), method, callee)?;
-        let Self::Number(number) = self else { unreachable!("tested above") };
+        let Self::Number(number) = self else {
+            unreachable!("tested above")
+        };
         Ok(*number)
     }
 
@@ -1798,7 +2097,10 @@ impl Value {
     pub fn spread_elements(&self, message: &str) -> Result<Vec<Value>, Thrown> {
         match self {
             Self::Array(_) => Ok(self.snapshot()),
-            Self::Text(text) => Ok(super::__tsr_text_ops::code_points(text).into_iter().map(Self::Text).collect()),
+            Self::Text(text) => Ok(super::__tsr_text_ops::code_points(text)
+                .into_iter()
+                .map(Self::Text)
+                .collect()),
             _ => Err(type_error(units(message))),
         }
     }
@@ -1851,11 +2153,16 @@ impl Value {
             Self::Array(_) | Self::Text(_) => return self.spread_elements(""),
             Self::Undefined => "undefined",
             Self::Null => "object null",
-            _ => panic!("destructuring a dynamically typed {} as an array is unsupported", self.type_of()),
+            _ => panic!(
+                "destructuring a dynamically typed {} as an array is unsupported",
+                self.type_of()
+            ),
         };
         Err(type_error(units(&match source {
             Some(source) => ::std::format!("{source} is not iterable"),
-            None => ::std::format!("{given} is not iterable (cannot read property Symbol(Symbol.iterator))"),
+            None => ::std::format!(
+                "{given} is not iterable (cannot read property Symbol(Symbol.iterator))"
+            ),
         })))
     }
 
@@ -1886,7 +2193,11 @@ impl Value {
 
     /// A relative index (`slice`, `at`, `indexOf`'s start): negative counts from `length`.
     fn relative(position: f64, length: usize) -> usize {
-        let position = if position.is_nan() { 0.0 } else { position.trunc() };
+        let position = if position.is_nan() {
+            0.0
+        } else {
+            position.trunc()
+        };
         if position < 0.0 {
             length.saturating_sub((-position).min(usize::MAX as f64) as usize)
         } else {
@@ -1915,7 +2226,12 @@ impl Value {
         Ok(out)
     }
 
-    fn join_into(&self, out: &mut Vec<u16>, separator: &[u16], open: &mut Vec<*const ()>) -> Result<(), Thrown> {
+    fn join_into(
+        &self,
+        out: &mut Vec<u16>,
+        separator: &[u16],
+        open: &mut Vec<*const ()>,
+    ) -> Result<(), Thrown> {
         let items: Vec<Option<Value>> = read(self.elements()).clone();
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
@@ -1961,7 +2277,9 @@ impl Value {
             let Some(last) = text.len().checked_sub(search.len()) else {
                 return -1.0;
             };
-            let end = from.filter(|from| !from.is_nan()).map_or(last, |from| Self::clamped(from, last));
+            let end = from
+                .filter(|from| !from.is_nan())
+                .map_or(last, |from| Self::clamped(from, last));
             return (0..=end)
                 .rev()
                 .find(|&at| text[at..].starts_with(&search))
@@ -1980,7 +2298,9 @@ impl Value {
                     }
                     length - back + 1
                 } else {
-                    (from.min(usize::MAX as f64) as usize).saturating_add(1).min(length)
+                    (from.min(usize::MAX as f64) as usize)
+                        .saturating_add(1)
+                        .min(length)
                 }
             }
         };
@@ -2000,9 +2320,11 @@ impl Value {
         }
         let items = read(self.elements());
         let start = from.map_or(0, |from| Self::relative(from, items.len()));
-        items[start..].iter().any(|item| match (item.as_ref().unwrap_or(&Value::Undefined), value) {
-            (Self::Number(a), Self::Number(b)) => a == b || a.is_nan() && b.is_nan(),
-            (item, value) => item.strict_equals(value),
+        items[start..].iter().any(|item| {
+            match (item.as_ref().unwrap_or(&Value::Undefined), value) {
+                (Self::Number(a), Self::Number(b)) => a == b || a.is_nan() && b.is_nan(),
+                (item, value) => item.strict_equals(value),
+            }
         })
     }
 
@@ -2010,13 +2332,17 @@ impl Value {
     pub fn slice(&self, start: Option<f64>, end: Option<f64>) -> Value {
         if let Self::Text(text) = self {
             let start = start.map_or(0, |start| Self::relative(start, text.len()));
-            let end = end.map_or(text.len(), |end| Self::relative(end, text.len())).max(start);
+            let end = end
+                .map_or(text.len(), |end| Self::relative(end, text.len()))
+                .max(start);
             return Value::Text(text[start..end].to_vec());
         }
         let items = read(self.elements());
         let length = items.len();
         let start = start.map_or(0, |start| Self::relative(start, length));
-        let end = end.map_or(length, |end| Self::relative(end, length)).max(start);
+        let end = end
+            .map_or(length, |end| Self::relative(end, length))
+            .max(start);
         Value::slots(items[start..end].to_vec())
     }
 
@@ -2024,7 +2350,11 @@ impl Value {
     pub fn at(&self, index: f64) -> Value {
         if let Self::Text(text) = self {
             let index = if index.is_nan() { 0.0 } else { index.trunc() };
-            let at = if index < 0.0 { text.len() as f64 + index } else { index };
+            let at = if index < 0.0 {
+                text.len() as f64 + index
+            } else {
+                index
+            };
             if at < 0.0 || at >= text.len() as f64 {
                 return Value::Undefined;
             }
@@ -2032,7 +2362,11 @@ impl Value {
         }
         let items = read(self.elements());
         let index = if index.is_nan() { 0.0 } else { index.trunc() };
-        let at = if index < 0.0 { items.len() as f64 + index } else { index };
+        let at = if index < 0.0 {
+            items.len() as f64 + index
+        } else {
+            index
+        };
         if at < 0.0 || at >= items.len() as f64 {
             Value::Undefined
         } else {
@@ -2101,7 +2435,9 @@ impl Value {
     /// a hole is `undefined`).
     pub fn iterate(&self, index: usize) -> Option<Value> {
         match self {
-            Self::Array(items) => read(&items.slots).get(index).map(|slot| slot.clone().unwrap_or(Value::Undefined)),
+            Self::Array(items) => read(&items.slots)
+                .get(index)
+                .map(|slot| slot.clone().unwrap_or(Value::Undefined)),
             other => panic!(
                 "for...of over a dynamically typed {} is unsupported (only arrays)",
                 other.type_of()
@@ -2114,7 +2450,9 @@ impl Value {
         match self {
             Self::Undefined => units("undefined"),
             Self::Reason(reason) if reason.is_opaque() && reason.reason().is_some() => {
-                panic!("String() of a caught object of a class as unknown is unsupported; narrow it with instanceof first")
+                panic!(
+                    "String() of a caught object of a class as unknown is unsupported; narrow it with instanceof first"
+                )
             }
             Self::Reason(reason) => reason.to_text(),
             Self::Null => units("null"),
@@ -2136,7 +2474,11 @@ impl Value {
     /// `String(value)` and `value.toString()`: a symbol gives its description, where every other
     /// conversion of one throws.
     pub fn string(&self) -> Result<Vec<u16>, Thrown> {
-        if self.type_of() == "symbol" { Ok(self.primitive_text()) } else { self.to_text() }
+        if self.type_of() == "symbol" {
+            Ok(self.primitive_text())
+        } else {
+            self.to_text()
+        }
     }
 
     /// The text of the primitive a plain object converts to (OrdinaryToPrimitive): its
@@ -2190,10 +2532,17 @@ impl Value {
                 outcome?;
             }
             Self::Function(row) => {
-                out.extend(units(&::std::format!("function {}() {{ [native code] }}", BUILTINS[*row as usize].3)));
+                out.extend(units(&::std::format!(
+                    "function {}() {{ [native code] }}",
+                    BUILTINS[*row as usize].3
+                )));
             }
             Self::Host(object) => out.extend(object.text()),
-            Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a string"))),
+            Self::Reason(_) if self.type_of() == "symbol" => {
+                return Err(type_error(units(
+                    "Cannot convert a Symbol value to a string",
+                )));
+            }
             _ => out.extend(self.primitive_text()),
         }
         Ok(())
@@ -2203,12 +2552,16 @@ impl Value {
     /// Date is its time, and otherwise it and every other object are their text.
     fn primitive(&self, number: bool) -> Result<Value, Thrown> {
         Ok(match self {
-            Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) | Self::Text(_) => self.clone(),
+            Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) | Self::Text(_) => {
+                self.clone()
+            }
             Self::Reason(_) if self.type_of() == "symbol" => self.clone(),
             Self::Reason(_) if self.type_of() == "bigint" => {
                 panic!("arithmetic on a bigint held by a dynamic value is unsupported")
             }
-            Self::Host(object) if number && object.constructor() == "Date" => Self::Number(object.number()),
+            Self::Host(object) if number && object.constructor() == "Date" => {
+                Self::Number(object.number())
+            }
             _ => Self::Text(self.to_text()?),
         })
     }
@@ -2220,7 +2573,9 @@ impl Value {
             let mut text = Vec::new();
             for part in [&left, &right] {
                 if part.type_of() == "symbol" {
-                    return Err(type_error(units("Cannot convert a Symbol value to a string")));
+                    return Err(type_error(units(
+                        "Cannot convert a Symbol value to a string",
+                    )));
                 }
                 text.extend(part.to_text()?);
             }
@@ -2259,7 +2614,11 @@ impl Value {
             Self::Number(value) => *value,
             Self::Text(value) => to_number(value),
             Self::Object(_) => to_number(&self.object_primitive()?),
-            Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a number"))),
+            Self::Reason(_) if self.type_of() == "symbol" => {
+                return Err(type_error(units(
+                    "Cannot convert a Symbol value to a number",
+                )));
+            }
             Self::Reason(_) | Self::Array(_) | Self::Function(_) => to_number(&self.to_text()?),
             Self::Host(object) => object.number(),
         })
@@ -2300,8 +2659,16 @@ impl Value {
         replacer: Option<JsonCallback<'_>>,
         keys: Option<Vec<Vec<u16>>>,
     ) -> Result<bool, Thrown> {
-        let holder = replacer.as_ref().map(|_| Value::object(::std::vec![(Vec::new(), self.clone())]));
-        Json { out, stack: Vec::new(), replacer, keys }.property(holder.as_ref().unwrap_or(self), Key::Root, self.clone())
+        let holder = replacer
+            .as_ref()
+            .map(|_| Value::object(::std::vec![(Vec::new(), self.clone())]));
+        Json {
+            out,
+            stack: Vec::new(),
+            replacer,
+            keys,
+        }
+        .property(holder.as_ref().unwrap_or(self), Key::Root, self.clone())
     }
 
     /// `JSON.stringify(value)` of a dynamic value inside a static one: an error (a cycle)
@@ -2372,7 +2739,9 @@ impl Key {
     fn describe(&self) -> Vec<u16> {
         match self {
             Self::Index(index) => units(&::std::format!("index {index}")),
-            Self::Property(key) if !key.is_empty() => joined(&[&units("property '"), key, &units("'")]),
+            Self::Property(key) if !key.is_empty() => {
+                joined(&[&units("property '"), key, &units("'")])
+            }
             _ => units("<anonymous>"),
         }
     }
@@ -2396,7 +2765,9 @@ impl Json<'_, '_> {
     /// Writes `value` (reached by `key`); false when it writes nothing (`undefined`).
     fn property(&mut self, holder: &Value, key: Key, value: Value) -> Result<bool, Thrown> {
         if let Some(Value::Function(_)) = value.own_method("toJSON") {
-            panic!("JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported");
+            panic!(
+                "JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported"
+            );
         }
         // An object is read property by property (after its `toJSON`) where it can be, so
         // that a structure holding itself is found; others have their own writer.
@@ -2415,10 +2786,13 @@ impl Json<'_, '_> {
         // so does a value the package threw, read in JavaScript (after its `toJSON`, which
         // is unsupported).
         let foreign = match (&value, FOREIGN.get()) {
-            (Value::Reason(reason), Some(foreign)) => match (foreign.get)(reason, &units("toJSON")) {
+            (Value::Reason(reason), Some(foreign)) => match (foreign.get)(reason, &units("toJSON"))
+            {
                 Some(to_json) => {
                     if !matches!(to_json?, Value::Undefined) {
-                        panic!("JSON.stringify of a value the package threw that has toJSON is unsupported");
+                        panic!(
+                            "JSON.stringify of a value the package threw that has toJSON is unsupported"
+                        );
                     }
                     (foreign.entries)(reason).transpose()?
                 }
@@ -2438,8 +2812,13 @@ impl Json<'_, '_> {
             Value::Host(object) if object.constructor() == "function" => return Ok(false),
             Value::Reason(reason) => match reason.reason() {
                 // A function serializes as undefined, like a symbol.
-                Some(super::__tsr_error::Primitive::Symbol(_) | super::__tsr_error::Primitive::Function(_)) => return Ok(false),
-                Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
+                Some(
+                    super::__tsr_error::Primitive::Symbol(_)
+                    | super::__tsr_error::Primitive::Function(_),
+                ) => return Ok(false),
+                Some(super::__tsr_error::Primitive::BigInt) => {
+                    return Err(type_error(units("Do not know how to serialize a BigInt")));
+                }
                 _ => self.out.extend(units("{}")),
             },
             Value::Host(object)
@@ -2448,7 +2827,9 @@ impl Json<'_, '_> {
                 object.json(self.out)?;
             }
             Value::Null => self.out.extend(units("null")),
-            Value::Bool(value) => self.out.extend(units(if *value { "true" } else { "false" })),
+            Value::Bool(value) => self
+                .out
+                .extend(units(if *value { "true" } else { "false" })),
             Value::Number(value) => {
                 if value.is_finite() {
                     self.out.extend(number_text(*value));
@@ -2535,7 +2916,11 @@ impl Json<'_, '_> {
                 message.extend(line(entry));
             }
         }
-        message.extend(joined(&[&units("\n    --- "), &key.describe(), &units(" closes the circle")]));
+        message.extend(joined(&[
+            &units("\n    --- "),
+            &key.describe(),
+            &units(" closes the circle"),
+        ]));
         Err(type_error(message))
     }
 }
@@ -2592,7 +2977,9 @@ fn internalize(
     let value = holder.get(&key)?;
     let source = source.filter(|original| original.unchanged(&value));
     let keys: Vec<Vec<u16>> = match &value {
-        Value::Array(items) => (0..read(&items.slots).len()).map(|index| number_text(index as f64)).collect(),
+        Value::Array(items) => (0..read(&items.slots).len())
+            .map(|index| number_text(index as f64))
+            .collect(),
         Value::Object(_) => value.keys()?,
         _ => Vec::new(),
     };
@@ -2607,7 +2994,6 @@ fn internalize(
     }
     reviver(holder.clone(), &key, value, source.and_then(|s| s.token))
 }
-
 
 fn number_text(value: f64) -> Vec<u16> {
     super::__tsr_int_ops::number_text(value)
@@ -2804,7 +3190,10 @@ impl<'a> Parser<'a> {
                 return Err(self.located("Exponent part is missing a number"));
             }
         }
-        let literal: String = self.text[start..self.at].iter().map(|&unit| unit as u8 as char).collect();
+        let literal: String = self.text[start..self.at]
+            .iter()
+            .map(|&unit| unit as u8 as char)
+            .collect();
         Ok(Value::Number(literal.parse::<f64>().unwrap_or(f64::NAN)))
     }
 
@@ -2876,7 +3265,11 @@ impl<'a> Parser<'a> {
             return Ok(Value::array(items));
         }
         loop {
-            let child = source.as_deref_mut().map(|s| s.children.entry(number_text(items.len() as f64)).or_default());
+            let child = source.as_deref_mut().map(|s| {
+                s.children
+                    .entry(number_text(items.len() as f64))
+                    .or_default()
+            });
             items.push(self.value(child)?);
             self.space();
             match self.peek() {
@@ -2910,7 +3303,10 @@ impl<'a> Parser<'a> {
             self.at += 1;
             // A duplicate property keeps only its final token or subtree.
             let child = source.as_deref_mut().map(|s| {
-                s.children.entry(key.clone()).and_modify(|old| *old = JsonSource::default()).or_default()
+                s.children
+                    .entry(key.clone())
+                    .and_modify(|old| *old = JsonSource::default())
+                    .or_default()
             });
             let value = self.value(child)?;
             object.insert(&key, value);

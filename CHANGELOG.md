@@ -11,13 +11,15 @@ release workflow uses it as the GitHub release notes.
     JavaScript tools (`eslint-disable`, `@ts-expect-error`) are left out.
   - Text is written as text, `js!("unknown SKU ")`, instead of a list of numbers. The compiler works the UTF-16 out, so
     nothing is added to what the program does when it runs.
-  - Templates and `+` of strings are `join_text!(a, b, c)`, and throwing an instance of an error class is one call.
+  - Templates and `+` of strings are `join_text!(js!("unknown SKU "), sku)`, and throwing an instance of an error class is one call.
   - Each TypeScript file has its Rust file. `orders.rs` holds what the entry declares, `orders/stock/item.rs` what
     `stock/item.ts` does, and `orders/runtime/*.rs` what the program needs of JavaScript. `orders.rs` names the others, so a
     crate still declares `mod orders;` and nothing else. `--single-file` writes one file as before. A file there that no
     conversion wrote is never replaced. `ts-to-rust batch` always writes one file for each input.
   - Functions and constants keep their names (`total`, not `__tsr_m3_total`) where nothing else has the name, and locals the
     compiler adds are plain too (`item_3`). Rust code that used such a `__tsr_m` name, which was never documented, has to change.
+  - `rustfmt` sets the lines of what is written, under the project's own `rustfmt.toml`, where it is installed. `--no-format`
+    leaves that out.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), the runtime's common types are imported
     (`Error`, `Date`, `Map`), numbers are `3.0`, and lints the program's shapes would raise are allowed once for the file.
 - Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,

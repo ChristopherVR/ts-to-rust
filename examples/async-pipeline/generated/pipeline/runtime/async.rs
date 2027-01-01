@@ -147,7 +147,10 @@ struct TaskFrame(Option<(super::__tsr_object::Kept, Settles)>);
 /// The promise an async function settles, as a node of the collection.
 type Settles = ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>;
 
-type Waiting = (::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>, Waker);
+type Waiting = (
+    ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>,
+    Waker,
+);
 
 ::std::thread_local! {
     /// The suspended computations (async functions, async generators) being polled on this
@@ -374,20 +377,14 @@ impl<T: Clone + Send + 'static> Promise<T> {
         let shared = Arc::new(Mutex::new(Some(on_finally)));
         let other = Arc::clone(&shared);
         self.then_promise_traced(
-            (
-                frame,
-                move |value| {
-                    let waited: Promise<V> = take_once(&shared)()?;
-                    Ok(waited.then(move |_| Ok(value), Err))
-                },
-            ),
-            (
-                None,
-                move |error| {
-                    let waited: Promise<V> = take_once(&other)()?;
-                    Ok(waited.then(move |_| Err(error), Err))
-                },
-            ),
+            (frame, move |value| {
+                let waited: Promise<V> = take_once(&shared)()?;
+                Ok(waited.then(move |_| Ok(value), Err))
+            }),
+            (None, move |error| {
+                let waited: Promise<V> = take_once(&other)()?;
+                Ok(waited.then(move |_| Err(error), Err))
+            }),
         )
     }
 
@@ -406,7 +403,11 @@ fn framed_held<U: Clone + Send + 'static>(
     rejected: Option<super::__tsr_object::FrameRef>,
     derived: &Promise<U>,
 ) -> Frames {
-    let mut held: Frames = fulfilled.into_iter().chain(rejected).map(Held::Frame).collect();
+    let mut held: Frames = fulfilled
+        .into_iter()
+        .chain(rejected)
+        .map(Held::Frame)
+        .collect();
     held.push(held_promise(derived));
     held
 }
@@ -590,7 +591,6 @@ impl<T> Drop for Promise<T> {
         }
     }
 }
-
 
 /// A rejected promise, checked for a handler once the microtask queue is empty.
 trait Tracked: Send + Sync {
@@ -1041,7 +1041,10 @@ fn uncaught_as(error: &Error, origin: &str) {
 /// An unhandled rejection: Node.js's `UnhandledPromiseRejection` line for a reason that is
 /// not an Error (see `Error::rejection_line`), else the error's own line.
 fn unhandled_rejection(error: &Error) {
-    if ERROR_EVENTS.get().is_some_and(|(_, rejection)| rejection(error)) {
+    if ERROR_EVENTS
+        .get()
+        .is_some_and(|(_, rejection)| rejection(error))
+    {
         return;
     }
     match error.rejection_line() {
@@ -1623,8 +1626,7 @@ impl<T: Clone + Send + 'static> Promise<T> {
                 Ok(value) => State::Fulfilled(value.clone()),
                 Err(error) => State::Rejected(error.clone()),
             };
-            let State::Pending(reactions) = ::core::mem::replace(&mut inner.state, state)
-            else {
+            let State::Pending(reactions) = ::core::mem::replace(&mut inner.state, state) else {
                 ::core::unreachable!("a promise settles once");
             };
             let observers = ::core::mem::take(&mut inner.observers);
@@ -1884,8 +1886,7 @@ impl<T: Clone + Send + 'static> Promise<T> {
             promise.subscribe_with(
                 Box::new(move |outcome| {
                     reaction(
-                        outcome
-                            .map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
+                        outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
                     );
                 }),
                 frames,
@@ -2062,7 +2063,10 @@ pub fn take<T: 'static>(values: &mut [Option<AnyValue>], index: usize) -> T {
 /// `Promise.all(promises)`: fulfilled with every value in order once all fulfill, or
 /// rejected with the first rejection.
 pub fn all<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<Vec<T>> {
-    gather_array(promises.iter().map(Promise::erased).collect(), Values::default())
+    gather_array(
+        promises.iter().map(Promise::erased).collect(),
+        Values::default(),
+    )
 }
 
 pub fn all_settled<T: Clone + Send + 'static, R: Clone + Send + 'static>(
@@ -2181,10 +2185,13 @@ pub fn any<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<T> {
         if state.1 == 0 {
             let errors = state.0.iter_mut().filter_map(Option::take).collect();
             drop(state);
-            target.reject(Error::aggregate(
-                errors,
-                "All promises were rejected".encode_utf16().collect(),
-            ).frameless());
+            target.reject(
+                Error::aggregate(
+                    errors,
+                    "All promises were rejected".encode_utf16().collect(),
+                )
+                .frameless(),
+            );
         }
     };
     for (index, promise) in promises.into_iter().enumerate() {
@@ -3485,9 +3492,7 @@ const PROCESS: ModuleProcess = ModuleProcess::NONE;
 /// When the loop runs out of work first: only the code that called back could settle the
 /// promise. And in a program with interop packages, whose engine is in the middle of a call.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_nested<T: Clone + Send + 'static>(
-    start: impl FnOnce() -> Promise<T>,
-) -> Result<T, Error> {
+fn run_nested<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
     assert!(!attached(), "__tsr_async::run cannot be nested");
     let promise = start();
     promise.mark_handled();

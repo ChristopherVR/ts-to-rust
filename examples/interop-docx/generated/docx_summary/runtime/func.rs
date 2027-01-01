@@ -2,11 +2,19 @@
 
 /// The closure, its traced environment and the original function identity
 /// for signature adapters. An adapter keeps its source alive by capturing it.
-pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub super::__tsr_object::Env, pub usize);
+pub struct Func<F: ?Sized>(
+    pub ::std::sync::Arc<F>,
+    pub super::__tsr_object::Env,
+    pub usize,
+);
 
 impl<F: ?Sized> Func<F> {
     pub fn identity(&self) -> usize {
-        if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
+        if self.2 == 0 {
+            ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize
+        } else {
+            self.2
+        }
     }
 
     /// The slot a closure that refers to itself reads its function value from, holding a
@@ -24,7 +32,10 @@ impl<F: ?Sized> Func<F> {
     /// The function value from its slot, read by its own closure (which runs only while it
     /// is alive).
     pub fn from_slot(slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
-        let function = slot.get().and_then(::std::sync::Weak::upgrade).expect("a function value runs while it is alive");
+        let function = slot
+            .get()
+            .and_then(::std::sync::Weak::upgrade)
+            .expect("a function value runs while it is alive");
         Self(function, ::core::default::Default::default(), 0)
     }
 }

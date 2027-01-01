@@ -354,10 +354,12 @@ enum ForeignOp {
 fn foreign(reason: &Thrown, op: ForeignOp) -> Option<Result<Data, Thrown>> {
     let JsReason(object) = reason.instance_object::<JsReason>()?;
     let id = object.id();
-    Some(exchange(|reply| Msg::Foreign { id, op, reply }, &mut []).map(|value| match value {
-        Value::Reason(thrown) => data::reason_value(&thrown),
-        _ => Data::Undefined,
-    }))
+    Some(
+        exchange(|reply| Msg::Foreign { id, op, reply }, &mut []).map(|value| match value {
+            Value::Reason(thrown) => data::reason_value(&thrown),
+            _ => Data::Undefined,
+        }),
+    )
 }
 
 fn foreign_get(reason: &Thrown, key: &[u16]) -> Option<Result<Data, Thrown>> {
@@ -365,25 +367,44 @@ fn foreign_get(reason: &Thrown, key: &[u16]) -> Option<Result<Data, Thrown>> {
 }
 
 fn foreign_set(reason: &Thrown, key: &[u16], item: &Data) -> Option<Result<(), Thrown>> {
-    foreign(reason, ForeignOp::Set(key.to_vec(), data::into_reason(item.clone()))).map(|result| result.map(|_| ()))
+    foreign(
+        reason,
+        ForeignOp::Set(key.to_vec(), data::into_reason(item.clone())),
+    )
+    .map(|result| result.map(|_| ()))
 }
 
 fn foreign_has(reason: &Thrown, key: &[u16], own: bool) -> Option<Result<bool, Thrown>> {
-    foreign(reason, ForeignOp::Has(key.to_vec(), own)).map(|result| result.map(|found| matches!(found, Data::Bool(true))))
+    foreign(reason, ForeignOp::Has(key.to_vec(), own))
+        .map(|result| result.map(|found| matches!(found, Data::Bool(true))))
 }
 
 fn foreign_delete(reason: &Thrown, key: &[u16]) -> Option<Result<bool, Thrown>> {
-    foreign(reason, ForeignOp::Delete(key.to_vec())).map(|result| result.map(|done| matches!(done, Data::Bool(true))))
+    foreign(reason, ForeignOp::Delete(key.to_vec()))
+        .map(|result| result.map(|done| matches!(done, Data::Bool(true))))
 }
 
 fn foreign_keys(reason: &Thrown) -> Option<Result<Vec<Vec<u16>>, Thrown>> {
-    foreign(reason, ForeignOp::Keys).map(|result| Ok(result?.entries()?.into_iter().map(|(_, key)| key.as_text()).collect()))
+    foreign(reason, ForeignOp::Keys).map(|result| {
+        Ok(result?
+            .entries()?
+            .into_iter()
+            .map(|(_, key)| key.as_text())
+            .collect())
+    })
 }
 
 fn foreign_entries(reason: &Thrown) -> Option<Result<Vec<(Vec<u16>, Data)>, Thrown>> {
     foreign(reason, ForeignOp::Entries).map(|result| {
-        let flat: Vec<Data> = result?.entries()?.into_iter().map(|(_, item)| item).collect();
-        Ok(flat.chunks_exact(2).map(|pair| (pair[0].as_text(), pair[1].clone())).collect())
+        let flat: Vec<Data> = result?
+            .entries()?
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
+        Ok(flat
+            .chunks_exact(2)
+            .map(|pair| (pair[0].as_text(), pair[1].clone()))
+            .collect())
     })
 }
 
@@ -464,18 +485,29 @@ impl __tsr_async::External for Shared {
     }
 
     fn drain(&self) -> Result<(), Error> {
-        exchange(|reply| Msg::Drain { reply }, &mut [])
-            .map(|_| ())
+        exchange(|reply| Msg::Drain { reply }, &mut []).map(|_| ())
     }
 
     fn before_exit(&self) -> Result<(), Error> {
-        exchange(|reply| Msg::Lifecycle { event: "beforeExit", reply }, &mut [])
-            .map(|_| ())
+        exchange(
+            |reply| Msg::Lifecycle {
+                event: "beforeExit",
+                reply,
+            },
+            &mut [],
+        )
+        .map(|_| ())
     }
 
     fn exit(&self) -> Result<(), Error> {
-        exchange(|reply| Msg::Lifecycle { event: "exit", reply }, &mut [])
-            .map(|_| ())
+        exchange(
+            |reply| Msg::Lifecycle {
+                event: "exit",
+                reply,
+            },
+            &mut [],
+        )
+        .map(|_| ())
     }
 }
 
@@ -542,7 +574,10 @@ fn serve(token: u64, work: impl FnOnce() -> Result<Value, Thrown>) -> Result<(),
     match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(work)) {
         Ok(result) => send(Msg::Done { token, result }),
         Err(panic) => {
-            let result = Err(new_error("Error", "Rust code called from JavaScript panicked"));
+            let result = Err(new_error(
+                "Error",
+                "Rust code called from JavaScript panicked",
+            ));
             let _ = send(Msg::Done { token, result });
             ::std::panic::resume_unwind(panic);
         }
@@ -12922,31 +12957,48 @@ impl<'js> Engine<'js> {
     // resolves to the very same allocation, including in sparse arrays.
     fn read_data(&self, roots: Vec<q::Value<'js>>) -> Option<Data> {
         let root = roots.first()?.clone();
-        let rows: Vec<Vec<q::Value>> = match self.method("reasonGraph", (roots, data::DENSE_LIMIT as f64)) {
-            Ok(rows) => rows,
-            Err(_) => { self.ctx.catch(); return None; }
-        };
+        let rows: Vec<Vec<q::Value>> =
+            match self.method("reasonGraph", (roots, data::DENSE_LIMIT as f64)) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    self.ctx.catch();
+                    return None;
+                }
+            };
         let mut handles = HashMap::new();
         for row in &rows {
             let old = self.reasons.borrow().get(&row[0]).and_then(WeakData::get);
             let value = old.unwrap_or_else(|| {
-                if row[1].as_number().unwrap() >= 0.0 { Data::array(Vec::new()) }
-                else { Data::object(Vec::new()) }
+                if row[1].as_number().unwrap() >= 0.0 {
+                    Data::array(Vec::new())
+                } else {
+                    Data::object(Vec::new())
+                }
             });
-            self.reasons.borrow_mut().insert(row[0].clone(), WeakData::new(&value));
+            self.reasons
+                .borrow_mut()
+                .insert(row[0].clone(), WeakData::new(&value));
             handles.insert(row[0].clone(), value);
         }
         for row in &rows {
             let mut entries = Vec::new();
             for pair in row[2..].chunks_exact(2) {
                 let v = &pair[1];
-                let item = if v.is_object() { handles.get(v)?.clone() }
-                    else if v.is_null() { Data::Null }
-                    else if v.is_undefined() { Data::Undefined }
-                    else if let Some(n) = v.as_number() { Data::Number(n) }
-                    else if let Some(b) = v.as_bool() { Data::Bool(b) }
-                    else if v.is_string() { Data::Text(self.units(v).ok()?) }
-                    else { data::reason_value(&self.describe(v.clone())) };
+                let item = if v.is_object() {
+                    handles.get(v)?.clone()
+                } else if v.is_null() {
+                    Data::Null
+                } else if v.is_undefined() {
+                    Data::Undefined
+                } else if let Some(n) = v.as_number() {
+                    Data::Number(n)
+                } else if let Some(b) = v.as_bool() {
+                    Data::Bool(b)
+                } else if v.is_string() {
+                    Data::Text(self.units(v).ok()?)
+                } else {
+                    data::reason_value(&self.describe(v.clone()))
+                };
                 entries.push((self.units(&pair[0]).ok()?, item));
             }
             handles[&row[0]].replace_entries(row[1].as_number()? as usize, entries);
@@ -12956,15 +13008,24 @@ impl<'js> Engine<'js> {
 
     fn pull_reasons(&self) -> Result<(), Thrown> {
         let live = self.live_reasons();
-        if !live.is_empty() && self.read_data(live.iter().map(|(object, _)| object.clone()).collect()).is_none() {
+        if !live.is_empty()
+            && self
+                .read_data(live.iter().map(|(object, _)| object.clone()).collect())
+                .is_none()
+        {
             self.reasons.borrow_mut().clear();
-            return Err(new_error("TypeError", "interop rejection reason no longer contains plain data"));
+            return Err(new_error(
+                "TypeError",
+                "interop rejection reason no longer contains plain data",
+            ));
         }
         Ok(())
     }
 
     fn push_reasons(&self) -> q::Result<()> {
-        if self.reasons.borrow().is_empty() { return Ok(()); }
+        if self.reasons.borrow().is_empty() {
+            return Ok(());
+        }
         self.write_data(None).map(|_| ())
     }
 
@@ -12982,15 +13043,24 @@ impl<'js> Engine<'js> {
         let mut known: HashMap<_, _> = pending.iter().map(|(js, v)| (id(v), js.clone())).collect();
         let mut convert = |value: &Data, queue: &mut Vec<(q::Value<'js>, Data)>| {
             match value {
-                Data::Function(_) => return Err(q::Error::new_into_js("built-in function", "data")),
+                Data::Function(_) => {
+                    return Err(q::Error::new_into_js("built-in function", "data"));
+                }
                 Data::Object(_) | Data::Array(_) => (),
                 _ => return self.thrown_value(data::into_reason(value.clone())),
             }
-            if let Some(js) = known.get(&id(value)) { return Ok(js.clone()); }
-            let js = if value.is_array() { q::Array::new(self.ctx.clone())?.into_value() }
-                else { q::Object::new(self.ctx.clone())?.into_value() };
+            if let Some(js) = known.get(&id(value)) {
+                return Ok(js.clone());
+            }
+            let js = if value.is_array() {
+                q::Array::new(self.ctx.clone())?.into_value()
+            } else {
+                q::Object::new(self.ctx.clone())?.into_value()
+            };
             known.insert(id(value), js.clone());
-            self.reasons.borrow_mut().insert(js.clone(), WeakData::new(value));
+            self.reasons
+                .borrow_mut()
+                .insert(js.clone(), WeakData::new(value));
             queue.push((js.clone(), value.clone()));
             Ok(js)
         };
@@ -13051,7 +13121,12 @@ impl<'js> Engine<'js> {
         *self.settle.borrow_mut() = Some(settle);
         let engine = self.clone();
         let job = q::Function::new(self.ctx.clone(), move |id: f64| -> q::Result<()> {
-            engine.request(|token| Reply::Job { token, id: id as u64 }).map(|_| ())
+            engine
+                .request(|token| Reply::Job {
+                    token,
+                    id: id as u64,
+                })
+                .map(|_| ())
         })?;
         *self.job.borrow_mut() = Some(job);
         let native = q::Object::new(self.ctx.clone())?;
@@ -13109,19 +13184,29 @@ impl<'js> Engine<'js> {
         let engine = self.clone();
         native.set(
             "clearTimer",
-            q::Function::new(self.ctx.clone(), move |id: q::Value<'js>| -> q::Result<()> {
-                match id.as_number() {
-                    Some(id) => engine.host_request(Request::ClearTimer(id as u64)).map(|_| ()),
-                    None => Ok(()),
-                }
-            })?,
+            q::Function::new(
+                self.ctx.clone(),
+                move |id: q::Value<'js>| -> q::Result<()> {
+                    match id.as_number() {
+                        Some(id) => engine
+                            .host_request(Request::ClearTimer(id as u64))
+                            .map(|_| ()),
+                        None => Ok(()),
+                    }
+                },
+            )?,
         )?;
         let engine = self.clone();
         native.set(
             "timerRef",
-            q::Function::new(self.ctx.clone(), move |id: f64, keep: bool| -> q::Result<()> {
-                engine.host_request(Request::TimerRef(id as u64, keep)).map(|_| ())
-            })?,
+            q::Function::new(
+                self.ctx.clone(),
+                move |id: f64, keep: bool| -> q::Result<()> {
+                    engine
+                        .host_request(Request::TimerRef(id as u64, keep))
+                        .map(|_| ())
+                },
+            )?,
         )?;
         let engine = self.clone();
         native.set(
@@ -13134,7 +13219,9 @@ impl<'js> Engine<'js> {
         native.set(
             "clearImmediate",
             q::Function::new(self.ctx.clone(), move |id: f64| -> q::Result<()> {
-                engine.host_request(Request::ClearImmediate(id as u64)).map(|_| ())
+                engine
+                    .host_request(Request::ClearImmediate(id as u64))
+                    .map(|_| ())
             })?,
         )?;
         // A proxy's target and handler (both null once revoked), for util.inspect.
@@ -13215,7 +13302,13 @@ impl<'js> Engine<'js> {
 
     fn symbol_value(&self, id: u64) -> q::Result<q::Value<'js>> {
         let symbol = Symbol::from_id(id);
-        let kind = if symbol.key().is_some() { 1 } else if symbol.is_well_known() { 2 } else { 3 };
+        let kind = if symbol.key().is_some() {
+            1
+        } else if symbol.is_well_known() {
+            2
+        } else {
+            3
+        };
         let text = match symbol.description() {
             Some(units) => self.string(units)?,
             None => q::Value::new_undefined(self.ctx.clone()),
@@ -13224,16 +13317,25 @@ impl<'js> Engine<'js> {
     }
 
     fn read_symbol(&self, value: q::Value<'js>) -> Result<Symbol, Thrown> {
-        let info: Vec<q::Value<'js>> = self.method("symbolInfo", (value.clone(),)).map_err(|e| self.thrown(e))?;
-        let [kind, text] = info.as_slice() else { return Err(unexpected()) };
+        let info: Vec<q::Value<'js>> = self
+            .method("symbolInfo", (value.clone(),))
+            .map_err(|e| self.thrown(e))?;
+        let [kind, text] = info.as_slice() else {
+            return Err(unexpected());
+        };
         let symbol = match kind.as_number().ok_or_else(unexpected)? as u8 {
-            0 => return Ok(Symbol::from_id(text.as_number().ok_or_else(unexpected)? as u64)),
+            0 => {
+                return Ok(Symbol::from_id(
+                    text.as_number().ok_or_else(unexpected)? as u64
+                ));
+            }
             1 => Symbol::registered(&self.units(text)?),
             2 => Symbol::well_known(&self.units(text)?),
             _ if text.is_undefined() => Symbol::fresh(),
             _ => Symbol::described(&self.units(text)?),
         };
-        self.method::<q::Value>("rememberSymbol", (symbol.id() as f64, value)).map_err(|e| self.thrown(e))?;
+        self.method::<q::Value>("rememberSymbol", (symbol.id() as f64, value))
+            .map_err(|e| self.thrown(e))?;
         Ok(symbol)
     }
 
@@ -13256,10 +13358,16 @@ impl<'js> Engine<'js> {
             Some(Primitive::Object(identity) | Primitive::Function(identity)) => {
                 let callable = matches!(thrown.reason(), Some(Primitive::Function(_)));
                 let key = ::std::format!("{}{}", if callable { 'f' } else { 'o' }, *identity);
-                self.program_reasons.borrow_mut().entry(key.clone()).or_insert_with(|| thrown.clone());
+                self.program_reasons
+                    .borrow_mut()
+                    .entry(key.clone())
+                    .or_insert_with(|| thrown.clone());
                 self.method("programReason", (key, callable))
             }
-            None => self.method("error", (self.string(thrown.name())?, self.string(thrown.message())?)),
+            None => self.method(
+                "error",
+                (self.string(thrown.name())?, self.string(thrown.message())?),
+            ),
         }
     }
 
@@ -13313,7 +13421,10 @@ impl<'js> Engine<'js> {
     // use the same protocol while the outer thread waits for its reply.
     fn respond(&self, reply: &mpsc::Sender<Reply>, run: impl FnOnce() -> Result<Value, Thrown>) {
         self.waiting.borrow_mut().push(reply.clone());
-        let result = self.push_reasons().map_err(|e| self.thrown(e)).and_then(|()| run());
+        let result = self
+            .push_reasons()
+            .map_err(|e| self.thrown(e))
+            .and_then(|()| run());
         let result = self.pull_reasons().and(result);
         self.waiting.borrow_mut().pop();
         let _ = reply.send(Reply::Return(result));
@@ -13337,8 +13448,13 @@ impl<'js> Engine<'js> {
             }
             Msg::Drain { reply } => self.respond(&reply, || self.drain()),
             Msg::Lifecycle { event, reply } => self.respond(&reply, || {
-                self.method::<()>("lifecycle", (event,)).map_err(|e| self.thrown(e))?;
-                if event == "beforeExit" { self.drain() } else { Ok(Value::Undefined) }
+                self.method::<()>("lifecycle", (event,))
+                    .map_err(|e| self.thrown(e))?;
+                if event == "beforeExit" {
+                    self.drain()
+                } else {
+                    Ok(Value::Undefined)
+                }
             }),
             Msg::Foreign { id, op, reply } => self.respond(&reply, || self.foreign(id, op)),
             Msg::Task { id, reply } => self.respond(&reply, || {
@@ -13349,9 +13465,11 @@ impl<'js> Engine<'js> {
             Msg::Resolve { id, result } => {
                 let result = self.push_reasons().map_err(|e| self.thrown(e)).and(result);
                 let (ok, value) = match result {
-                    Ok(value) => (true, self.to_js(value, None, "a promise").unwrap_or_else(|thrown| {
-                        self.error_value(thrown)
-                    })),
+                    Ok(value) => (
+                        true,
+                        self.to_js(value, None, "a promise")
+                            .unwrap_or_else(|thrown| self.error_value(thrown)),
+                    ),
                     Err(thrown) => (false, self.error_value(thrown)),
                 };
                 let _ = self.method::<()>("resolveRust", (id as f64, ok, value));
@@ -13361,37 +13479,55 @@ impl<'js> Engine<'js> {
 
     /// `Msg::Foreign` on the JavaScript thread.
     fn foreign(&self, id: u64, op: ForeignOp) -> Result<Value, Thrown> {
-        let object: q::Value = self.method("get", (id as f64,)).map_err(|e| self.thrown(e))?;
+        let object: q::Value = self
+            .method("get", (id as f64,))
+            .map_err(|e| self.thrown(e))?;
         let carried = |value: Data| Value::Reason(Arc::new(data::into_reason(value)));
         match op {
             ForeignOp::Get(key) => {
                 let key = self.string(key).map_err(|e| self.thrown(e))?;
-                let value: q::Value = self.method("readKey", (object, key)).map_err(|e| self.thrown(e))?;
+                let value: q::Value = self
+                    .method("readKey", (object, key))
+                    .map_err(|e| self.thrown(e))?;
                 Ok(carried(data::reason_value(&self.describe(value))))
             }
             ForeignOp::Set(key, item) => {
                 let key = self.string(key).map_err(|e| self.thrown(e))?;
-                let item = self.write_data(Some(&data::reason_value(&item))).map_err(|e| self.thrown(e))?;
-                self.method::<()>("writeKey", (object, key, item)).map_err(|e| self.thrown(e))?;
+                let item = self
+                    .write_data(Some(&data::reason_value(&item)))
+                    .map_err(|e| self.thrown(e))?;
+                self.method::<()>("writeKey", (object, key, item))
+                    .map_err(|e| self.thrown(e))?;
                 Ok(Value::Undefined)
             }
             ForeignOp::Has(key, own) => {
                 let key = self.string(key).map_err(|e| self.thrown(e))?;
-                let found: bool = self.method("hasKey", (object, key, own)).map_err(|e| self.thrown(e))?;
+                let found: bool = self
+                    .method("hasKey", (object, key, own))
+                    .map_err(|e| self.thrown(e))?;
                 Ok(carried(Data::Bool(found)))
             }
             ForeignOp::Delete(key) => {
                 let key = self.string(key).map_err(|e| self.thrown(e))?;
-                let done: bool = self.method("deleteKey", (object, key)).map_err(|e| self.thrown(e))?;
+                let done: bool = self
+                    .method("deleteKey", (object, key))
+                    .map_err(|e| self.thrown(e))?;
                 Ok(carried(Data::Bool(done)))
             }
             ForeignOp::Keys => {
-                let keys: Vec<q::Value> = self.method("ownKeys", (object,)).map_err(|e| self.thrown(e))?;
-                let keys = keys.iter().map(|key| self.units(key).map(Data::Text)).collect::<Result<Vec<_>, _>>()?;
+                let keys: Vec<q::Value> = self
+                    .method("ownKeys", (object,))
+                    .map_err(|e| self.thrown(e))?;
+                let keys = keys
+                    .iter()
+                    .map(|key| self.units(key).map(Data::Text))
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(carried(Data::array(keys)))
             }
             ForeignOp::Entries => {
-                let flat: Vec<q::Value> = self.method("entries", (object,)).map_err(|e| self.thrown(e))?;
+                let flat: Vec<q::Value> = self
+                    .method("entries", (object,))
+                    .map_err(|e| self.thrown(e))?;
                 let mut items = Vec::with_capacity(flat.len());
                 for pair in flat.chunks_exact(2) {
                     items.push(Data::Text(self.units(&pair[0])?));
@@ -13407,7 +13543,8 @@ impl<'js> Engine<'js> {
     /// rejection is an uncaught error.
     fn drain(self: &Rc<Self>) -> Result<Value, Thrown> {
         loop {
-            self.method::<()>("runTicks", ()).map_err(|e| self.thrown(e))?;
+            self.method::<()>("runTicks", ())
+                .map_err(|e| self.thrown(e))?;
             if let Err(error) = self.ctx.drain_jobs() {
                 let value = error.into_value(&self.ctx).map_err(|e| self.thrown(e))?;
                 return Err(self.describe(value));
@@ -13470,7 +13607,8 @@ impl<'js> Engine<'js> {
             };
         }
         if value.is_object() || value.is_function() {
-            if let Ok(Some(key)) = self.method::<Option<String>>("programReasonKey", (value.clone(),))
+            if let Ok(Some(key)) =
+                self.method::<Option<String>>("programReasonKey", (value.clone(),))
                 && let Some(thrown) = self.program_reasons.borrow().get(&key)
             {
                 return thrown.clone();
@@ -13579,7 +13717,15 @@ impl<'js> Engine<'js> {
             let value: q::Value = self
                 .method(
                     "invoke",
-                    (kind, op.entry as f64, path, op.member, receiver, values, spread),
+                    (
+                        kind,
+                        op.entry as f64,
+                        path,
+                        op.member,
+                        receiver,
+                        values,
+                        spread,
+                    ),
                 )
                 .map_err(|e| self.thrown(e))?;
             self.from_js(op.result, value, op.label, "the result")
@@ -13618,7 +13764,9 @@ impl<'js> Engine<'js> {
     ) -> Result<q::Value<'js>, Thrown> {
         let ctx = self.ctx.clone();
         let converted = match value {
-            Value::Reason(reason) => self.thrown_value((*reason).clone()).map_err(|e| self.thrown(e))?,
+            Value::Reason(reason) => self
+                .thrown_value((*reason).clone())
+                .map_err(|e| self.thrown(e))?,
             Value::Undefined | Value::Absent => q::Value::new_undefined(ctx),
             Value::Null => q::Value::new_null(ctx),
             Value::Bool(value) => q::Value::new_bool(ctx, value),
@@ -13694,7 +13842,10 @@ impl<'js> Engine<'js> {
                 .method::<q::Value>("typed", (kind.name(), numbers))
                 .map_err(|e| self.thrown(e))?,
             Value::BigInt(digits) => self
-                .method::<q::Value>("bigint", (self.string(digits).map_err(|e| self.thrown(e))?,))
+                .method::<q::Value>(
+                    "bigint",
+                    (self.string(digits).map_err(|e| self.thrown(e))?,),
+                )
                 .map_err(|e| self.thrown(e))?,
             Value::Dict(entries) => {
                 let keys = q::Array::new(ctx.clone()).map_err(|e| self.thrown(e))?;
@@ -13734,8 +13885,7 @@ impl<'js> Engine<'js> {
                 self.method::<q::Value>("set", (array,))
                     .map_err(|e| self.thrown(e))?
             }
-            Value::Symbol(id) => self.symbol_value(id)
-                .map_err(|e| self.thrown(e))?,
+            Value::Symbol(id) => self.symbol_value(id).map_err(|e| self.thrown(e))?,
             Value::RegExp(text) => {
                 let text = self.string(text).map_err(|e| self.thrown(e))?;
                 self.method::<q::Value>("regexp", (text,))
@@ -13849,8 +13999,11 @@ impl<'js> Engine<'js> {
             Ty::Boolean => value.is_bool(),
             Ty::BigInt => value.is_big_int(),
             Ty::Optional(inner, null) => {
-                (if *null { value.is_null() } else { value.is_undefined() })
-                    || self.has_type(inner, value)
+                (if *null {
+                    value.is_null()
+                } else {
+                    value.is_undefined()
+                }) || self.has_type(inner, value)
             }
             Ty::Nullish(inner) => {
                 value.is_null() || value.is_undefined() || self.has_type(inner, value)
@@ -13865,9 +14018,15 @@ impl<'js> Engine<'js> {
             Ty::Promise(_, true) => self
                 .method::<bool>("isThenable", (value.clone(),))
                 .unwrap_or(false),
-            Ty::Date => self.method::<bool>("isDate", (value.clone(),)).unwrap_or(false),
-            Ty::Map(..) => self.method::<bool>("isMap", (value.clone(),)).unwrap_or(false),
-            Ty::Set(_) => self.method::<bool>("isSet", (value.clone(),)).unwrap_or(false),
+            Ty::Date => self
+                .method::<bool>("isDate", (value.clone(),))
+                .unwrap_or(false),
+            Ty::Map(..) => self
+                .method::<bool>("isMap", (value.clone(),))
+                .unwrap_or(false),
+            Ty::Set(_) => self
+                .method::<bool>("isSet", (value.clone(),))
+                .unwrap_or(false),
             Ty::Symbol => value.is_symbol(),
             Ty::RegExp => false,
             Ty::Typed(kind) => self
@@ -13943,8 +14102,11 @@ impl<'js> Engine<'js> {
                 let mut items = Vec::with_capacity(fields.len());
                 for (name, optional, field) in *fields {
                     let item: q::Value = object.get(*name).map_err(|e| self.thrown(e))?;
-                    if *optional && item.is_undefined()
-                        && !self.method::<bool>("hasOwn", (object.clone(), *name)).map_err(|e| self.thrown(e))?
+                    if *optional
+                        && item.is_undefined()
+                        && !self
+                            .method::<bool>("hasOwn", (object.clone(), *name))
+                            .map_err(|e| self.thrown(e))?
                     {
                         items.push((*name, Value::Absent));
                         continue;
@@ -14128,11 +14290,16 @@ impl<'js> Engine<'js> {
                 Value::BigInt(self.units(&text)?)
             }
             Ty::Union(members) => {
-                let Some(index) = members.iter().position(|member| self.has_type(member, &value))
+                let Some(index) = members
+                    .iter()
+                    .position(|member| self.has_type(member, &value))
                 else {
                     return Err(mismatch());
                 };
-                Value::Variant(index, Box::new(self.from_js(members[index], value, label, what)?))
+                Value::Variant(
+                    index,
+                    Box::new(self.from_js(members[index], value, label, what)?),
+                )
             }
         })
     }

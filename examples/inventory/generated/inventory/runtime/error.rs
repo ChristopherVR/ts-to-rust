@@ -61,7 +61,9 @@ pub struct Added(
 );
 
 /// The string of a thrown object of a class extending `Error`, as its class gives it.
-pub type Describe = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
+pub type Describe = fn(
+    &(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync),
+) -> ::std::vec::Vec<u16>;
 
 /// The frame `error.stack` shows where Node.js lists the frames of the running program.
 pub const FRAME: &str = "\n    at <compiled>";
@@ -73,7 +75,8 @@ pub fn framed(mut header: ::std::vec::Vec<u16>) -> ::std::vec::Vec<u16> {
 }
 
 /// A value the program gave an error's property.
-pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
+pub type AddedValue =
+    ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
 
 /// The `name` or `message` a program assigned an error (`error.name = 'AbortError'`), kept
 /// with the properties it added, which every copy of the error shares.
@@ -102,13 +105,21 @@ pub struct Error {
 }
 
 /// `util.inspect` of a thrown class instance.
-pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
+pub type Inspect = fn(
+    &(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync),
+) -> ::std::vec::Vec<u16>;
 
 impl Error {
     /// The value the program last assigned the property `field`.
     fn assigned(&self, field: &str) -> ::core::option::Option<::std::vec::Vec<u16>> {
-        let added = self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
-        added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
+        let added = self
+            .identity
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
+        added
+            .iter()
+            .find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
             .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
             .map(|value| value.0.clone())
     }
@@ -116,13 +127,22 @@ impl Error {
     /// `error.stack`: `name: message` as it is at the first read (V8 formats the header
     /// then), and one frame.
     pub fn stack(&self) -> ::std::vec::Vec<u16> {
-        let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let mut stack = self
+            .identity
+            .1
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
         stack.get_or_insert_with(|| framed(self.header())).clone()
     }
 
     /// `error.stack = value`.
     pub fn set_stack(&self, value: ::std::vec::Vec<u16>) {
-        *self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = ::core::option::Option::Some(value);
+        *self
+            .identity
+            .1
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner) =
+            ::core::option::Option::Some(value);
     }
 
     /// An error Node.js makes outside any call of the program, whose stack has no frames.
@@ -143,7 +163,8 @@ impl Error {
 
     /// `error.message` now.
     pub fn message(&self) -> ::std::vec::Vec<u16> {
-        self.assigned("message").unwrap_or_else(|| self.message.clone())
+        self.assigned("message")
+            .unwrap_or_else(|| self.message.clone())
     }
 
     /// `error.name = value` or `error.message = value` of a built-in error.
@@ -166,7 +187,12 @@ impl Error {
 
     pub fn check_text(&self) -> ::core::result::Result<(), Self> {
         if matches!(self.reason(), Some(Primitive::Symbol(_))) {
-            return Err(Self::new("TypeError", "Cannot convert a Symbol value to a string".encode_utf16().collect()));
+            return Err(Self::new(
+                "TypeError",
+                "Cannot convert a Symbol value to a string"
+                    .encode_utf16()
+                    .collect(),
+            ));
         }
         Ok(())
     }
@@ -177,7 +203,12 @@ impl Error {
             Some(Primitive::Undefined) => "undefined",
             _ => return Ok(()),
         };
-        Err(Self::new("TypeError", ::std::format!("Cannot read properties of {base} (reading '{field}')").encode_utf16().collect()))
+        Err(Self::new(
+            "TypeError",
+            ::std::format!("Cannot read properties of {base} (reading '{field}')")
+                .encode_utf16()
+                .collect(),
+        ))
     }
 
     pub fn typeof_reason(&self) -> ::std::vec::Vec<u16> {
@@ -190,32 +221,42 @@ impl Error {
             Some(Primitive::Undefined) => "undefined",
             Some(Primitive::Function(_)) => "function",
             Some(Primitive::Null | Primitive::Object(_)) | None => "object",
-        }.encode_utf16().collect()
+        }
+        .encode_utf16()
+        .collect()
     }
 
     pub fn same_reason(&self, other: &Self) -> bool {
         match (self.reason(), other.reason()) {
-            (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
+            (Some(Primitive::BigInt), Some(Primitive::BigInt))
+            | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
             (Some(a), Some(b)) => a == b,
             (None, None) => {
-                ::std::sync::Arc::ptr_eq(&self.identity, &other.identity) || self.object_address() != 0 && self.object_address() == other.object_address()
+                ::std::sync::Arc::ptr_eq(&self.identity, &other.identity)
+                    || self.object_address() != 0 && self.object_address() == other.object_address()
             }
             _ => false,
         }
     }
 
     pub fn reason_symbol(&self) -> u64 {
-        let Some(Primitive::Symbol(id)) = self.reason() else { unreachable!("narrowed to a symbol") };
+        let Some(Primitive::Symbol(id)) = self.reason() else {
+            unreachable!("narrowed to a symbol")
+        };
         *id
     }
 
     pub fn reason_number(&self) -> f64 {
-        let Some(Primitive::Number(n)) = self.reason() else { unreachable!("narrowed to a number") };
+        let Some(Primitive::Number(n)) = self.reason() else {
+            unreachable!("narrowed to a number")
+        };
         *n
     }
 
     pub fn reason_boolean(&self) -> bool {
-        let Some(Primitive::Boolean(b)) = self.reason() else { unreachable!("narrowed to a boolean") };
+        let Some(Primitive::Boolean(b)) = self.reason() else {
+            unreachable!("narrowed to a boolean")
+        };
         *b
     }
 
@@ -235,20 +276,26 @@ impl Error {
 
     /// An error whose constructor was given no message: it has no own `message` property.
     pub fn without_message(self) -> Self {
-        self.identity.2.store(true, ::core::sync::atomic::Ordering::Relaxed);
+        self.identity
+            .2
+            .store(true, ::core::sync::atomic::Ordering::Relaxed);
         self
     }
 
     /// A thrown object with members of its class: dynamic reads of them stop.
     pub fn opaque(self) -> Self {
-        self.identity.3.store(true, ::core::sync::atomic::Ordering::Relaxed);
+        self.identity
+            .3
+            .store(true, ::core::sync::atomic::Ordering::Relaxed);
         self
     }
 
     /// The object of the program this is, by its address: each use of the object makes an
     /// error of its own.
     pub fn at(self, address: usize) -> Self {
-        self.identity.4.store(address, ::core::sync::atomic::Ordering::Relaxed);
+        self.identity
+            .4
+            .store(address, ::core::sync::atomic::Ordering::Relaxed);
         self
     }
 
@@ -261,16 +308,23 @@ impl Error {
     }
 
     fn object_address(&self) -> usize {
-        self.identity.4.load(::core::sync::atomic::Ordering::Relaxed)
+        self.identity
+            .4
+            .load(::core::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn is_opaque(&self) -> bool {
-        self.identity.3.load(::core::sync::atomic::Ordering::Relaxed)
+        self.identity
+            .3
+            .load(::core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the constructor defined an own `message` property.
     pub fn has_own_message(&self) -> bool {
-        !self.identity.2.load(::core::sync::atomic::Ordering::Relaxed)
+        !self
+            .identity
+            .2
+            .load(::core::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn with_cause(mut self, cause: Self) -> Self {
@@ -299,7 +353,10 @@ impl Error {
 
     /// `error.errors` of an AggregateError; other errors have no `errors` property.
     pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
-        self.errors.as_deref().cloned().expect("reading errors of an error that is not an AggregateError is unsupported")
+        self.errors
+            .as_deref()
+            .cloned()
+            .expect("reading errors of an error that is not an AggregateError is unsupported")
     }
 
     /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
@@ -310,7 +367,9 @@ impl Error {
             message,
             value: ::core::option::Option::None,
             cause: ::core::option::Option::None,
-            errors: ::core::option::Option::Some(::std::sync::Arc::new(::std::vec![error, suppressed])),
+            errors: ::core::option::Option::Some(::std::sync::Arc::new(::std::vec![
+                error, suppressed
+            ])),
             instance: ::core::option::Option::None,
             inspect: ::core::option::Option::None,
         }
@@ -318,14 +377,29 @@ impl Error {
 
     /// The disposal failure `suppressed` replaces with `error`: Node's message.
     pub fn disposal(error: Self, suppressed: Self) -> Self {
-        Self::suppressed(error, suppressed, "An error was suppressed during disposal".encode_utf16().collect())
+        Self::suppressed(
+            error,
+            suppressed,
+            "An error was suppressed during disposal"
+                .encode_utf16()
+                .collect(),
+        )
     }
 
     /// `error.error` (`part` 0) or `error.suppressed` (1) of a `SuppressedError`.
     pub fn suppressed_part(&self, part: usize) -> Self {
-        let suppressed = self.name == "SuppressedError".encode_utf16().collect::<::std::vec::Vec<u16>>();
-        self.errors.as_deref().filter(|_| suppressed && self.value.is_none()).and_then(|errors| errors.get(part)).cloned()
-            .unwrap_or_else(|| Self::primitive(Primitive::Undefined, "undefined".encode_utf16().collect()))
+        let suppressed = self.name
+            == "SuppressedError"
+                .encode_utf16()
+                .collect::<::std::vec::Vec<u16>>();
+        self.errors
+            .as_deref()
+            .filter(|_| suppressed && self.value.is_none())
+            .and_then(|errors| errors.get(part))
+            .cloned()
+            .unwrap_or_else(|| {
+                Self::primitive(Primitive::Undefined, "undefined".encode_utf16().collect())
+            })
     }
 
     pub fn dom_exception(name: &str, message: ::std::vec::Vec<u16>) -> Self {
@@ -339,13 +413,29 @@ impl Error {
     /// One of Node.js's internal errors: a built-in error with a code.
     pub fn coded(name: &str, code: &str, message: ::std::vec::Vec<u16>) -> Self {
         let properties = ::std::vec![("code", Property::Text(code.encode_utf16().collect()))];
-        Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged: true, properties })
+        Self::object(
+            name.encode_utf16().collect(),
+            message,
+            NodeCode {
+                code: code.into(),
+                tagged: true,
+                properties,
+            },
+        )
     }
 
     /// As `coded`, with a string that does not show the code (Node.js's WebIDL errors).
     pub fn coded_plain(name: &str, code: &str, message: ::std::vec::Vec<u16>) -> Self {
         let properties = ::std::vec![("code", Property::Text(code.encode_utf16().collect()))];
-        Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged: false, properties })
+        Self::object(
+            name.encode_utf16().collect(),
+            message,
+            NodeCode {
+                code: code.into(),
+                tagged: false,
+                properties,
+            },
+        )
     }
 
     /// One of Node.js's errors with a code and the own properties `properties` (`code`
@@ -357,29 +447,58 @@ impl Error {
         tagged: bool,
         properties: ::std::vec::Vec<(&'static str, Property)>,
     ) -> Self {
-        Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged, properties })
+        Self::object(
+            name.encode_utf16().collect(),
+            message,
+            NodeCode {
+                code: code.into(),
+                tagged,
+                properties,
+            },
+        )
     }
 
     /// Node.js's `util.callbackify` rejection wrapper: wraps a falsy primitive rejection in an
     /// `Error` with `code: 'ERR_FALSY_VALUE_REJECTION'` and `reason: <the falsy value>`.
     pub fn callbackify_reason(reason: Self) -> Self {
         let falsy = match reason.reason() {
-            ::core::option::Option::Some(Primitive::Undefined) => ::core::option::Option::Some(Property::Undefined),
-            ::core::option::Option::Some(Primitive::Null) => ::core::option::Option::Some(Property::Null),
-            ::core::option::Option::Some(Primitive::Boolean(false)) => ::core::option::Option::Some(Property::Bool(false)),
-            ::core::option::Option::Some(Primitive::Number(n)) if *n == 0.0 || n.is_nan() => ::core::option::Option::Some(Property::Number(*n)),
-            ::core::option::Option::Some(Primitive::String) if reason.message.is_empty() => ::core::option::Option::Some(Property::Text(::std::vec::Vec::new())),
-            ::core::option::Option::Some(Primitive::BigInt) if reason.message.as_slice() == [b'0' as u16] => ::core::option::Option::Some(Property::BigInt(reason.message.clone())),
+            ::core::option::Option::Some(Primitive::Undefined) => {
+                ::core::option::Option::Some(Property::Undefined)
+            }
+            ::core::option::Option::Some(Primitive::Null) => {
+                ::core::option::Option::Some(Property::Null)
+            }
+            ::core::option::Option::Some(Primitive::Boolean(false)) => {
+                ::core::option::Option::Some(Property::Bool(false))
+            }
+            ::core::option::Option::Some(Primitive::Number(n)) if *n == 0.0 || n.is_nan() => {
+                ::core::option::Option::Some(Property::Number(*n))
+            }
+            ::core::option::Option::Some(Primitive::String) if reason.message.is_empty() => {
+                ::core::option::Option::Some(Property::Text(::std::vec::Vec::new()))
+            }
+            ::core::option::Option::Some(Primitive::BigInt)
+                if reason.message.as_slice() == [b'0' as u16] =>
+            {
+                ::core::option::Option::Some(Property::BigInt(reason.message.clone()))
+            }
             _ => ::core::option::Option::None,
         };
-        let ::core::option::Option::Some(prop) = falsy else { return reason; };
+        let ::core::option::Option::Some(prop) = falsy else {
+            return reason;
+        };
         Self::system(
             "Error",
-            "Promise was rejected with falsy value".encode_utf16().collect(),
+            "Promise was rejected with falsy value"
+                .encode_utf16()
+                .collect(),
             "ERR_FALSY_VALUE_REJECTION",
             true,
             ::std::vec![
-                ("code", Property::Text("ERR_FALSY_VALUE_REJECTION".encode_utf16().collect())),
+                (
+                    "code",
+                    Property::Text("ERR_FALSY_VALUE_REJECTION".encode_utf16().collect())
+                ),
                 ("reason", prop),
             ],
         )
@@ -387,7 +506,11 @@ impl Error {
 
     /// The own enumerable properties of one of Node.js's errors (`code`, `errno`, ...).
     pub fn own_properties(&self) -> &[(&'static str, Property)] {
-        match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
+        match self
+            .value
+            .as_deref()
+            .and_then(|value| value.downcast_ref::<NodeCode>())
+        {
             ::core::option::Option::Some(coded) => &coded.properties,
             ::core::option::Option::None => &[],
         }
@@ -395,13 +518,21 @@ impl Error {
 
     /// The properties the program added to the error, in order.
     pub fn added(&self) -> ::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)> {
-        self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner).clone()
+        self.identity
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Sets the property `key` the program gives the error (replacing an earlier value in
     /// place).
     pub fn add(&self, key: &[u16], value: AddedValue) {
-        let mut added = self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let mut added = self
+            .identity
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
         match added.iter_mut().find(|(name, _)| name.as_slice() == key) {
             ::core::option::Option::Some((_, existing)) => *existing = value,
             ::core::option::Option::None => added.push((key.to_vec(), value)),
@@ -410,12 +541,17 @@ impl Error {
 
     /// The own property `key` of one of Node.js's errors.
     pub fn own_property(&self, key: &[u16]) -> ::core::option::Option<&Property> {
-        self.own_properties().iter().find(|(name, _)| name.encode_utf16().eq(key.iter().copied())).map(|(_, value)| value)
+        self.own_properties()
+            .iter()
+            .find(|(name, _)| name.encode_utf16().eq(key.iter().copied()))
+            .map(|(_, value)| value)
     }
 
     /// An error a built-in constructor made (Node.js's internal errors included).
     pub fn is_builtin(&self) -> bool {
-        self.value.as_deref().is_none_or(|value| value.is::<NodeCode>())
+        self.value
+            .as_deref()
+            .is_none_or(|value| value.is::<NodeCode>())
     }
 
     /// A thrown object whose class overrides `toString`.
@@ -427,7 +563,9 @@ impl Error {
     /// `String(error)`: what the object's `toString` returns, else its `header`.
     pub fn to_text(&self) -> ::std::vec::Vec<u16> {
         match (self.identity.5.get(), self.value.as_deref()) {
-            (::core::option::Option::Some(describe), ::core::option::Option::Some(value)) => describe(value),
+            (::core::option::Option::Some(describe), ::core::option::Option::Some(value)) => {
+                describe(value)
+            }
             _ => self.header(),
         }
     }
@@ -435,8 +573,14 @@ impl Error {
     /// `Error.prototype.toString`, or Node.js's for an internal error: the first line of
     /// `stack` and of the report of an uncaught error.
     pub fn header(&self) -> ::std::vec::Vec<u16> {
-        match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
-            ::core::option::Option::Some(NodeCode { code, tagged: true, .. }) => {
+        match self
+            .value
+            .as_deref()
+            .and_then(|value| value.downcast_ref::<NodeCode>())
+        {
+            ::core::option::Option::Some(NodeCode {
+                code, tagged: true, ..
+            }) => {
                 let mut text = self.name();
                 text.extend(::std::format!(" [{code}]: ").encode_utf16());
                 text.extend_from_slice(&self.message());
@@ -447,22 +591,46 @@ impl Error {
     }
 
     pub fn is_dom_exception(&self) -> bool {
-        self.value.as_deref().is_some_and(|value| value.is::<DomException>())
+        self.value
+            .as_deref()
+            .is_some_and(|value| value.is::<DomException>())
     }
 
     pub fn dom_code(&self) -> f64 {
         // Indexes are the legacy DOMException codes. The obsolete codes
         // 2, 6 and 16 are unused. Empty and unknown names both give zero.
         const NAMES: [&str; 26] = [
-            "", "IndexSizeError", "", "HierarchyRequestError", "WrongDocumentError",
-            "InvalidCharacterError", "", "NoModificationAllowedError", "NotFoundError",
-            "NotSupportedError", "InUseAttributeError", "InvalidStateError", "SyntaxError",
-            "InvalidModificationError", "NamespaceError", "InvalidAccessError", "",
-            "TypeMismatchError", "SecurityError", "NetworkError", "AbortError",
-            "URLMismatchError", "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError",
+            "",
+            "IndexSizeError",
+            "",
+            "HierarchyRequestError",
+            "WrongDocumentError",
+            "InvalidCharacterError",
+            "",
+            "NoModificationAllowedError",
+            "NotFoundError",
+            "NotSupportedError",
+            "InUseAttributeError",
+            "InvalidStateError",
+            "SyntaxError",
+            "InvalidModificationError",
+            "NamespaceError",
+            "InvalidAccessError",
+            "",
+            "TypeMismatchError",
+            "SecurityError",
+            "NetworkError",
+            "AbortError",
+            "URLMismatchError",
+            "QuotaExceededError",
+            "TimeoutError",
+            "InvalidNodeTypeError",
             "DataCloneError",
         ];
-        NAMES.iter().position(|name| name.encode_utf16().eq(self.name.iter().copied())).unwrap_or(0) as f64
+        NAMES
+            .iter()
+            .position(|name| name.encode_utf16().eq(self.name.iter().copied()))
+            .unwrap_or(0) as f64
     }
 
     /// A `RangeError` of a built-in string operation: an invalid `repeat` count (given as
@@ -484,7 +652,10 @@ impl Error {
         address: usize,
         value: T,
     ) -> Self {
-        let mut error = Self::primitive(Primitive::Object(address), "[object Object]".encode_utf16().collect());
+        let mut error = Self::primitive(
+            Primitive::Object(address),
+            "[object Object]".encode_utf16().collect(),
+        );
         error.instance = ::core::option::Option::Some(::std::sync::Arc::new(value));
         error
     }
@@ -494,7 +665,10 @@ impl Error {
         identity: usize,
         value: T,
     ) -> Self {
-        let mut error = Self::primitive(Primitive::Function(identity), "[Function]".encode_utf16().collect());
+        let mut error = Self::primitive(
+            Primitive::Function(identity),
+            "[Function]".encode_utf16().collect(),
+        );
         error.instance = ::core::option::Option::Some(::std::sync::Arc::new(value));
         error
     }
@@ -514,8 +688,12 @@ impl Error {
                 let text = ::std::string::String::from_utf16_lossy(&inspected);
                 ::std::format!("\u{23}<{}>", text.split(' ').next()?)
             }
-            ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
-            ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message()),
+            ::core::option::Option::Some(Primitive::Function(_)) => {
+                return ::core::option::Option::None;
+            }
+            ::core::option::Option::Some(_) => {
+                ::std::string::String::from_utf16_lossy(&self.message())
+            }
         };
         ::core::option::Option::Some(::std::format!(
             "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
@@ -528,14 +706,18 @@ impl Error {
     pub fn uncaught_line(&self) -> ::std::string::String {
         match self.reason() {
             ::core::option::Option::None
-            | ::core::option::Option::Some(Primitive::Object(_) | Primitive::Function(_)) => ::std::format!("{self}"),
+            | ::core::option::Option::Some(Primitive::Object(_) | Primitive::Function(_)) => {
+                ::std::format!("{self}")
+            }
             ::core::option::Option::Some(primitive) => {
                 let text = if matches!(primitive, Primitive::Symbol(_)) {
                     ::std::string::String::new()
                 } else {
                     ::std::string::String::from_utf16_lossy(&self.message())
                 };
-                ::std::format!("{text}\n(Use `node --trace-uncaught ...` to show where the exception was thrown)")
+                ::std::format!(
+                    "{text}\n(Use `node --trace-uncaught ...` to show where the exception was thrown)"
+                )
             }
         }
     }
@@ -609,8 +791,14 @@ impl ::core::fmt::Display for Error {
 impl ::core::fmt::Debug for Error {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("Error")
-            .field("name", &::std::string::String::from_utf16_lossy(&self.name()))
-            .field("message", &::std::string::String::from_utf16_lossy(&self.message()))
+            .field(
+                "name",
+                &::std::string::String::from_utf16_lossy(&self.name()),
+            )
+            .field(
+                "message",
+                &::std::string::String::from_utf16_lossy(&self.message()),
+            )
             .finish_non_exhaustive()
     }
 }

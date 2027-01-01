@@ -32,7 +32,9 @@ pub(super) fn slice<T: ::core::clone::Clone>(
             position.trunc()
         };
         if position < 0.0 {
-            items.len().saturating_sub((-position).min(usize::MAX as f64) as usize)
+            items
+                .len()
+                .saturating_sub((-position).min(usize::MAX as f64) as usize)
         } else {
             (position.min(usize::MAX as f64) as usize).min(items.len())
         }

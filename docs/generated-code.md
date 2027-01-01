@@ -18,7 +18,7 @@ The module is written as files that mirror the TypeScript:
 
 `orders.rs` names the others with `#[path]`, so a crate declares one module, `mod orders;`. Keep the files together. Each source file sees what the others declare (`use super::*`), and the crate sees the same public items as with one file. Converting again replaces these files and removes those no longer needed; it refuses to write over a file it did not write. `--single-file` puts everything into `orders.rs`.
 
-Nothing in the files is tied to ts-to-rust: when you go on in Rust, they are yours to change, and `cargo fmt` sets the lines of all of them.
+Nothing in the files is tied to ts-to-rust: when you go on in Rust, they are yours to change. `rustfmt` has set their lines (`--no-format` leaves that out), so `cargo fmt` changes nothing in them.
 
 The code keeps the shape of its source (a dead store, `x !== x`, an `if` that only returns a boolean), which some lints report although the program behaves as it does under Node.js; a function with such a shape allows those lints.
 

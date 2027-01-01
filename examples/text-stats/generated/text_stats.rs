@@ -31,7 +31,7 @@
     unused_assignments,
     unused_imports,
     unused_mut,
-    unused_variables,
+    unused_variables
 )]
 
 use self::__tsr_map::Map;
@@ -50,7 +50,13 @@ const fn __tsr_utf16_len(text: &str) -> usize {
     let (mut at, mut len) = (0, 0);
     while at < bytes.len() {
         // A character of four bytes takes two units; the later bytes of a character take none.
-        len += if bytes[at] >= 0xF0 { 2 } else if bytes[at] & 0xC0 == 0x80 { 0 } else { 1 };
+        len += if bytes[at] >= 0xF0 {
+            2
+        } else if bytes[at] & 0xC0 == 0x80 {
+            0
+        } else {
+            1
+        };
         at += 1;
     }
     len
@@ -89,8 +95,9 @@ const fn __tsr_utf16<const LEN: usize>(text: &str) -> [u16; LEN] {
 /// The parts of a template or a `+` of strings, joined from left to right.
 macro_rules! join_text {
     ($first:expr $(, $part:expr)+ $(,)?) => {{
-        let mut text: Vec<u16> = $first;
-        $(text.extend_from_slice($part);)+
+        // (Text of its own is added to where it is, borrowed text is copied first.)
+        let mut text: Vec<u16> = Into::into($first);
+        $(text.extend_from_slice(&$part);)+
         text
     }};
 }
@@ -198,7 +205,14 @@ pub fn text_stats_new() -> TextStats {
     field_words = 0_i32;
     field_characters = 0_i32;
     field_longest_line = vec![];
-    let this: TextStats = Handle::new(TextStatsTsrObject::TextStats { counts: field_counts, lines: f64::from(field_lines), blank_lines: f64::from(field_blank_lines), words: f64::from(field_words), characters: f64::from(field_characters), longest_line: field_longest_line });
+    let this: TextStats = Handle::new(TextStatsTsrObject::TextStats {
+        counts: field_counts,
+        lines: f64::from(field_lines),
+        blank_lines: f64::from(field_blank_lines),
+        words: f64::from(field_words),
+        characters: f64::from(field_characters),
+        longest_line: field_longest_line,
+    });
     this
 }
 
@@ -206,12 +220,19 @@ pub fn text_stats_new() -> TextStats {
 #[allow(clippy::never_loop)]
 pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     this.with_mut(|o| {
-        { let value = (*o.ref_lines()) + 1_f64; *o.mut_lines() = value; }
-        { let value = (*o.ref_characters()) + (line.as_slice().len() as f64); *o.mut_characters() = value; }
+        {
+            let value = (*o.ref_lines()) + 1_f64;
+            *o.mut_lines() = value;
+        }
+        {
+            let value = (*o.ref_characters()) + (line.as_slice().len() as f64);
+            *o.mut_characters() = value;
+        }
     });
     if __tsr_text_ops::trimmed(line.as_slice(), true, true) == [].as_slice() {
         this.with_mut(|o| {
-            { let value = (*o.ref_blank_lines()) + 1_f64; *o.mut_blank_lines() = value; }
+            let value = (*o.ref_blank_lines()) + 1_f64;
+            *o.mut_blank_lines() = value;
         });
         return;
     }
@@ -219,40 +240,157 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
         this.with_mut(|o| *o.mut_longest_line() = line.clone());
     }
     let mut capture_0: Vec<u16> = Vec::new();
-    for match_ in __tsr_regex::matches(&__TSR_REGEX_0, (__tsr_text_ops::change_case(line.as_slice(), false)).as_slice()) {
-        let word: &Vec<u16> = { capture_0.clear(); capture_0.extend_from_slice(match_.slice(0).expect("value is not undefined")); &capture_0 };
+    for match_ in __tsr_regex::matches(
+        &__TSR_REGEX_0,
+        (__tsr_text_ops::change_case(line.as_slice(), false)).as_slice(),
+    ) {
+        let word: &Vec<u16> = {
+            capture_0.clear();
+            capture_0.extend_from_slice(match_.slice(0).expect("value is not undefined"));
+            &capture_0
+        };
         this.with_mut(|o| {
-            { let value = (*o.ref_words()) + 1_f64; *o.mut_words() = value; }
-            o.mut_counts().update_ref(word.as_slice(), |__tsr_entry| (__tsr_entry).unwrap_or(0.0) + 1.0);
+            {
+                let value = (*o.ref_words()) + 1_f64;
+                *o.mut_words() = value;
+            }
+            o.mut_counts().update_ref(word.as_slice(), |__tsr_entry| {
+                (__tsr_entry).unwrap_or(0.0) + 1.0
+            });
         });
     }
 }
 
-#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
+#[allow(
+    unreachable_patterns,
+    clippy::single_match,
+    clippy::single_match_else,
+    clippy::match_same_arms,
+    clippy::match_bool,
+    clippy::match_like_matches_macro,
+    clippy::collapsible_match,
+    clippy::redundant_pattern_matching
+)]
 pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
     let mut entries: Vec<WordCount> = Vec::<WordCount>::new();
     for (word, &count) in this.with(|o| o.ref_counts().clone()).iter() {
-        entries.push(WordCount { word: word.clone(), count });
+        entries.push(WordCount {
+            word: word.clone(),
+            count,
+        });
     }
     entries = {
         let items_0: Vec<WordCount> = ::core::mem::take(&mut entries);
-        let order_0 = __tsr_array_ops::timsort(items_0.len(), &mut |left_0: usize, right_0: usize| -> Result<f64, ::core::convert::Infallible> {
+        let order_0 = __tsr_array_ops::timsort(items_0.len(), &mut |left_0: usize,
+                                                                    right_0: usize|
+         -> Result<
+            f64,
+            ::core::convert::Infallible,
+        > {
             let a = &items_0[left_0];
             let b = &items_0[right_0];
             Ok({
-                { let choice = b.count - a.count; if choice != 0.0 && !choice.is_nan() { choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
+                {
+                    let choice = b.count - a.count;
+                    if choice != 0.0 && !choice.is_nan() {
+                        choice
+                    } else {
+                        if a.word.as_slice() < b.word.as_slice() {
+                            -1_f64
+                        } else {
+                            1_f64
+                        }
+                    }
+                }
             })
         });
-        let order_0 = match order_0 { Ok(order) => order, Err(never) => match never {} };
+        let order_0 = match order_0 {
+            Ok(order) => order,
+            Err(never) => match never {},
+        };
         let mut items_0: Vec<Option<WordCount>> = items_0.into_iter().map(Some).collect();
-        order_0.iter().map(|&position| items_0[position].take().expect("each position appears once")).collect::<Vec<WordCount>>()
+        order_0
+            .iter()
+            .map(|&position| {
+                items_0[position]
+                    .take()
+                    .expect("each position appears once")
+            })
+            .collect::<Vec<WordCount>>()
     };
     __tsr_array_ops::slice(entries.as_slice(), 0.0, limit)
 }
 
 pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
-    let average: f64 = this.with(|o| *o.ref_words()) / IntoIterator::into_iter([1_f64, this.with(|o| *o.ref_lines()) - this.with(|o| *o.ref_blank_lines())]).fold(f64::NEG_INFINITY, |extremum_accumulator, extremum_next| { if extremum_accumulator.is_nan() || extremum_next.is_nan() { f64::NAN } else if extremum_next > extremum_accumulator || (extremum_next == 0.0 && extremum_accumulator == 0.0 && extremum_next.is_sign_positive()) { extremum_next } else { extremum_accumulator } });
-    vec![join_text!(js!("lines:          ").to_vec(), (__tsr_int_ops::number_text(this.with(|o| *o.ref_lines()))).as_slice(), js!(" ("), (__tsr_int_ops::number_text(this.with(|o| *o.ref_blank_lines()))).as_slice(), js!(" blank)")), join_text!(js!("words:          ").to_vec(), (__tsr_int_ops::number_text(this.with(|o| *o.ref_words()))).as_slice(), js!(" ("), (__tsr_int_ops::number_text(this.with(|o| o.ref_counts().size()))).as_slice(), js!(" distinct)")), join_text!(js!("characters:     ").to_vec(), (__tsr_int_ops::number_text(this.with(|o| *o.ref_characters()))).as_slice()), join_text!(js!("words per line: ").to_vec(), (__tsr_int_ops::number_text(({ let round_number = average * 100_f64; if !round_number.is_finite() || round_number == 0.0 { round_number } else if (-0.5..0.0).contains(&round_number) { -0.0_f64 } else { let round_floor = round_number.floor(); if round_number - round_floor < 0.5 { round_floor } else { round_floor + 1.0 } } }) / 100_f64)).as_slice()), join_text!(js!("longest line:   \"").to_vec(), __tsr_text_ops::trimmed((this.with(|o| o.ref_longest_line().clone())).as_slice(), true, true), js!("\""))].as_slice().join(js!("\n"))
+    let average: f64 = this.with(|o| *o.ref_words())
+        / IntoIterator::into_iter([
+            1_f64,
+            this.with(|o| *o.ref_lines()) - this.with(|o| *o.ref_blank_lines()),
+        ])
+        .fold(f64::NEG_INFINITY, |extremum_accumulator, extremum_next| {
+            if extremum_accumulator.is_nan() || extremum_next.is_nan() {
+                f64::NAN
+            } else if extremum_next > extremum_accumulator
+                || (extremum_next == 0.0
+                    && extremum_accumulator == 0.0
+                    && extremum_next.is_sign_positive())
+            {
+                extremum_next
+            } else {
+                extremum_accumulator
+            }
+        });
+    vec![
+        join_text!(
+            js!("lines:          "),
+            __tsr_int_ops::number_text(this.with(|o| *o.ref_lines())),
+            js!(" ("),
+            __tsr_int_ops::number_text(this.with(|o| *o.ref_blank_lines())),
+            js!(" blank)")
+        ),
+        join_text!(
+            js!("words:          "),
+            __tsr_int_ops::number_text(this.with(|o| *o.ref_words())),
+            js!(" ("),
+            __tsr_int_ops::number_text(this.with(|o| o.ref_counts().size())),
+            js!(" distinct)")
+        ),
+        join_text!(
+            js!("characters:     "),
+            __tsr_int_ops::number_text(this.with(|o| *o.ref_characters()))
+        ),
+        join_text!(
+            js!("words per line: "),
+            __tsr_int_ops::number_text(
+                ({
+                    let round_number = average * 100_f64;
+                    if !round_number.is_finite() || round_number == 0.0 {
+                        round_number
+                    } else if (-0.5..0.0).contains(&round_number) {
+                        -0.0_f64
+                    } else {
+                        let round_floor = round_number.floor();
+                        if round_number - round_floor < 0.5 {
+                            round_floor
+                        } else {
+                            round_floor + 1.0
+                        }
+                    }
+                }) / 100.0
+            )
+        ),
+        join_text!(
+            js!("longest line:   \""),
+            __tsr_text_ops::trimmed(
+                (this.with(|o| o.ref_longest_line().clone())).as_slice(),
+                true,
+                true
+            ),
+            js!("\"")
+        ),
+    ]
+    .as_slice()
+    .join(js!("\n"))
 }
 
 #[allow(clippy::same_item_push)]
@@ -266,19 +404,33 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
             let mut out_4: Vec<f64> = Vec::new();
             for item_4 in text_stats_top_words(&stats, limit).as_slice().iter() {
                 let entry = item_4;
-                let value_4: f64 = {
-                    entry.word.as_slice().len() as f64
-                };
+                let value_4: f64 = { entry.word.as_slice().len() as f64 };
                 out_4.push(value_4);
             }
             out_4
-        }; let source_1 = values_1.as_slice();
+        };
+        let source_1 = values_1.as_slice();
         let mut acc_1: f64 = f64::NEG_INFINITY;
         for &item_1 in source_1.iter() {
             let item = item_1;
             let extremum: f64 = acc_1;
             let value_1: f64 = {
-                IntoIterator::into_iter([extremum, item]).fold(f64::NEG_INFINITY, |extremum_accumulator, extremum_next| { if extremum_accumulator.is_nan() || extremum_next.is_nan() { f64::NAN } else if extremum_next > extremum_accumulator || (extremum_next == 0.0 && extremum_accumulator == 0.0 && extremum_next.is_sign_positive()) { extremum_next } else { extremum_accumulator } })
+                IntoIterator::into_iter([extremum, item]).fold(
+                    f64::NEG_INFINITY,
+                    |extremum_accumulator, extremum_next| {
+                        if extremum_accumulator.is_nan() || extremum_next.is_nan() {
+                            f64::NAN
+                        } else if extremum_next > extremum_accumulator
+                            || (extremum_next == 0.0
+                                && extremum_accumulator == 0.0
+                                && extremum_next.is_sign_positive())
+                        {
+                            extremum_next
+                        } else {
+                            extremum_accumulator
+                        }
+                    },
+                )
             };
             acc_1 = value_1;
         }
@@ -286,20 +438,85 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
     };
     let rows: Vec<Vec<u16>> = {
         let mut out_5: Vec<Vec<u16>> = Vec::new();
-        for (index_5, item_5) in text_stats_top_words(&stats, limit).as_slice().iter().enumerate() {
+        for (index_5, item_5) in text_stats_top_words(&stats, limit)
+            .as_slice()
+            .iter()
+            .enumerate()
+        {
             let entry = item_5;
             let index: f64 = index_5 as f64;
             let value_5: Vec<u16> = {
-                join_text!(vec![], (__tsr_text_ops::pad((__tsr_int_ops::number_text(index + 1_f64)).as_slice(), 2.0, &[32], true)).as_slice(), js!(". "), (__tsr_text_ops::pad(entry.word.as_slice(), width, &[32], false)).as_slice(), js!("  "), (__tsr_int_ops::number_text(entry.count)).as_slice())
+                join_text!(
+                    (__tsr_text_ops::pad(
+                        (__tsr_int_ops::number_text(index + 1_f64)).as_slice(),
+                        2.0,
+                        &[32],
+                        true
+                    ))
+                    .as_slice(),
+                    js!(". "),
+                    __tsr_text_ops::pad(entry.word.as_slice(), width, &[32], false),
+                    js!("  "),
+                    __tsr_int_ops::number_text(entry.count)
+                )
             };
             out_5.push(value_5);
         }
         out_5
     };
-    join_text!(vec![], (text_stats_summary(&stats)).as_slice(), js!("\n\ntop "), (__tsr_int_ops::number_text(limit)).as_slice(), js!(" words:\n"), (rows.as_slice().join(js!("\n"))).as_slice())
+    join_text!(
+        (text_stats_summary(&stats)).as_slice(),
+        js!("\n\ntop "),
+        __tsr_int_ops::number_text(limit),
+        js!(" words:\n"),
+        rows.as_slice().join(js!("\n"))
+    )
 }
 
-static __TSR_REGEX_0: ::std::sync::LazyLock<__tsr_regex::Regex> = ::std::sync::LazyLock::new(|| __tsr_regex::Regex { source: ::std::borrow::Cow::Borrowed(&[91, 97, 45, 122, 93, 43, 40, 63, 58, 39, 91, 97, 45, 122, 93, 43, 41, 42]), flags: ::std::borrow::Cow::Borrowed("g"), global: true, sticky: false, unicode: false, groups: 0, names: ::std::sync::Arc::from(vec![]), node: __tsr_regex::Node::Seq(vec![__tsr_regex::Node::Repeat { min: 1, max: 4294967295, greedy: true, first: 1, count: 0, body: Box::new(__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(97, 122)]))) }, __tsr_regex::Node::Repeat { min: 0, max: 4294967295, greedy: true, first: 1, count: 0, body: Box::new(__tsr_regex::Node::Seq(vec![__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(39, 39)])), __tsr_regex::Node::Repeat { min: 1, max: 4294967295, greedy: true, first: 1, count: 0, body: Box::new(__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(97, 122)]))) }])) }]) });
+static __TSR_REGEX_0: ::std::sync::LazyLock<__tsr_regex::Regex> =
+    ::std::sync::LazyLock::new(|| __tsr_regex::Regex {
+        source: ::std::borrow::Cow::Borrowed(&[
+            91, 97, 45, 122, 93, 43, 40, 63, 58, 39, 91, 97, 45, 122, 93, 43, 41, 42,
+        ]),
+        flags: ::std::borrow::Cow::Borrowed("g"),
+        global: true,
+        sticky: false,
+        unicode: false,
+        groups: 0,
+        names: ::std::sync::Arc::from(vec![]),
+        node: __tsr_regex::Node::Seq(vec![
+            __tsr_regex::Node::Repeat {
+                min: 1,
+                max: 4294967295,
+                greedy: true,
+                first: 1,
+                count: 0,
+                body: Box::new(__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(
+                    97, 122,
+                )]))),
+            },
+            __tsr_regex::Node::Repeat {
+                min: 0,
+                max: 4294967295,
+                greedy: true,
+                first: 1,
+                count: 0,
+                body: Box::new(__tsr_regex::Node::Seq(vec![
+                    __tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(39, 39)])),
+                    __tsr_regex::Node::Repeat {
+                        min: 1,
+                        max: 4294967295,
+                        greedy: true,
+                        first: 1,
+                        count: 0,
+                        body: Box::new(__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(
+                            97, 122,
+                        )]))),
+                    },
+                ])),
+            },
+        ]),
+    });
 
 #[path = "text_stats/runtime/regex.rs"]
 pub mod __tsr_regex;
@@ -329,12 +546,12 @@ impl<T: __tsr_object::Object> __tsr_map::Key for Handle<T> {
         self
     }
 }
-#[path = "text_stats/runtime/text_ops.rs"]
-mod __tsr_text_ops;
-#[path = "text_stats/runtime/int_ops.rs"]
-mod __tsr_int_ops;
 #[path = "text_stats/runtime/array_ops.rs"]
 mod __tsr_array_ops;
+#[path = "text_stats/runtime/int_ops.rs"]
+mod __tsr_int_ops;
+#[path = "text_stats/runtime/text_ops.rs"]
+mod __tsr_text_ops;
 
 #[path = "text_stats/runtime/uncaught.rs"]
 pub mod __tsr_uncaught;

@@ -14,7 +14,11 @@ impl BuildHasher for Seeded {
     type Hasher = Folded;
     fn build_hasher(&self) -> Folded {
         static SEED: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
-        Folded(*SEED.get_or_init(|| ::std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64)))
+        Folded(
+            *SEED.get_or_init(|| {
+                ::std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64)
+            }),
+        )
     }
 }
 
@@ -38,7 +42,10 @@ impl Hasher for Folded {
         if !rest.is_empty() {
             let mut word = [0_u8; 8];
             word[..rest.len()].copy_from_slice(rest);
-            self.0 = fold(self.0, u64::from_le_bytes(word) ^ ((rest.len() as u64) << 59));
+            self.0 = fold(
+                self.0,
+                u64::from_le_bytes(word) ^ ((rest.len() as u64) << 59),
+            );
         }
     }
 
@@ -387,7 +394,12 @@ impl<K: Key, V: Clone> Map<K, Vec<V>> {
 impl<K: Key + ::core::fmt::Debug, V: ::core::fmt::Debug> ::core::fmt::Debug for Map<K, V> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_map()
-            .entries(self.entries.iter().flatten().map(|(key, value)| (key, value)))
+            .entries(
+                self.entries
+                    .iter()
+                    .flatten()
+                    .map(|(key, value)| (key, value)),
+            )
             .finish()
     }
 }

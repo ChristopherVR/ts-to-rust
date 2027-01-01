@@ -31,7 +31,7 @@
     unused_assignments,
     unused_imports,
     unused_mut,
-    unused_variables,
+    unused_variables
 )]
 
 use self::__tsr_async::Promise;
@@ -51,7 +51,13 @@ const fn __tsr_utf16_len(text: &str) -> usize {
     let (mut at, mut len) = (0, 0);
     while at < bytes.len() {
         // A character of four bytes takes two units; the later bytes of a character take none.
-        len += if bytes[at] >= 0xF0 { 2 } else if bytes[at] & 0xC0 == 0x80 { 0 } else { 1 };
+        len += if bytes[at] >= 0xF0 {
+            2
+        } else if bytes[at] & 0xC0 == 0x80 {
+            0
+        } else {
+            1
+        };
         at += 1;
     }
     len
@@ -90,8 +96,9 @@ const fn __tsr_utf16<const LEN: usize>(text: &str) -> [u16; LEN] {
 /// The parts of a template or a `+` of strings, joined from left to right.
 macro_rules! join_text {
     ($first:expr $(, $part:expr)+ $(,)?) => {{
-        let mut text: Vec<u16> = $first;
-        $(text.extend_from_slice($part);)+
+        // (Text of its own is added to where it is, borrowed text is copied first.)
+        let mut text: Vec<u16> = Into::into($first);
+        $(text.extend_from_slice(&$part);)+
         text
     }};
 }
@@ -111,9 +118,7 @@ pub type UnionArrayBuffer = Handle<UnionArrayBufferTsrObject>;
 /// fields of its chain from the root down.
 #[allow(clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum UnionArrayBufferTsrObject {
-    UnionArrayBuffer {
-        items: Vec<u8>,
-    },
+    UnionArrayBuffer { items: Vec<u8> },
 }
 
 impl UnionArrayBufferTsrObject {
@@ -136,57 +141,183 @@ const CHART: &[u16] = js!("http://schemas.openxmlformats.org/drawingml/2006/char
 const DRAWING: &[u16] = js!("http://schemas.openxmlformats.org/drawingml/2006/main");
 
 // The text of every element `local` in namespace `ns` below `parent`.
-fn texts(parent: __tsr_js::Object, ns: &Vec<u16>, local: &Vec<u16>) -> Result<Vec<Vec<u16>>, Error> {
-    let found: __tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
+fn texts(
+    parent: __tsr_js::Object,
+    ns: &Vec<u16>,
+    local: &Vec<u16>,
+) -> Result<Vec<Vec<u16>>, Error> {
+    let found: __tsr_js::Object =
+        __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
     let mut out: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
     {
         let mut i: f64 = 0.0;
         while i < __tsr_js_op1_get_length(found.clone())? {
-            out.push(__tsr_js_op3_get_text_content(__tsr_js_op2_method_item(found.clone(), i)?.expect("value is not undefined"))?.unwrap_or_default());
+            out.push(
+                __tsr_js_op3_get_text_content(
+                    __tsr_js_op2_method_item(found.clone(), i)?.expect("value is not undefined"),
+                )?
+                .unwrap_or_default(),
+            );
             i += 1.0;
         }
     }
     Ok(out)
 }
 
-#[allow(clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::same_item_push, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(
+    clippy::self_assignment,
+    clippy::assign_op_pattern,
+    clippy::misrefactored_assign_op,
+    clippy::manual_swap,
+    clippy::almost_swapped,
+    clippy::let_unit_value,
+    clippy::unit_arg,
+    clippy::unit_cmp,
+    clippy::useless_let_if_seq,
+    clippy::nonminimal_bool,
+    clippy::overly_complex_bool_expr,
+    clippy::same_item_push,
+    path_statements,
+    clippy::no_effect,
+    clippy::unnecessary_operation,
+    clippy::neg_cmp_op_on_partial_ord
+)]
 fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
     __tsr_async::spawn(async move {
-        let zip: __tsr_js::Object = __tsr_async::wait(__tsr_js_op4_method_default_load_async(__tsr_host_fs::read_file(path.as_slice())?.as_slice())?).await?;
+        let zip: __tsr_js::Object = __tsr_async::wait(__tsr_js_op4_method_default_load_async(
+            __tsr_host_fs::read_file(path.as_slice())?.as_slice(),
+        )?)
+        .await?;
         let mut lines: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
         let mut parts: Vec<Vec<u16>> = Vec::<Vec<u16>>::new();
-        __tsr_js_op6_method_for_each(zip.clone(), &mut |__tsr_values: Vec<__tsr_js::Value>| __tsr_js_cbe_12(__tsr_values, &mut |name: Vec<u16>, entry: __tsr_js::Object| -> Result<(), Error> {
-            if !__tsr_js_op5_get_dir(entry.clone())? {
-                parts.push(name.clone());
-            }
-            Ok(())
-        }))?;
-        lines.push(join_text!(vec![], (__tsr_int_ops::number_text(parts.as_slice().len() as f64)).as_slice(), js!(" parts")));
+        __tsr_js_op6_method_for_each(zip.clone(), &mut |__tsr_values: Vec<__tsr_js::Value>| {
+            __tsr_js_cbe_12(__tsr_values, &mut |name: Vec<u16>,
+                                                entry: __tsr_js::Object|
+             -> Result<(), Error> {
+                if !__tsr_js_op5_get_dir(entry.clone())? {
+                    parts.push(name.clone());
+                }
+                Ok(())
+            })
+        })?;
+        lines.push(join_text!(
+            (__tsr_int_ops::number_text(parts.as_slice().len() as f64)).as_slice(),
+            js!(" parts")
+        ));
         for name in parts.as_slice().iter() {
-            let text: Vec<u16> = __tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), name.clone())?.expect("value is not undefined"), js!("string").to_vec())?).await?;
-            lines.push(join_text!(js!("  ").to_vec(), name.as_slice(), js!(" ("), (__tsr_int_ops::number_text(text.as_slice().len() as f64)).as_slice(), js!(" characters)")));
+            let text: Vec<u16> = __tsr_async::wait(__tsr_js_op8_method_async(
+                __tsr_js_op7_method_file(zip.clone(), name.clone())?
+                    .expect("value is not undefined"),
+                js!("string").to_vec(),
+            )?)
+            .await?;
+            lines.push(join_text!(
+                js!("  "),
+                name,
+                js!(" ("),
+                __tsr_int_ops::number_text(text.as_slice().len() as f64),
+                js!(" characters)")
+            ));
         }
-        let xml: Vec<u16> = __tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), js!("word/charts/chart1.xml").to_vec())?.expect("value is not undefined"), js!("string").to_vec())?).await?;
-        let chart: __tsr_js::Object = __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, xml.clone(), js!("application/xml").to_vec())?)?.expect("value is not undefined");
-        lines.push(join_text!(js!("chart title: ").to_vec(), (texts(chart.clone(), &(DRAWING.to_vec()), &(js!("t").to_vec()))?.as_slice().join([].as_slice())).as_slice()));
-        let direction: Vec<u16> = { let coalesce1 = { let chain_input = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), js!("barDir").to_vec())?, 0_f64)?; match chain_input { Some(chain0) => __tsr_js_op12_method_get_attribute(chain0, js!("val").to_vec())?, None => None } }; if !matches!(coalesce1, Some(Some(_))) { js!("none").to_vec() } else { coalesce1.clone().expect("value is not undefined").expect("value is not undefined") } };
-        lines.push(join_text!(js!("bar direction: ").to_vec(), direction.as_slice()));
-        let series: __tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), js!("ser").to_vec())?;
+        let xml: Vec<u16> = __tsr_async::wait(__tsr_js_op8_method_async(
+            __tsr_js_op7_method_file(zip.clone(), js!("word/charts/chart1.xml").to_vec())?
+                .expect("value is not undefined"),
+            js!("string").to_vec(),
+        )?)
+        .await?;
+        let chart: __tsr_js::Object =
+            __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(
+                __tsr_js_op9_new_domparser()?,
+                xml.clone(),
+                js!("application/xml").to_vec(),
+            )?)?
+            .expect("value is not undefined");
+        lines.push(join_text!(
+            js!("chart title: "),
+            texts(chart.clone(), &(DRAWING.to_vec()), &(js!("t").to_vec()))?
+                .as_slice()
+                .join([].as_slice())
+        ));
+        let direction: Vec<u16> = {
+            let coalesce1 = {
+                let chain_input = __tsr_js_op2_method_item(
+                    __tsr_js_op0_method_get_elements_by_tag_name_ns(
+                        chart.clone(),
+                        CHART.to_vec(),
+                        js!("barDir").to_vec(),
+                    )?,
+                    0_f64,
+                )?;
+                match chain_input {
+                    Some(chain0) => {
+                        __tsr_js_op12_method_get_attribute(chain0, js!("val").to_vec())?
+                    }
+                    None => None,
+                }
+            };
+            if !matches!(coalesce1, Some(Some(_))) {
+                js!("none").to_vec()
+            } else {
+                coalesce1
+                    .clone()
+                    .expect("value is not undefined")
+                    .expect("value is not undefined")
+            }
+        };
+        lines.push(join_text!(js!("bar direction: "), direction));
+        let series: __tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(
+            chart.clone(),
+            CHART.to_vec(),
+            js!("ser").to_vec(),
+        )?;
         {
             let mut i: f64 = 0.0;
             while i < __tsr_js_op1_get_length(series.clone())? {
-                let ser: __tsr_js::Object = __tsr_js_op2_method_item(series.clone(), i)?.expect("value is not undefined");
-                let name: Vec<u16> = texts(__tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), js!("tx").to_vec())?, 0.0)?.expect("value is not undefined"), &(CHART.to_vec()), &(js!("v").to_vec()))?.as_slice().join([].as_slice());
-                let cat: __tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), js!("cat").to_vec())?, 0.0)?.expect("value is not undefined");
-                let val: __tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), js!("val").to_vec())?, 0.0)?.expect("value is not undefined");
-                let categories: Vec<Vec<u16>> = texts(cat.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?;
+                let ser: __tsr_js::Object =
+                    __tsr_js_op2_method_item(series.clone(), i)?.expect("value is not undefined");
+                let name: Vec<u16> = texts(
+                    __tsr_js_op2_method_item(
+                        __tsr_js_op0_method_get_elements_by_tag_name_ns(
+                            ser.clone(),
+                            CHART.to_vec(),
+                            js!("tx").to_vec(),
+                        )?,
+                        0.0,
+                    )?
+                    .expect("value is not undefined"),
+                    &(CHART.to_vec()),
+                    &(js!("v").to_vec()),
+                )?
+                .as_slice()
+                .join([].as_slice());
+                let cat: __tsr_js::Object = __tsr_js_op2_method_item(
+                    __tsr_js_op0_method_get_elements_by_tag_name_ns(
+                        ser.clone(),
+                        CHART.to_vec(),
+                        js!("cat").to_vec(),
+                    )?,
+                    0.0,
+                )?
+                .expect("value is not undefined");
+                let val: __tsr_js::Object = __tsr_js_op2_method_item(
+                    __tsr_js_op0_method_get_elements_by_tag_name_ns(
+                        ser.clone(),
+                        CHART.to_vec(),
+                        js!("val").to_vec(),
+                    )?,
+                    0.0,
+                )?
+                .expect("value is not undefined");
+                let categories: Vec<Vec<u16>> =
+                    texts(cat.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?;
                 let values: Vec<f64> = {
                     let mut out_0: Vec<f64> = Vec::new();
-                    for item_0 in texts(val.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?.as_slice().iter() {
+                    for item_0 in texts(val.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?
+                        .as_slice()
+                        .iter()
+                    {
                         let text = item_0;
-                        let value_0: f64 = {
-                            __tsr_text_ops::to_number(text.as_slice())
-                        };
+                        let value_0: f64 = { __tsr_text_ops::to_number(text.as_slice()) };
                         out_0.push(value_0);
                     }
                     out_0
@@ -196,42 +327,104 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                     for &item_1 in values.as_slice().iter() {
                         let value = item_1;
                         let sum: f64 = acc_1;
-                        let value_1: f64 = {
-                            sum + value
-                        };
+                        let value_1: f64 = { sum + value };
                         acc_1 = value_1;
                     }
                     acc_1
                 };
-                lines.push(join_text!(js!("series ").to_vec(), name.as_slice(), js!(": "), ({
-                    let mut out_3: Vec<Vec<u16>> = Vec::new();
-                    for (index_3, item_3) in categories.as_slice().iter().enumerate() {
-                        let c = item_3;
-                        let k: f64 = index_3 as f64;
-                        let value_3: Vec<u16> = {
-                            join_text!(vec![], c.as_slice(), js!("="), ({ let byte_optional = (__tsr_array_ops::at(values.as_slice(), k)).map(__tsr_int_ops::number_text); match byte_optional { Some(byte_value) => byte_value, None => js!("undefined").to_vec() } }).as_slice())
-                        };
-                        out_3.push(value_3);
+                lines.push(join_text!(
+                    js!("series "),
+                    name,
+                    js!(": "),
+                    {
+                        let mut out_3: Vec<Vec<u16>> = Vec::new();
+                        for (index_3, item_3) in categories.as_slice().iter().enumerate() {
+                            let c = item_3;
+                            let k: f64 = index_3 as f64;
+                            let value_3: Vec<u16> = {
+                                join_text!(c.as_slice(), js!("="), {
+                                    let byte_optional = (__tsr_array_ops::at(values.as_slice(), k))
+                                        .map(__tsr_int_ops::number_text);
+                                    match byte_optional {
+                                        Some(byte_value) => byte_value,
+                                        None => js!("undefined").to_vec(),
+                                    }
+                                })
+                            };
+                            out_3.push(value_3);
+                        }
+                        out_3
                     }
-                    out_3
-                }.as_slice().join(js!(", "))).as_slice(), js!(" (total "), (__tsr_int_ops::number_text(total)).as_slice(), js!(")")));
+                    .as_slice()
+                    .join(js!(", ")),
+                    js!(" (total "),
+                    __tsr_int_ops::number_text(total),
+                    js!(")")
+                ));
                 i += 1.0;
             }
         }
         // The document part, re-serialized: xmldom keeps the XML as it was read.
-        let document_xml: Vec<u16> = __tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), js!("word/document.xml").to_vec())?.expect("value is not undefined"), js!("string").to_vec())?).await?;
-        let document: __tsr_js::Object = __tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, document_xml.clone(), js!("application/xml").to_vec())?;
-        let again: Vec<u16> = __tsr_js_op14_method_serialize_to_string(__tsr_js_op13_new_xmlserializer()?, document.clone())?;
-        lines.push(join_text!(js!("document.xml round trip: ").to_vec(), (if again.as_slice() == document_xml.as_slice() { js!("identical").to_vec() } else { js!("changed").to_vec() }).as_slice()));
+        let document_xml: Vec<u16> = __tsr_async::wait(__tsr_js_op8_method_async(
+            __tsr_js_op7_method_file(zip.clone(), js!("word/document.xml").to_vec())?
+                .expect("value is not undefined"),
+            js!("string").to_vec(),
+        )?)
+        .await?;
+        let document: __tsr_js::Object = __tsr_js_op10_method_parse_from_string(
+            __tsr_js_op9_new_domparser()?,
+            document_xml.clone(),
+            js!("application/xml").to_vec(),
+        )?;
+        let again: Vec<u16> = __tsr_js_op14_method_serialize_to_string(
+            __tsr_js_op13_new_xmlserializer()?,
+            document.clone(),
+        )?;
+        lines.push(join_text!(
+            js!("document.xml round trip: "),
+            if again.as_slice() == document_xml.as_slice() {
+                js!("identical").to_vec()
+            } else {
+                js!("changed").to_vec()
+            }
+        ));
         // Write the package again and read it back.
-        let bytes: Vec<u8> = __tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: js!("uint8array").to_vec(), compression: js!("DEFLATE").to_vec() })?).await?;
-        let reread: __tsr_js::Object = __tsr_async::wait(__tsr_js_op4_method_default_load_async(bytes.as_slice())?).await?;
+        let bytes: Vec<u8> = __tsr_async::wait(__tsr_js_op15_method_generate_async(
+            zip.clone(),
+            &Record {
+                type_: js!("uint8array").to_vec(),
+                compression: js!("DEFLATE").to_vec(),
+            },
+        )?)
+        .await?;
+        let reread: __tsr_js::Object =
+            __tsr_async::wait(__tsr_js_op4_method_default_load_async(bytes.as_slice())?).await?;
         let count: __tsr_cell::Cell<f64> = <__tsr_cell::Cell<f64>>::new(0.0);
-        __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn17 { 0: ::std::sync::Arc::new(move |___tsr_arg0: Vec<u16>, ___tsr_arg1: __tsr_js::Object| -> Result<(), Error> {
-            { let __tsr_value = count.get() + 1_f64; count.set(__tsr_value) };
-            Ok(())
-        }), 1: Default::default(), 2: 0 } })?;
-        lines.push(join_text!(js!("rewritten: ").to_vec(), (__tsr_int_ops::number_text(bytes.as_slice().len() as f64)).as_slice(), js!(" bytes, "), (__tsr_int_ops::number_text(count.get())).as_slice(), js!(" entries")));
+        __tsr_js_op16_method_for_each(reread.clone(), {
+            let count = count.clone();
+            self::__TsrFn17 {
+                0: ::std::sync::Arc::new(
+                    move |___tsr_arg0: Vec<u16>,
+                          ___tsr_arg1: __tsr_js::Object|
+                          -> Result<(), Error> {
+                        {
+                            let __tsr_value = count.get() + 1_f64;
+                            count.set(__tsr_value)
+                        };
+                        Ok(())
+                    },
+                ),
+                1: Default::default(),
+                2: 0,
+            }
+        })?;
+        lines.push(join_text!(
+            js!("rewritten: "),
+            __tsr_int_ops::number_text(bytes.as_slice().len() as f64),
+            js!(" bytes, "),
+            __tsr_int_ops::number_text(count.get()),
+            js!(" entries")
+        ));
         Ok(lines.as_slice().join(js!("\n")))
     })
 }
@@ -240,7 +433,9 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
 /// program before it exits.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn summarize(path: Vec<u16>) -> Result<Vec<u16>, Error> {
-    __tsr_async::run_in(__tsr_async::Entry::PromiseJob, || __tsr_async_summarize(path))
+    __tsr_async::run_in(__tsr_async::Entry::PromiseJob, || {
+        __tsr_async_summarize(path)
+    })
 }
 
 /// Runs `summarize` to completion: every job and timer it leads to, as Node.js runs a
@@ -248,14 +443,18 @@ pub fn summarize(path: Vec<u16>) -> Result<Vec<u16>, Error> {
 /// this is a future of the result, ready once the promise settles.
 #[cfg(target_arch = "wasm32")]
 pub fn summarize(path: Vec<u16>) -> __tsr_async::Run<Vec<u16>> {
-    __tsr_async::run_future_in(__tsr_async::Entry::PromiseJob, || __tsr_async_summarize(path))
+    __tsr_async::run_future_in(__tsr_async::Entry::PromiseJob, || {
+        __tsr_async_summarize(path)
+    })
 }
 
 #[path = "docx_summary/runtime/js.rs"]
 pub mod __tsr_js;
 
 static __TSR_JS_FILES: &[__tsr_js::File] = &[
-    __tsr_js::File { id: "jszip/lib/index.js", source: r#""use strict";
+    __tsr_js::File {
+        id: "jszip/lib/index.js",
+        source: r#""use strict";
 
 /**
  * Representation a of zip file in js
@@ -310,8 +509,19 @@ JSZip.loadAsync = function (content, options) {
 
 JSZip.external = require("./external");
 module.exports = JSZip;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./object", __tsr_js::Link::File("jszip/lib/object.js")), ("./load", __tsr_js::Link::File("jszip/lib/load.js")), ("./support", __tsr_js::Link::File("jszip/lib/support.js")), ("./defaults", __tsr_js::Link::File("jszip/lib/defaults.js")), ("./external", __tsr_js::Link::File("jszip/lib/external.js"))] },
-    __tsr_js::File { id: "jszip/lib/object.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./object", __tsr_js::Link::File("jszip/lib/object.js")),
+            ("./load", __tsr_js::Link::File("jszip/lib/load.js")),
+            ("./support", __tsr_js::Link::File("jszip/lib/support.js")),
+            ("./defaults", __tsr_js::Link::File("jszip/lib/defaults.js")),
+            ("./external", __tsr_js::Link::File("jszip/lib/external.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/object.js",
+        source: r#""use strict";
 var utf8 = require("./utf8");
 var utils = require("./utils");
 var GenericWorker = require("./stream/GenericWorker");
@@ -695,8 +905,45 @@ var out = {
     }
 };
 module.exports = out;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")), ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js")), ("./stream/StreamHelper", __tsr_js::Link::File("jszip/lib/stream/StreamHelper.js")), ("./defaults", __tsr_js::Link::File("jszip/lib/defaults.js")), ("./compressedObject", __tsr_js::Link::File("jszip/lib/compressedObject.js")), ("./zipObject", __tsr_js::Link::File("jszip/lib/zipObject.js")), ("./generate", __tsr_js::Link::File("jszip/lib/generate/index.js")), ("./nodejsUtils", __tsr_js::Link::File("jszip/lib/nodejsUtils.js")), ("./nodejs/NodejsStreamInputAdapter", __tsr_js::Link::File("jszip/lib/nodejs/NodejsStreamInputAdapter.js"))] },
-    __tsr_js::File { id: "jszip/lib/utf8.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")),
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+            (
+                "./stream/StreamHelper",
+                __tsr_js::Link::File("jszip/lib/stream/StreamHelper.js"),
+            ),
+            ("./defaults", __tsr_js::Link::File("jszip/lib/defaults.js")),
+            (
+                "./compressedObject",
+                __tsr_js::Link::File("jszip/lib/compressedObject.js"),
+            ),
+            (
+                "./zipObject",
+                __tsr_js::Link::File("jszip/lib/zipObject.js"),
+            ),
+            (
+                "./generate",
+                __tsr_js::Link::File("jszip/lib/generate/index.js"),
+            ),
+            (
+                "./nodejsUtils",
+                __tsr_js::Link::File("jszip/lib/nodejsUtils.js"),
+            ),
+            (
+                "./nodejs/NodejsStreamInputAdapter",
+                __tsr_js::Link::File("jszip/lib/nodejs/NodejsStreamInputAdapter.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/utf8.js",
+        source: r#""use strict";
 
 var utils = require("./utils");
 var support = require("./support");
@@ -971,8 +1218,24 @@ Utf8EncodeWorker.prototype.processChunk = function (chunk) {
     });
 };
 exports.Utf8EncodeWorker = Utf8EncodeWorker;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./support", __tsr_js::Link::File("jszip/lib/support.js")), ("./nodejsUtils", __tsr_js::Link::File("jszip/lib/nodejsUtils.js")), ("./stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"))] },
-    __tsr_js::File { id: "jszip/lib/utils.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            ("./support", __tsr_js::Link::File("jszip/lib/support.js")),
+            (
+                "./nodejsUtils",
+                __tsr_js::Link::File("jszip/lib/nodejsUtils.js"),
+            ),
+            (
+                "./stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/utils.js",
+        source: r#""use strict";
 
 var support = require("./support");
 var base64 = require("./base64");
@@ -1482,8 +1745,25 @@ exports.prepareContent = function(name, inputData, isBinary, isOptimizedBinarySt
         return data;
     });
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("./support", __tsr_js::Link::File("jszip/lib/support.js")), ("./base64", __tsr_js::Link::File("jszip/lib/base64.js")), ("./nodejsUtils", __tsr_js::Link::File("jszip/lib/nodejsUtils.js")), ("./external", __tsr_js::Link::File("jszip/lib/external.js")), ("setimmediate", __tsr_js::Link::File("setimmediate/setImmediate.js"))] },
-    __tsr_js::File { id: "jszip/lib/support.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./support", __tsr_js::Link::File("jszip/lib/support.js")),
+            ("./base64", __tsr_js::Link::File("jszip/lib/base64.js")),
+            (
+                "./nodejsUtils",
+                __tsr_js::Link::File("jszip/lib/nodejsUtils.js"),
+            ),
+            ("./external", __tsr_js::Link::File("jszip/lib/external.js")),
+            (
+                "setimmediate",
+                __tsr_js::Link::File("setimmediate/setImmediate.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/support.js",
+        source: r#""use strict";
 
 exports.base64 = true;
 exports.array = true;
@@ -1521,8 +1801,16 @@ try {
 } catch(e) {
     exports.nodestream = false;
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[("readable-stream", __tsr_js::Link::File("readable-stream/readable.js"))] },
-    __tsr_js::File { id: "readable-stream/readable.js", source: r#"var Stream = require('stream');
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[(
+            "readable-stream",
+            __tsr_js::Link::File("readable-stream/readable.js"),
+        )],
+    },
+    __tsr_js::File {
+        id: "readable-stream/readable.js",
+        source: r#"var Stream = require('stream');
 if (process.env.READABLE_STREAM === 'disable' && Stream) {
   module.exports = Stream;
   exports = module.exports = Stream.Readable;
@@ -1541,8 +1829,35 @@ if (process.env.READABLE_STREAM === 'disable' && Stream) {
   exports.Transform = require('./lib/_stream_transform.js');
   exports.PassThrough = require('./lib/_stream_passthrough.js');
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[("stream", __tsr_js::Link::Builtin("stream", &[])), ("./lib/_stream_readable.js", __tsr_js::Link::File("readable-stream/lib/_stream_readable.js")), ("./lib/_stream_writable.js", __tsr_js::Link::File("readable-stream/lib/_stream_writable.js")), ("./lib/_stream_duplex.js", __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js")), ("./lib/_stream_transform.js", __tsr_js::Link::File("readable-stream/lib/_stream_transform.js")), ("./lib/_stream_passthrough.js", __tsr_js::Link::File("readable-stream/lib/_stream_passthrough.js"))] },
-    __tsr_js::File { id: "readable-stream/lib/_stream_readable.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("stream", __tsr_js::Link::Builtin("stream", &[])),
+            (
+                "./lib/_stream_readable.js",
+                __tsr_js::Link::File("readable-stream/lib/_stream_readable.js"),
+            ),
+            (
+                "./lib/_stream_writable.js",
+                __tsr_js::Link::File("readable-stream/lib/_stream_writable.js"),
+            ),
+            (
+                "./lib/_stream_duplex.js",
+                __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js"),
+            ),
+            (
+                "./lib/_stream_transform.js",
+                __tsr_js::Link::File("readable-stream/lib/_stream_transform.js"),
+            ),
+            (
+                "./lib/_stream_passthrough.js",
+                __tsr_js::Link::File("readable-stream/lib/_stream_passthrough.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/_stream_readable.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -2560,8 +2875,47 @@ function indexOf(xs, x) {
     if (xs[i] === x) return i;
   }
   return -1;
-}"#, format: __tsr_js::Format::CommonJs, links: &[("process-nextick-args", __tsr_js::Link::File("process-nextick-args/index.js")), ("isarray", __tsr_js::Link::File("isarray/index.js")), ("events", __tsr_js::Link::Builtin("events", &[])), ("./internal/streams/stream", __tsr_js::Link::File("readable-stream/lib/internal/streams/stream.js")), ("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js")), ("core-util-is", __tsr_js::Link::File("core-util-is/lib/util.js")), ("inherits", __tsr_js::Link::File("inherits/inherits.js")), ("util", __tsr_js::Link::Builtin("util", &[])), ("./internal/streams/BufferList", __tsr_js::Link::File("readable-stream/lib/internal/streams/BufferList.js")), ("./internal/streams/destroy", __tsr_js::Link::File("readable-stream/lib/internal/streams/destroy.js")), ("./_stream_duplex", __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js")), ("string_decoder/", __tsr_js::Link::File("string_decoder/lib/string_decoder.js"))] },
-    __tsr_js::File { id: "process-nextick-args/index.js", source: r#"'use strict';
+}"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "process-nextick-args",
+                __tsr_js::Link::File("process-nextick-args/index.js"),
+            ),
+            ("isarray", __tsr_js::Link::File("isarray/index.js")),
+            ("events", __tsr_js::Link::Builtin("events", &[])),
+            (
+                "./internal/streams/stream",
+                __tsr_js::Link::File("readable-stream/lib/internal/streams/stream.js"),
+            ),
+            ("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js")),
+            (
+                "core-util-is",
+                __tsr_js::Link::File("core-util-is/lib/util.js"),
+            ),
+            ("inherits", __tsr_js::Link::File("inherits/inherits.js")),
+            ("util", __tsr_js::Link::Builtin("util", &[])),
+            (
+                "./internal/streams/BufferList",
+                __tsr_js::Link::File("readable-stream/lib/internal/streams/BufferList.js"),
+            ),
+            (
+                "./internal/streams/destroy",
+                __tsr_js::Link::File("readable-stream/lib/internal/streams/destroy.js"),
+            ),
+            (
+                "./_stream_duplex",
+                __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js"),
+            ),
+            (
+                "string_decoder/",
+                __tsr_js::Link::File("string_decoder/lib/string_decoder.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "process-nextick-args/index.js",
+        source: r#"'use strict';
 
 if (typeof process === 'undefined' ||
     !process.version ||
@@ -2606,16 +2960,31 @@ function nextTick(fn, arg1, arg2, arg3) {
   }
 }
 
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "isarray/index.js", source: r#"var toString = {}.toString;
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "isarray/index.js",
+        source: r#"var toString = {}.toString;
 
 module.exports = Array.isArray || function (arr) {
   return toString.call(arr) == '[object Array]';
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "readable-stream/lib/internal/streams/stream.js", source: r#"module.exports = require('stream');
-"#, format: __tsr_js::Format::CommonJs, links: &[("stream", __tsr_js::Link::Builtin("stream", &[]))] },
-    __tsr_js::File { id: "safe-buffer/index.js", source: r#"/* eslint-disable node/no-deprecated-api */
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/internal/streams/stream.js",
+        source: r#"module.exports = require('stream');
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("stream", __tsr_js::Link::Builtin("stream", &[]))],
+    },
+    __tsr_js::File {
+        id: "safe-buffer/index.js",
+        source: r#"/* eslint-disable node/no-deprecated-api */
 var buffer = require('buffer')
 var Buffer = buffer.Buffer
 
@@ -2677,8 +3046,13 @@ SafeBuffer.allocUnsafeSlow = function (size) {
   }
   return buffer.SlowBuffer(size)
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[("buffer", __tsr_js::Link::Builtin("buffer", &[]))] },
-    __tsr_js::File { id: "core-util-is/lib/util.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("buffer", __tsr_js::Link::Builtin("buffer", &[]))],
+    },
+    __tsr_js::File {
+        id: "core-util-is/lib/util.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -2785,8 +3159,13 @@ exports.isBuffer = require('buffer').Buffer.isBuffer;
 function objectToString(o) {
   return Object.prototype.toString.call(o);
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[("buffer", __tsr_js::Link::Builtin("buffer", &[]))] },
-    __tsr_js::File { id: "inherits/inherits.js", source: r#"try {
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("buffer", __tsr_js::Link::Builtin("buffer", &[]))],
+    },
+    __tsr_js::File {
+        id: "inherits/inherits.js",
+        source: r#"try {
   var util = require('util');
   /* istanbul ignore next */
   if (typeof util.inherits !== 'function') throw '';
@@ -2795,8 +3174,19 @@ function objectToString(o) {
   /* istanbul ignore next */
   module.exports = require('./inherits_browser.js');
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[("util", __tsr_js::Link::Builtin("util", &[])), ("./inherits_browser.js", __tsr_js::Link::File("inherits/inherits_browser.js"))] },
-    __tsr_js::File { id: "inherits/inherits_browser.js", source: r#"if (typeof Object.create === 'function') {
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("util", __tsr_js::Link::Builtin("util", &[])),
+            (
+                "./inherits_browser.js",
+                __tsr_js::Link::File("inherits/inherits_browser.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "inherits/inherits_browser.js",
+        source: r#"if (typeof Object.create === 'function') {
   // implementation from standard node.js 'util' module
   module.exports = function inherits(ctor, superCtor) {
     if (superCtor) {
@@ -2823,8 +3213,13 @@ function objectToString(o) {
     }
   }
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "readable-stream/lib/internal/streams/BufferList.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/internal/streams/BufferList.js",
+        source: r#"'use strict';
 
 function _classCallCheck(instance, Constructor) { if (!(instance instanceof Constructor)) { throw new TypeError("Cannot call a class as a function"); } }
 
@@ -2901,8 +3296,16 @@ if (util && util.inspect && util.inspect.custom) {
     var obj = util.inspect({ length: this.length });
     return this.constructor.name + ' ' + obj;
   };
-}"#, format: __tsr_js::Format::CommonJs, links: &[("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js")), ("util", __tsr_js::Link::Builtin("util", &[]))] },
-    __tsr_js::File { id: "readable-stream/lib/internal/streams/destroy.js", source: r#"'use strict';
+}"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js")),
+            ("util", __tsr_js::Link::Builtin("util", &[])),
+        ],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/internal/streams/destroy.js",
+        source: r#"'use strict';
 
 /*<replacement>*/
 
@@ -2985,8 +3388,16 @@ function emitErrorNT(self, err) {
 module.exports = {
   destroy: destroy,
   undestroy: undestroy
-};"#, format: __tsr_js::Format::CommonJs, links: &[("process-nextick-args", __tsr_js::Link::File("process-nextick-args/index.js"))] },
-    __tsr_js::File { id: "readable-stream/lib/_stream_duplex.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+};"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[(
+            "process-nextick-args",
+            __tsr_js::Link::File("process-nextick-args/index.js"),
+        )],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/_stream_duplex.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -3116,8 +3527,31 @@ Duplex.prototype._destroy = function (err, cb) {
   this.end();
 
   pna.nextTick(cb, err);
-};"#, format: __tsr_js::Format::CommonJs, links: &[("process-nextick-args", __tsr_js::Link::File("process-nextick-args/index.js")), ("core-util-is", __tsr_js::Link::File("core-util-is/lib/util.js")), ("inherits", __tsr_js::Link::File("inherits/inherits.js")), ("./_stream_readable", __tsr_js::Link::File("readable-stream/lib/_stream_readable.js")), ("./_stream_writable", __tsr_js::Link::File("readable-stream/lib/_stream_writable.js"))] },
-    __tsr_js::File { id: "readable-stream/lib/_stream_writable.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+};"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "process-nextick-args",
+                __tsr_js::Link::File("process-nextick-args/index.js"),
+            ),
+            (
+                "core-util-is",
+                __tsr_js::Link::File("core-util-is/lib/util.js"),
+            ),
+            ("inherits", __tsr_js::Link::File("inherits/inherits.js")),
+            (
+                "./_stream_readable",
+                __tsr_js::Link::File("readable-stream/lib/_stream_readable.js"),
+            ),
+            (
+                "./_stream_writable",
+                __tsr_js::Link::File("readable-stream/lib/_stream_writable.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/_stream_writable.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -3801,15 +4235,52 @@ Writable.prototype._undestroy = destroyImpl.undestroy;
 Writable.prototype._destroy = function (err, cb) {
   this.end();
   cb(err);
-};"#, format: __tsr_js::Format::CommonJs, links: &[("process-nextick-args", __tsr_js::Link::File("process-nextick-args/index.js")), ("core-util-is", __tsr_js::Link::File("core-util-is/lib/util.js")), ("inherits", __tsr_js::Link::File("inherits/inherits.js")), ("util-deprecate", __tsr_js::Link::File("util-deprecate/node.js")), ("./internal/streams/stream", __tsr_js::Link::File("readable-stream/lib/internal/streams/stream.js")), ("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js")), ("./internal/streams/destroy", __tsr_js::Link::File("readable-stream/lib/internal/streams/destroy.js")), ("./_stream_duplex", __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js"))] },
-    __tsr_js::File { id: "util-deprecate/node.js", source: r#"
+};"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "process-nextick-args",
+                __tsr_js::Link::File("process-nextick-args/index.js"),
+            ),
+            (
+                "core-util-is",
+                __tsr_js::Link::File("core-util-is/lib/util.js"),
+            ),
+            ("inherits", __tsr_js::Link::File("inherits/inherits.js")),
+            (
+                "util-deprecate",
+                __tsr_js::Link::File("util-deprecate/node.js"),
+            ),
+            (
+                "./internal/streams/stream",
+                __tsr_js::Link::File("readable-stream/lib/internal/streams/stream.js"),
+            ),
+            ("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js")),
+            (
+                "./internal/streams/destroy",
+                __tsr_js::Link::File("readable-stream/lib/internal/streams/destroy.js"),
+            ),
+            (
+                "./_stream_duplex",
+                __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "util-deprecate/node.js",
+        source: r#"
 /**
  * For Node.js, simply re-export the core `util.deprecate` function.
  */
 
 module.exports = require('util').deprecate;
-"#, format: __tsr_js::Format::CommonJs, links: &[("util", __tsr_js::Link::Builtin("util", &[]))] },
-    __tsr_js::File { id: "string_decoder/lib/string_decoder.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("util", __tsr_js::Link::Builtin("util", &[]))],
+    },
+    __tsr_js::File {
+        id: "string_decoder/lib/string_decoder.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -4104,8 +4575,13 @@ function simpleWrite(buf) {
 
 function simpleEnd(buf) {
   return buf && buf.length ? this.write(buf) : '';
-}"#, format: __tsr_js::Format::CommonJs, links: &[("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js"))] },
-    __tsr_js::File { id: "readable-stream/lib/_stream_transform.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+}"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("safe-buffer", __tsr_js::Link::File("safe-buffer/index.js"))],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/_stream_transform.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -4318,8 +4794,23 @@ function done(stream, er, data) {
   if (stream._transformState.transforming) throw new Error('Calling transform done when still transforming');
 
   return stream.push(null);
-}"#, format: __tsr_js::Format::CommonJs, links: &[("./_stream_duplex", __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js")), ("core-util-is", __tsr_js::Link::File("core-util-is/lib/util.js")), ("inherits", __tsr_js::Link::File("inherits/inherits.js"))] },
-    __tsr_js::File { id: "readable-stream/lib/_stream_passthrough.js", source: r#"// Copyright Joyent, Inc. and other Node contributors.
+}"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./_stream_duplex",
+                __tsr_js::Link::File("readable-stream/lib/_stream_duplex.js"),
+            ),
+            (
+                "core-util-is",
+                __tsr_js::Link::File("core-util-is/lib/util.js"),
+            ),
+            ("inherits", __tsr_js::Link::File("inherits/inherits.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "readable-stream/lib/_stream_passthrough.js",
+        source: r#"// Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the
@@ -4365,8 +4856,23 @@ function PassThrough(options) {
 
 PassThrough.prototype._transform = function (chunk, encoding, cb) {
   cb(null, chunk);
-};"#, format: __tsr_js::Format::CommonJs, links: &[("./_stream_transform", __tsr_js::Link::File("readable-stream/lib/_stream_transform.js")), ("core-util-is", __tsr_js::Link::File("core-util-is/lib/util.js")), ("inherits", __tsr_js::Link::File("inherits/inherits.js"))] },
-    __tsr_js::File { id: "jszip/lib/base64.js", source: r#""use strict";
+};"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./_stream_transform",
+                __tsr_js::Link::File("readable-stream/lib/_stream_transform.js"),
+            ),
+            (
+                "core-util-is",
+                __tsr_js::Link::File("core-util-is/lib/util.js"),
+            ),
+            ("inherits", __tsr_js::Link::File("inherits/inherits.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/base64.js",
+        source: r#""use strict";
 var utils = require("./utils");
 var support = require("./support");
 // private property
@@ -4472,8 +4978,16 @@ exports.decode = function(input) {
 
     return output;
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./support", __tsr_js::Link::File("jszip/lib/support.js"))] },
-    __tsr_js::File { id: "jszip/lib/nodejsUtils.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            ("./support", __tsr_js::Link::File("jszip/lib/support.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/nodejsUtils.js",
+        source: r#""use strict";
 
 module.exports = {
     /**
@@ -4530,8 +5044,13 @@ module.exports = {
             typeof obj.resume === "function";
     }
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "jszip/lib/external.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/external.js",
+        source: r#""use strict";
 
 // load the global object first:
 // - it should be better integrated in the system (unhandledRejection in node)
@@ -4549,8 +5068,13 @@ if (typeof Promise !== "undefined") {
 module.exports = {
     Promise: ES6Promise
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("lie", __tsr_js::Link::File("lie/lib/index.js"))] },
-    __tsr_js::File { id: "lie/lib/index.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("lie", __tsr_js::Link::File("lie/lib/index.js"))],
+    },
+    __tsr_js::File {
+        id: "lie/lib/index.js",
+        source: r#"'use strict';
 var immediate = require('immediate');
 
 /* istanbul ignore next */
@@ -4848,8 +5372,13 @@ function race(iterable) {
     });
   }
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[("immediate", __tsr_js::Link::File("immediate/lib/index.js"))] },
-    __tsr_js::File { id: "immediate/lib/index.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("immediate", __tsr_js::Link::File("immediate/lib/index.js"))],
+    },
+    __tsr_js::File {
+        id: "immediate/lib/index.js",
+        source: r#"'use strict';
 var Mutation = global.MutationObserver || global.WebKitMutationObserver;
 
 var scheduleDrain;
@@ -4922,8 +5451,13 @@ function immediate(task) {
     scheduleDrain();
   }
 }
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "setimmediate/setImmediate.js", source: r#"(function (global, undefined) {
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "setimmediate/setImmediate.js",
+        source: r#"(function (global, undefined) {
     "use strict";
 
     if (global.setImmediate) {
@@ -5109,8 +5643,13 @@ function immediate(task) {
     attachTo.setImmediate = setImmediate;
     attachTo.clearImmediate = clearImmediate;
 }(typeof self === "undefined" ? typeof global === "undefined" ? this : global : self));
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "jszip/lib/stream/GenericWorker.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/stream/GenericWorker.js",
+        source: r#""use strict";
 
 /**
  * A worker that does nothing but passing chunks to the next one. This is like
@@ -5373,8 +5912,13 @@ GenericWorker.prototype = {
 };
 
 module.exports = GenericWorker;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "jszip/lib/stream/StreamHelper.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/stream/StreamHelper.js",
+        source: r#""use strict";
 
 var utils = require("../utils");
 var ConvertWorker = require("./ConvertWorker");
@@ -5588,8 +6132,30 @@ StreamHelper.prototype = {
 
 
 module.exports = StreamHelper;
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./ConvertWorker", __tsr_js::Link::File("jszip/lib/stream/ConvertWorker.js")), ("./GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js")), ("../base64", __tsr_js::Link::File("jszip/lib/base64.js")), ("../support", __tsr_js::Link::File("jszip/lib/support.js")), ("../external", __tsr_js::Link::File("jszip/lib/external.js")), ("../nodejs/NodejsStreamOutputAdapter", __tsr_js::Link::File("jszip/lib/nodejs/NodejsStreamOutputAdapter.js"))] },
-    __tsr_js::File { id: "jszip/lib/stream/ConvertWorker.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./ConvertWorker",
+                __tsr_js::Link::File("jszip/lib/stream/ConvertWorker.js"),
+            ),
+            (
+                "./GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+            ("../base64", __tsr_js::Link::File("jszip/lib/base64.js")),
+            ("../support", __tsr_js::Link::File("jszip/lib/support.js")),
+            ("../external", __tsr_js::Link::File("jszip/lib/external.js")),
+            (
+                "../nodejs/NodejsStreamOutputAdapter",
+                __tsr_js::Link::File("jszip/lib/nodejs/NodejsStreamOutputAdapter.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/stream/ConvertWorker.js",
+        source: r#""use strict";
 
 var GenericWorker = require("./GenericWorker");
 var utils = require("../utils");
@@ -5615,8 +6181,19 @@ ConvertWorker.prototype.processChunk = function (chunk) {
     });
 };
 module.exports = ConvertWorker;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/nodejs/NodejsStreamOutputAdapter.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/nodejs/NodejsStreamOutputAdapter.js",
+        source: r#""use strict";
 
 var Readable = require("readable-stream").Readable;
 
@@ -5658,8 +6235,19 @@ NodejsStreamOutputAdapter.prototype._read = function() {
 };
 
 module.exports = NodejsStreamOutputAdapter;
-"#, format: __tsr_js::Format::CommonJs, links: &[("readable-stream", __tsr_js::Link::File("readable-stream/readable.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/defaults.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "readable-stream",
+                __tsr_js::Link::File("readable-stream/readable.js"),
+            ),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/defaults.js",
+        source: r#""use strict";
 exports.base64 = false;
 exports.binary = false;
 exports.dir = false;
@@ -5670,8 +6258,13 @@ exports.compressionOptions = null;
 exports.comment = null;
 exports.unixPermissions = null;
 exports.dosPermissions = null;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "jszip/lib/compressedObject.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/compressedObject.js",
+        source: r#""use strict";
 
 var external = require("./external");
 var DataWorker = require("./stream/DataWorker");
@@ -5745,8 +6338,27 @@ CompressedObject.createWorkerFrom = function (uncompressedWorker, compression, c
 };
 
 module.exports = CompressedObject;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./external", __tsr_js::Link::File("jszip/lib/external.js")), ("./stream/DataWorker", __tsr_js::Link::File("jszip/lib/stream/DataWorker.js")), ("./stream/Crc32Probe", __tsr_js::Link::File("jszip/lib/stream/Crc32Probe.js")), ("./stream/DataLengthProbe", __tsr_js::Link::File("jszip/lib/stream/DataLengthProbe.js"))] },
-    __tsr_js::File { id: "jszip/lib/stream/DataWorker.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./external", __tsr_js::Link::File("jszip/lib/external.js")),
+            (
+                "./stream/DataWorker",
+                __tsr_js::Link::File("jszip/lib/stream/DataWorker.js"),
+            ),
+            (
+                "./stream/Crc32Probe",
+                __tsr_js::Link::File("jszip/lib/stream/Crc32Probe.js"),
+            ),
+            (
+                "./stream/DataLengthProbe",
+                __tsr_js::Link::File("jszip/lib/stream/DataLengthProbe.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/stream/DataWorker.js",
+        source: r#""use strict";
 
 var utils = require("../utils");
 var GenericWorker = require("./GenericWorker");
@@ -5862,8 +6474,19 @@ DataWorker.prototype._tick = function() {
 };
 
 module.exports = DataWorker;
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"))] },
-    __tsr_js::File { id: "jszip/lib/stream/Crc32Probe.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/stream/Crc32Probe.js",
+        source: r#""use strict";
 
 var GenericWorker = require("./GenericWorker");
 var crc32 = require("../crc32");
@@ -5887,8 +6510,20 @@ Crc32Probe.prototype.processChunk = function (chunk) {
     this.push(chunk);
 };
 module.exports = Crc32Probe;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js")), ("../crc32", __tsr_js::Link::File("jszip/lib/crc32.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/crc32.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+            ("../crc32", __tsr_js::Link::File("jszip/lib/crc32.js")),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/crc32.js",
+        source: r#""use strict";
 
 var utils = require("./utils");
 
@@ -5965,8 +6600,13 @@ module.exports = function crc32wrapper(input, crc) {
         return crc32str(crc|0, input, input.length, 0);
     }
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("./utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/stream/DataLengthProbe.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("./utils", __tsr_js::Link::File("jszip/lib/utils.js"))],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/stream/DataLengthProbe.js",
+        source: r#""use strict";
 
 var utils = require("../utils");
 var GenericWorker = require("./GenericWorker");
@@ -5995,8 +6635,19 @@ DataLengthProbe.prototype.processChunk = function (chunk) {
 };
 module.exports = DataLengthProbe;
 
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"))] },
-    __tsr_js::File { id: "jszip/lib/zipObject.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/zipObject.js",
+        source: r#""use strict";
 
 var StreamHelper = require("./stream/StreamHelper");
 var DataWorker = require("./stream/DataWorker");
@@ -6129,8 +6780,31 @@ for(var i = 0; i < removedMethods.length; i++) {
     ZipObject.prototype[removedMethods[i]] = removedFn;
 }
 module.exports = ZipObject;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./stream/StreamHelper", __tsr_js::Link::File("jszip/lib/stream/StreamHelper.js")), ("./stream/DataWorker", __tsr_js::Link::File("jszip/lib/stream/DataWorker.js")), ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")), ("./compressedObject", __tsr_js::Link::File("jszip/lib/compressedObject.js")), ("./stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"))] },
-    __tsr_js::File { id: "jszip/lib/generate/index.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./stream/StreamHelper",
+                __tsr_js::Link::File("jszip/lib/stream/StreamHelper.js"),
+            ),
+            (
+                "./stream/DataWorker",
+                __tsr_js::Link::File("jszip/lib/stream/DataWorker.js"),
+            ),
+            ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")),
+            (
+                "./compressedObject",
+                __tsr_js::Link::File("jszip/lib/compressedObject.js"),
+            ),
+            (
+                "./stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/generate/index.js",
+        source: r#""use strict";
 
 var compressions = require("../compressions");
 var ZipFileWorker = require("./ZipFileWorker");
@@ -6187,8 +6861,22 @@ exports.generateWorker = function (zip, options, comment) {
 
     return zipFileWorker;
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("../compressions", __tsr_js::Link::File("jszip/lib/compressions.js")), ("./ZipFileWorker", __tsr_js::Link::File("jszip/lib/generate/ZipFileWorker.js"))] },
-    __tsr_js::File { id: "jszip/lib/compressions.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "../compressions",
+                __tsr_js::Link::File("jszip/lib/compressions.js"),
+            ),
+            (
+                "./ZipFileWorker",
+                __tsr_js::Link::File("jszip/lib/generate/ZipFileWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/compressions.js",
+        source: r#""use strict";
 
 var GenericWorker = require("./stream/GenericWorker");
 
@@ -6202,8 +6890,19 @@ exports.STORE = {
     }
 };
 exports.DEFLATE = require("./flate");
-"#, format: __tsr_js::Format::CommonJs, links: &[("./stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js")), ("./flate", __tsr_js::Link::File("jszip/lib/flate.js"))] },
-    __tsr_js::File { id: "jszip/lib/flate.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+            ("./flate", __tsr_js::Link::File("jszip/lib/flate.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/flate.js",
+        source: r#""use strict";
 var USE_TYPEDARRAY = (typeof Uint8Array !== "undefined") && (typeof Uint16Array !== "undefined") && (typeof Uint32Array !== "undefined");
 
 var pako = require("pako");
@@ -6288,8 +6987,20 @@ exports.compressWorker = function (compressionOptions) {
 exports.uncompressWorker = function () {
     return new FlateWorker("Inflate", {});
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("pako", __tsr_js::Link::File("pako/index.js")), ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"))] },
-    __tsr_js::File { id: "pako/index.js", source: r#"// Top level file is just a mixin of submodules & constants
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("pako", __tsr_js::Link::File("pako/index.js")),
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "pako/index.js",
+        source: r#"// Top level file is just a mixin of submodules & constants
 'use strict';
 
 var assign    = require('./lib/utils/common').assign;
@@ -6303,8 +7014,24 @@ var pako = {};
 assign(pako, deflate, inflate, constants);
 
 module.exports = pako;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./lib/utils/common", __tsr_js::Link::File("pako/lib/utils/common.js")), ("./lib/deflate", __tsr_js::Link::File("pako/lib/deflate.js")), ("./lib/inflate", __tsr_js::Link::File("pako/lib/inflate.js")), ("./lib/zlib/constants", __tsr_js::Link::File("pako/lib/zlib/constants.js"))] },
-    __tsr_js::File { id: "pako/lib/utils/common.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./lib/utils/common",
+                __tsr_js::Link::File("pako/lib/utils/common.js"),
+            ),
+            ("./lib/deflate", __tsr_js::Link::File("pako/lib/deflate.js")),
+            ("./lib/inflate", __tsr_js::Link::File("pako/lib/inflate.js")),
+            (
+                "./lib/zlib/constants",
+                __tsr_js::Link::File("pako/lib/zlib/constants.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "pako/lib/utils/common.js",
+        source: r#"'use strict';
 
 
 var TYPED_OK =  (typeof Uint8Array !== 'undefined') &&
@@ -6409,8 +7136,13 @@ exports.setTyped = function (on) {
 };
 
 exports.setTyped(TYPED_OK);
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/deflate.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/deflate.js",
+        source: r#"'use strict';
 
 
 var zlib_deflate = require('./zlib/deflate');
@@ -6810,8 +7542,34 @@ exports.Deflate = Deflate;
 exports.deflate = deflate;
 exports.deflateRaw = deflateRaw;
 exports.gzip = gzip;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./zlib/deflate", __tsr_js::Link::File("pako/lib/zlib/deflate.js")), ("./utils/common", __tsr_js::Link::File("pako/lib/utils/common.js")), ("./utils/strings", __tsr_js::Link::File("pako/lib/utils/strings.js")), ("./zlib/messages", __tsr_js::Link::File("pako/lib/zlib/messages.js")), ("./zlib/zstream", __tsr_js::Link::File("pako/lib/zlib/zstream.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/deflate.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./zlib/deflate",
+                __tsr_js::Link::File("pako/lib/zlib/deflate.js"),
+            ),
+            (
+                "./utils/common",
+                __tsr_js::Link::File("pako/lib/utils/common.js"),
+            ),
+            (
+                "./utils/strings",
+                __tsr_js::Link::File("pako/lib/utils/strings.js"),
+            ),
+            (
+                "./zlib/messages",
+                __tsr_js::Link::File("pako/lib/zlib/messages.js"),
+            ),
+            (
+                "./zlib/zstream",
+                __tsr_js::Link::File("pako/lib/zlib/zstream.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/deflate.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -8685,8 +9443,28 @@ exports.deflatePending = deflatePending;
 exports.deflatePrime = deflatePrime;
 exports.deflateTune = deflateTune;
 */
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils/common", __tsr_js::Link::File("pako/lib/utils/common.js")), ("./trees", __tsr_js::Link::File("pako/lib/zlib/trees.js")), ("./adler32", __tsr_js::Link::File("pako/lib/zlib/adler32.js")), ("./crc32", __tsr_js::Link::File("pako/lib/zlib/crc32.js")), ("./messages", __tsr_js::Link::File("pako/lib/zlib/messages.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/trees.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "../utils/common",
+                __tsr_js::Link::File("pako/lib/utils/common.js"),
+            ),
+            ("./trees", __tsr_js::Link::File("pako/lib/zlib/trees.js")),
+            (
+                "./adler32",
+                __tsr_js::Link::File("pako/lib/zlib/adler32.js"),
+            ),
+            ("./crc32", __tsr_js::Link::File("pako/lib/zlib/crc32.js")),
+            (
+                "./messages",
+                __tsr_js::Link::File("pako/lib/zlib/messages.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/trees.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -9908,8 +10686,16 @@ exports._tr_stored_block = _tr_stored_block;
 exports._tr_flush_block  = _tr_flush_block;
 exports._tr_tally = _tr_tally;
 exports._tr_align = _tr_align;
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils/common", __tsr_js::Link::File("pako/lib/utils/common.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/adler32.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[(
+            "../utils/common",
+            __tsr_js::Link::File("pako/lib/utils/common.js"),
+        )],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/adler32.js",
+        source: r#"'use strict';
 
 // Note: adler32 takes 12% for level 0 and 2% for level 6.
 // It isn't worth it to make additional optimizations as in original.
@@ -9960,8 +10746,13 @@ function adler32(adler, buf, len, pos) {
 
 
 module.exports = adler32;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/zlib/crc32.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/crc32.js",
+        source: r#"'use strict';
 
 // Note: we can't get significant speed boost here.
 // So write code to minimize size - no pregenerated tables
@@ -10020,8 +10811,13 @@ function crc32(crc, buf, len, pos) {
 
 
 module.exports = crc32;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/zlib/messages.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/messages.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -10053,8 +10849,13 @@ module.exports = {
   '-5':   'buffer error',        /* Z_BUF_ERROR     (-5) */
   '-6':   'incompatible version' /* Z_VERSION_ERROR (-6) */
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/utils/strings.js", source: r#"// String encode/decode helpers
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/utils/strings.js",
+        source: r#"// String encode/decode helpers
 'use strict';
 
 
@@ -10241,8 +11042,13 @@ exports.utf8border = function (buf, max) {
 
   return (pos + _utf8len[buf[pos]] > max) ? pos : max;
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("./common", __tsr_js::Link::File("pako/lib/utils/common.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/zstream.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("./common", __tsr_js::Link::File("pako/lib/utils/common.js"))],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/zstream.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -10289,8 +11095,13 @@ function ZStream() {
 }
 
 module.exports = ZStream;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/inflate.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/inflate.js",
+        source: r#"'use strict';
 
 
 var zlib_inflate = require('./zlib/inflate');
@@ -10713,8 +11524,42 @@ exports.Inflate = Inflate;
 exports.inflate = inflate;
 exports.inflateRaw = inflateRaw;
 exports.ungzip  = inflate;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./zlib/inflate", __tsr_js::Link::File("pako/lib/zlib/inflate.js")), ("./utils/common", __tsr_js::Link::File("pako/lib/utils/common.js")), ("./utils/strings", __tsr_js::Link::File("pako/lib/utils/strings.js")), ("./zlib/constants", __tsr_js::Link::File("pako/lib/zlib/constants.js")), ("./zlib/messages", __tsr_js::Link::File("pako/lib/zlib/messages.js")), ("./zlib/zstream", __tsr_js::Link::File("pako/lib/zlib/zstream.js")), ("./zlib/gzheader", __tsr_js::Link::File("pako/lib/zlib/gzheader.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/inflate.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./zlib/inflate",
+                __tsr_js::Link::File("pako/lib/zlib/inflate.js"),
+            ),
+            (
+                "./utils/common",
+                __tsr_js::Link::File("pako/lib/utils/common.js"),
+            ),
+            (
+                "./utils/strings",
+                __tsr_js::Link::File("pako/lib/utils/strings.js"),
+            ),
+            (
+                "./zlib/constants",
+                __tsr_js::Link::File("pako/lib/zlib/constants.js"),
+            ),
+            (
+                "./zlib/messages",
+                __tsr_js::Link::File("pako/lib/zlib/messages.js"),
+            ),
+            (
+                "./zlib/zstream",
+                __tsr_js::Link::File("pako/lib/zlib/zstream.js"),
+            ),
+            (
+                "./zlib/gzheader",
+                __tsr_js::Link::File("pako/lib/zlib/gzheader.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/inflate.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -12270,8 +13115,31 @@ exports.inflateSync = inflateSync;
 exports.inflateSyncPoint = inflateSyncPoint;
 exports.inflateUndermine = inflateUndermine;
 */
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils/common", __tsr_js::Link::File("pako/lib/utils/common.js")), ("./adler32", __tsr_js::Link::File("pako/lib/zlib/adler32.js")), ("./crc32", __tsr_js::Link::File("pako/lib/zlib/crc32.js")), ("./inffast", __tsr_js::Link::File("pako/lib/zlib/inffast.js")), ("./inftrees", __tsr_js::Link::File("pako/lib/zlib/inftrees.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/inffast.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "../utils/common",
+                __tsr_js::Link::File("pako/lib/utils/common.js"),
+            ),
+            (
+                "./adler32",
+                __tsr_js::Link::File("pako/lib/zlib/adler32.js"),
+            ),
+            ("./crc32", __tsr_js::Link::File("pako/lib/zlib/crc32.js")),
+            (
+                "./inffast",
+                __tsr_js::Link::File("pako/lib/zlib/inffast.js"),
+            ),
+            (
+                "./inftrees",
+                __tsr_js::Link::File("pako/lib/zlib/inftrees.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/inffast.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -12616,8 +13484,13 @@ module.exports = function inflate_fast(strm, start) {
   state.bits = bits;
   return;
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/zlib/inftrees.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/inftrees.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -12960,8 +13833,16 @@ module.exports = function inflate_table(type, lens, lens_index, codes, table, ta
   opts.bits = root;
   return 0;
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils/common", __tsr_js::Link::File("pako/lib/utils/common.js"))] },
-    __tsr_js::File { id: "pako/lib/zlib/constants.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[(
+            "../utils/common",
+            __tsr_js::Link::File("pako/lib/utils/common.js"),
+        )],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/constants.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -13029,8 +13910,13 @@ module.exports = {
   Z_DEFLATED:               8
   //Z_NULL:                 null // Use -1 or null inline, depending on var type
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "pako/lib/zlib/gzheader.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "pako/lib/zlib/gzheader.js",
+        source: r#"'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
 // (C) 2014-2017 Vitaly Puzrin and Andrey Tupitsin
@@ -13088,8 +13974,13 @@ function GZheader() {
 }
 
 module.exports = GZheader;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "jszip/lib/generate/ZipFileWorker.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/generate/ZipFileWorker.js",
+        source: r#""use strict";
 
 var utils = require("../utils");
 var GenericWorker = require("../stream/GenericWorker");
@@ -13628,16 +14519,38 @@ ZipFileWorker.prototype.lock = function () {
 };
 
 module.exports = ZipFileWorker;
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("../stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js")), ("../utf8", __tsr_js::Link::File("jszip/lib/utf8.js")), ("../crc32", __tsr_js::Link::File("jszip/lib/crc32.js")), ("../signature", __tsr_js::Link::File("jszip/lib/signature.js"))] },
-    __tsr_js::File { id: "jszip/lib/signature.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "../stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+            ("../utf8", __tsr_js::Link::File("jszip/lib/utf8.js")),
+            ("../crc32", __tsr_js::Link::File("jszip/lib/crc32.js")),
+            (
+                "../signature",
+                __tsr_js::Link::File("jszip/lib/signature.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/signature.js",
+        source: r#""use strict";
 exports.LOCAL_FILE_HEADER = "PK\x03\x04";
 exports.CENTRAL_FILE_HEADER = "PK\x01\x02";
 exports.CENTRAL_DIRECTORY_END = "PK\x05\x06";
 exports.ZIP64_CENTRAL_DIRECTORY_LOCATOR = "PK\x06\x07";
 exports.ZIP64_CENTRAL_DIRECTORY_END = "PK\x06\x06";
 exports.DATA_DESCRIPTOR = "PK\x07\x08";
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "jszip/lib/nodejs/NodejsStreamInputAdapter.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/nodejs/NodejsStreamInputAdapter.js",
+        source: r#""use strict";
 
 var utils = require("../utils");
 var GenericWorker = require("../stream/GenericWorker");
@@ -13711,8 +14624,19 @@ NodejsStreamInputAdapter.prototype.resume = function () {
 };
 
 module.exports = NodejsStreamInputAdapter;
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("../stream/GenericWorker", __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"))] },
-    __tsr_js::File { id: "jszip/lib/load.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "../stream/GenericWorker",
+                __tsr_js::Link::File("jszip/lib/stream/GenericWorker.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/load.js",
+        source: r#""use strict";
 var utils = require("./utils");
 var external = require("./external");
 var utf8 = require("./utf8");
@@ -13800,8 +14724,29 @@ module.exports = function (data, options) {
             return zip;
         });
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./external", __tsr_js::Link::File("jszip/lib/external.js")), ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")), ("./zipEntries", __tsr_js::Link::File("jszip/lib/zipEntries.js")), ("./stream/Crc32Probe", __tsr_js::Link::File("jszip/lib/stream/Crc32Probe.js")), ("./nodejsUtils", __tsr_js::Link::File("jszip/lib/nodejsUtils.js"))] },
-    __tsr_js::File { id: "jszip/lib/zipEntries.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            ("./external", __tsr_js::Link::File("jszip/lib/external.js")),
+            ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")),
+            (
+                "./zipEntries",
+                __tsr_js::Link::File("jszip/lib/zipEntries.js"),
+            ),
+            (
+                "./stream/Crc32Probe",
+                __tsr_js::Link::File("jszip/lib/stream/Crc32Probe.js"),
+            ),
+            (
+                "./nodejsUtils",
+                __tsr_js::Link::File("jszip/lib/nodejsUtils.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/zipEntries.js",
+        source: r#""use strict";
 var readerFor = require("./reader/readerFor");
 var utils = require("./utils");
 var sig = require("./signature");
@@ -14062,8 +15007,25 @@ ZipEntries.prototype = {
 };
 // }}} end of ZipEntries
 module.exports = ZipEntries;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./reader/readerFor", __tsr_js::Link::File("jszip/lib/reader/readerFor.js")), ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./signature", __tsr_js::Link::File("jszip/lib/signature.js")), ("./zipEntry", __tsr_js::Link::File("jszip/lib/zipEntry.js")), ("./support", __tsr_js::Link::File("jszip/lib/support.js"))] },
-    __tsr_js::File { id: "jszip/lib/reader/readerFor.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./reader/readerFor",
+                __tsr_js::Link::File("jszip/lib/reader/readerFor.js"),
+            ),
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./signature",
+                __tsr_js::Link::File("jszip/lib/signature.js"),
+            ),
+            ("./zipEntry", __tsr_js::Link::File("jszip/lib/zipEntry.js")),
+            ("./support", __tsr_js::Link::File("jszip/lib/support.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/reader/readerFor.js",
+        source: r#""use strict";
 
 var utils = require("../utils");
 var support = require("../support");
@@ -14091,8 +15053,32 @@ module.exports = function (data) {
     }
     return new ArrayReader(utils.transformTo("array", data));
 };
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("../support", __tsr_js::Link::File("jszip/lib/support.js")), ("./ArrayReader", __tsr_js::Link::File("jszip/lib/reader/ArrayReader.js")), ("./StringReader", __tsr_js::Link::File("jszip/lib/reader/StringReader.js")), ("./NodeBufferReader", __tsr_js::Link::File("jszip/lib/reader/NodeBufferReader.js")), ("./Uint8ArrayReader", __tsr_js::Link::File("jszip/lib/reader/Uint8ArrayReader.js"))] },
-    __tsr_js::File { id: "jszip/lib/reader/ArrayReader.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            ("../support", __tsr_js::Link::File("jszip/lib/support.js")),
+            (
+                "./ArrayReader",
+                __tsr_js::Link::File("jszip/lib/reader/ArrayReader.js"),
+            ),
+            (
+                "./StringReader",
+                __tsr_js::Link::File("jszip/lib/reader/StringReader.js"),
+            ),
+            (
+                "./NodeBufferReader",
+                __tsr_js::Link::File("jszip/lib/reader/NodeBufferReader.js"),
+            ),
+            (
+                "./Uint8ArrayReader",
+                __tsr_js::Link::File("jszip/lib/reader/Uint8ArrayReader.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/reader/ArrayReader.js",
+        source: r#""use strict";
 var DataReader = require("./DataReader");
 var utils = require("../utils");
 
@@ -14149,8 +15135,19 @@ ArrayReader.prototype.readData = function(size) {
     return result;
 };
 module.exports = ArrayReader;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./DataReader", __tsr_js::Link::File("jszip/lib/reader/DataReader.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/reader/DataReader.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./DataReader",
+                __tsr_js::Link::File("jszip/lib/reader/DataReader.js"),
+            ),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/reader/DataReader.js",
+        source: r#""use strict";
 var utils = require("../utils");
 
 function DataReader(data) {
@@ -14266,8 +15263,13 @@ DataReader.prototype = {
     }
 };
 module.exports = DataReader;
-"#, format: __tsr_js::Format::CommonJs, links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/reader/StringReader.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/reader/StringReader.js",
+        source: r#""use strict";
 var DataReader = require("./DataReader");
 var utils = require("../utils");
 
@@ -14305,8 +15307,19 @@ StringReader.prototype.readData = function(size) {
     return result;
 };
 module.exports = StringReader;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./DataReader", __tsr_js::Link::File("jszip/lib/reader/DataReader.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/reader/NodeBufferReader.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./DataReader",
+                __tsr_js::Link::File("jszip/lib/reader/DataReader.js"),
+            ),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/reader/NodeBufferReader.js",
+        source: r#""use strict";
 var Uint8ArrayReader = require("./Uint8ArrayReader");
 var utils = require("../utils");
 
@@ -14325,8 +15338,19 @@ NodeBufferReader.prototype.readData = function(size) {
     return result;
 };
 module.exports = NodeBufferReader;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./Uint8ArrayReader", __tsr_js::Link::File("jszip/lib/reader/Uint8ArrayReader.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/reader/Uint8ArrayReader.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./Uint8ArrayReader",
+                __tsr_js::Link::File("jszip/lib/reader/Uint8ArrayReader.js"),
+            ),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/reader/Uint8ArrayReader.js",
+        source: r#""use strict";
 var ArrayReader = require("./ArrayReader");
 var utils = require("../utils");
 
@@ -14348,8 +15372,19 @@ Uint8ArrayReader.prototype.readData = function(size) {
     return result;
 };
 module.exports = Uint8ArrayReader;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./ArrayReader", __tsr_js::Link::File("jszip/lib/reader/ArrayReader.js")), ("../utils", __tsr_js::Link::File("jszip/lib/utils.js"))] },
-    __tsr_js::File { id: "jszip/lib/zipEntry.js", source: r#""use strict";
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./ArrayReader",
+                __tsr_js::Link::File("jszip/lib/reader/ArrayReader.js"),
+            ),
+            ("../utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "jszip/lib/zipEntry.js",
+        source: r#""use strict";
 var readerFor = require("./reader/readerFor");
 var utils = require("./utils");
 var CompressedObject = require("./compressedObject");
@@ -14642,8 +15677,30 @@ ZipEntry.prototype = {
     }
 };
 module.exports = ZipEntry;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./reader/readerFor", __tsr_js::Link::File("jszip/lib/reader/readerFor.js")), ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")), ("./compressedObject", __tsr_js::Link::File("jszip/lib/compressedObject.js")), ("./crc32", __tsr_js::Link::File("jszip/lib/crc32.js")), ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")), ("./compressions", __tsr_js::Link::File("jszip/lib/compressions.js")), ("./support", __tsr_js::Link::File("jszip/lib/support.js"))] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/index.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./reader/readerFor",
+                __tsr_js::Link::File("jszip/lib/reader/readerFor.js"),
+            ),
+            ("./utils", __tsr_js::Link::File("jszip/lib/utils.js")),
+            (
+                "./compressedObject",
+                __tsr_js::Link::File("jszip/lib/compressedObject.js"),
+            ),
+            ("./crc32", __tsr_js::Link::File("jszip/lib/crc32.js")),
+            ("./utf8", __tsr_js::Link::File("jszip/lib/utf8.js")),
+            (
+                "./compressions",
+                __tsr_js::Link::File("jszip/lib/compressions.js"),
+            ),
+            ("./support", __tsr_js::Link::File("jszip/lib/support.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/index.js",
+        source: r#"'use strict';
 var conventions = require('./conventions');
 exports.assign = conventions.assign;
 exports.hasDefaultHTMLNamespace = conventions.hasDefaultHTMLNamespace;
@@ -14684,8 +15741,27 @@ exports.DOMParser = domParser.DOMParser;
 exports.normalizeLineEndings = domParser.normalizeLineEndings;
 exports.onErrorStopParsing = domParser.onErrorStopParsing;
 exports.onWarningStopParsing = domParser.onWarningStopParsing;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./conventions", __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js")), ("./errors", __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js")), ("./dom", __tsr_js::Link::File("@xmldom/xmldom/lib/dom.js")), ("./dom-parser", __tsr_js::Link::File("@xmldom/xmldom/lib/dom-parser.js"))] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/conventions.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./conventions",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"),
+            ),
+            (
+                "./errors",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js"),
+            ),
+            ("./dom", __tsr_js::Link::File("@xmldom/xmldom/lib/dom.js")),
+            (
+                "./dom-parser",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/dom-parser.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/conventions.js",
+        source: r#"'use strict';
 
 /**
  * Ponyfill for `Array.prototype.find` which is only available in ES6 runtimes.
@@ -15114,8 +16190,13 @@ exports.isHTMLVoidElement = isHTMLVoidElement;
 exports.isValidMimeType = isValidMimeType;
 exports.MIME_TYPE = MIME_TYPE;
 exports.NAMESPACE = NAMESPACE;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/errors.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/errors.js",
+        source: r#"'use strict';
 
 var conventions = require('./conventions');
 
@@ -15320,8 +16401,16 @@ exports.DOMException = DOMException;
 exports.DOMExceptionName = DOMExceptionName;
 exports.ExceptionCode = ExceptionCode;
 exports.ParseError = ParseError;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./conventions", __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"))] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/dom.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[(
+            "./conventions",
+            __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"),
+        )],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/dom.js",
+        source: r#"'use strict';
 
 var conventions = require('./conventions');
 var find = conventions.find;
@@ -19080,8 +20169,26 @@ exports.Text = Text;
 exports.ProcessingInstruction = ProcessingInstruction;
 exports.walkDOM = walkDOM;
 exports.XMLSerializer = XMLSerializer;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./conventions", __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js")), ("./errors", __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js")), ("./grammar", __tsr_js::Link::File("@xmldom/xmldom/lib/grammar.js"))] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/grammar.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./conventions",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"),
+            ),
+            (
+                "./errors",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js"),
+            ),
+            (
+                "./grammar",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/grammar.js"),
+            ),
+        ],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/grammar.js",
+        source: r#"'use strict';
 
 /**
  * Detects relevant unicode support for regular expressions in the runtime.
@@ -19640,8 +20747,13 @@ exports.InvalidChar = InvalidChar;
 exports.UNICODE_REPLACEMENT_CHARACTER = UNICODE_REPLACEMENT_CHARACTER;
 exports.UNICODE_SUPPORT = UNICODE_SUPPORT;
 exports.XMLDecl = XMLDecl;
-"#, format: __tsr_js::Format::CommonJs, links: &[] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/dom-parser.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/dom-parser.js",
+        source: r#"'use strict';
 
 var conventions = require('./conventions');
 var dom = require('./dom');
@@ -20232,8 +21344,28 @@ exports.DOMParser = DOMParser;
 exports.normalizeLineEndings = normalizeLineEndings;
 exports.onErrorStopParsing = onErrorStopParsing;
 exports.onWarningStopParsing = onWarningStopParsing;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./conventions", __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js")), ("./dom", __tsr_js::Link::File("@xmldom/xmldom/lib/dom.js")), ("./errors", __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js")), ("./entities", __tsr_js::Link::File("@xmldom/xmldom/lib/entities.js")), ("./sax", __tsr_js::Link::File("@xmldom/xmldom/lib/sax.js"))] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/entities.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./conventions",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"),
+            ),
+            ("./dom", __tsr_js::Link::File("@xmldom/xmldom/lib/dom.js")),
+            (
+                "./errors",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js"),
+            ),
+            (
+                "./entities",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/entities.js"),
+            ),
+            ("./sax", __tsr_js::Link::File("@xmldom/xmldom/lib/sax.js")),
+        ],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/entities.js",
+        source: r#"'use strict';
 
 var freeze = require('./conventions').freeze;
 
@@ -22404,8 +23536,16 @@ exports.HTML_ENTITIES = freeze({
  * @see {@link HTML_ENTITIES}
  */
 exports.entityMap = exports.HTML_ENTITIES;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./conventions", __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"))] },
-    __tsr_js::File { id: "@xmldom/xmldom/lib/sax.js", source: r#"'use strict';
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[(
+            "./conventions",
+            __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"),
+        )],
+    },
+    __tsr_js::File {
+        id: "@xmldom/xmldom/lib/sax.js",
+        source: r#"'use strict';
 
 var conventions = require('./conventions');
 var g = require('./grammar');
@@ -23388,14 +24528,36 @@ ElementAttributes.prototype = {
 exports.XMLReader = XMLReader;
 exports.parseUtils = parseUtils;
 exports.parseDoctypeCommentOrCData = parseDoctypeCommentOrCData;
-"#, format: __tsr_js::Format::CommonJs, links: &[("./conventions", __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js")), ("./grammar", __tsr_js::Link::File("@xmldom/xmldom/lib/grammar.js")), ("./errors", __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js"))] },
+"#,
+        format: __tsr_js::Format::CommonJs,
+        links: &[
+            (
+                "./conventions",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/conventions.js"),
+            ),
+            (
+                "./grammar",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/grammar.js"),
+            ),
+            (
+                "./errors",
+                __tsr_js::Link::File("@xmldom/xmldom/lib/errors.js"),
+            ),
+        ],
+    },
 ];
 
 static __TSR_JS_BUNDLE: __tsr_js::Bundle = __tsr_js::Bundle {
     files: __TSR_JS_FILES,
     entries: &[
-        __tsr_js::Entry { specifier: "jszip", file: "jszip/lib/index.js" },
-        __tsr_js::Entry { specifier: "@xmldom/xmldom", file: "@xmldom/xmldom/lib/index.js" },
+        __tsr_js::Entry {
+            specifier: "jszip",
+            file: "jszip/lib/index.js",
+        },
+        __tsr_js::Entry {
+            specifier: "@xmldom/xmldom",
+            file: "@xmldom/xmldom/lib/index.js",
+        },
     ],
 };
 
@@ -23406,7 +24568,10 @@ fn __tsr_js_to_0(value: &[u16]) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_0(value: __tsr_js::Value) -> Result<Vec<u16>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::String(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::String(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_1: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "LiveNodeList<Element>");
@@ -23416,7 +24581,10 @@ fn __tsr_js_to_1(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_1(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_2: __tsr_js::Ty = __tsr_js::Ty::Number;
@@ -23426,7 +24594,10 @@ fn __tsr_js_to_2(value: &f64) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_2(value: __tsr_js::Value) -> Result<f64, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Number(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Number(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_3: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "Element");
@@ -23436,27 +24607,42 @@ fn __tsr_js_to_3(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_3(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_4: __tsr_js::Ty = __tsr_js::Ty::Optional(&__TSR_JS_TY_3, true);
 
 fn __tsr_js_to_4(value: &Option<__tsr_js::Object>) -> __tsr_js::Value {
-    match value { Some(value) => __tsr_js_to_3(value), None => __tsr_js::Value::Null }
+    match value {
+        Some(value) => __tsr_js_to_3(value),
+        None => __tsr_js::Value::Null,
+    }
 }
 
 fn __tsr_js_from_4(value: __tsr_js::Value) -> Result<Option<__tsr_js::Object>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Undefined | __tsr_js::Value::Null | __tsr_js::Value::Absent => Ok(None), value => __tsr_js_from_3(value).map(Some) }
+    match value {
+        __tsr_js::Value::Undefined | __tsr_js::Value::Null | __tsr_js::Value::Absent => Ok(None),
+        value => __tsr_js_from_3(value).map(Some),
+    }
 }
 
 static __TSR_JS_TY_5: __tsr_js::Ty = __tsr_js::Ty::Optional(&__TSR_JS_TY_0, true);
 
 fn __tsr_js_to_5(value: &Option<Vec<u16>>) -> __tsr_js::Value {
-    match value { Some(value) => __tsr_js_to_0(value), None => __tsr_js::Value::Null }
+    match value {
+        Some(value) => __tsr_js_to_0(value),
+        None => __tsr_js::Value::Null,
+    }
 }
 
 fn __tsr_js_from_5(value: __tsr_js::Value) -> Result<Option<Vec<u16>>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Undefined | __tsr_js::Value::Null | __tsr_js::Value::Absent => Ok(None), value => __tsr_js_from_0(value).map(Some) }
+    match value {
+        __tsr_js::Value::Undefined | __tsr_js::Value::Null | __tsr_js::Value::Absent => Ok(None),
+        value => __tsr_js_from_0(value).map(Some),
+    }
 }
 
 static __TSR_JS_TY_6: __tsr_js::Ty = __tsr_js::Ty::Typed(__tsr_js::Typed::U8);
@@ -23466,7 +24652,10 @@ fn __tsr_js_to_6(value: &[u8]) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_6(value: __tsr_js::Value) -> Result<Vec<u8>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Bytes(bytes) => Ok(bytes), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Bytes(bytes) => Ok(bytes),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_7: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "JSZip");
@@ -23476,19 +24665,45 @@ fn __tsr_js_to_7(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_7(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_8: __tsr_js::Ty = __tsr_js::Ty::Promise(&__TSR_JS_TY_7, false);
 
 fn __tsr_js_to_8(value: &Promise<__tsr_js::Object>) -> __tsr_js::Value {
     let id = __tsr_js::promise_id();
-    value.observe(move |outcome| __tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_7(&value) })));
+    value.observe(move |outcome| {
+        __tsr_js::resolve(
+            id,
+            outcome.map(|value| {
+                let _ = &value;
+                __tsr_js_to_7(&value)
+            }),
+        )
+    });
     __tsr_js::Value::Promise(id)
 }
 
 fn __tsr_js_from_8(value: __tsr_js::Value) -> Result<Promise<__tsr_js::Object>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Promise(id) => { let (promise, resolver) = Promise::with_resolvers(); __tsr_js::on_settle(id, Box::new(move |outcome| resolver.settle_inline(match outcome { Ok(value) => __tsr_js_from_7(value), Err(thrown) => Err(thrown) }))); Ok(promise) } _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Promise(id) => {
+            let (promise, resolver) = Promise::with_resolvers();
+            __tsr_js::on_settle(
+                id,
+                Box::new(move |outcome| {
+                    resolver.settle_inline(match outcome {
+                        Ok(value) => __tsr_js_from_7(value),
+                        Err(thrown) => Err(thrown),
+                    })
+                }),
+            );
+            Ok(promise)
+        }
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_9: __tsr_js::Ty = __tsr_js::Ty::Boolean;
@@ -23498,7 +24713,10 @@ fn __tsr_js_to_9(value: &bool) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_9(value: __tsr_js::Value) -> Result<bool, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Bool(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Bool(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_10: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "JSZipObject");
@@ -23508,14 +24726,21 @@ fn __tsr_js_to_10(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_10(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_11: __tsr_js::Ty = __tsr_js::Ty::Void;
 
-static __TSR_JS_TY_12: __tsr_js::Ty = __tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
+static __TSR_JS_TY_12: __tsr_js::Ty =
+    __tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
 
-fn __tsr_js_cb_12(values: Vec<__tsr_js::Value>, function: &mut dyn FnMut(Vec<u16>, __tsr_js::Object)) -> Result<__tsr_js::Value, __tsr_js::Thrown> {
+fn __tsr_js_cb_12(
+    values: Vec<__tsr_js::Value>,
+    function: &mut dyn FnMut(Vec<u16>, __tsr_js::Object),
+) -> Result<__tsr_js::Value, __tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(__tsr_js::Value::Undefined))?;
@@ -23523,7 +24748,10 @@ fn __tsr_js_cb_12(values: Vec<__tsr_js::Value>, function: &mut dyn FnMut(Vec<u16
     Ok(__tsr_js::Value::Undefined)
 }
 
-fn __tsr_js_cbe_12(values: Vec<__tsr_js::Value>, function: &mut dyn FnMut(Vec<u16>, __tsr_js::Object) -> Result<(), Error>) -> Result<__tsr_js::Value, __tsr_js::Thrown> {
+fn __tsr_js_cbe_12(
+    values: Vec<__tsr_js::Value>,
+    function: &mut dyn FnMut(Vec<u16>, __tsr_js::Object) -> Result<(), Error>,
+) -> Result<__tsr_js::Value, __tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(__tsr_js::Value::Undefined))?;
@@ -23534,23 +24762,52 @@ fn __tsr_js_cbe_12(values: Vec<__tsr_js::Value>, function: &mut dyn FnMut(Vec<u1
 static __TSR_JS_TY_13: __tsr_js::Ty = __tsr_js::Ty::Optional(&__TSR_JS_TY_10, true);
 
 fn __tsr_js_to_13(value: &Option<__tsr_js::Object>) -> __tsr_js::Value {
-    match value { Some(value) => __tsr_js_to_10(value), None => __tsr_js::Value::Null }
+    match value {
+        Some(value) => __tsr_js_to_10(value),
+        None => __tsr_js::Value::Null,
+    }
 }
 
 fn __tsr_js_from_13(value: __tsr_js::Value) -> Result<Option<__tsr_js::Object>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Undefined | __tsr_js::Value::Null | __tsr_js::Value::Absent => Ok(None), value => __tsr_js_from_10(value).map(Some) }
+    match value {
+        __tsr_js::Value::Undefined | __tsr_js::Value::Null | __tsr_js::Value::Absent => Ok(None),
+        value => __tsr_js_from_10(value).map(Some),
+    }
 }
 
 static __TSR_JS_TY_14: __tsr_js::Ty = __tsr_js::Ty::Promise(&__TSR_JS_TY_0, false);
 
 fn __tsr_js_to_14(value: &Promise<Vec<u16>>) -> __tsr_js::Value {
     let id = __tsr_js::promise_id();
-    value.observe(move |outcome| __tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_0(&value) })));
+    value.observe(move |outcome| {
+        __tsr_js::resolve(
+            id,
+            outcome.map(|value| {
+                let _ = &value;
+                __tsr_js_to_0(&value)
+            }),
+        )
+    });
     __tsr_js::Value::Promise(id)
 }
 
 fn __tsr_js_from_14(value: __tsr_js::Value) -> Result<Promise<Vec<u16>>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Promise(id) => { let (promise, resolver) = Promise::with_resolvers(); __tsr_js::on_settle(id, Box::new(move |outcome| resolver.settle_inline(match outcome { Ok(value) => __tsr_js_from_0(value), Err(thrown) => Err(thrown) }))); Ok(promise) } _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Promise(id) => {
+            let (promise, resolver) = Promise::with_resolvers();
+            __tsr_js::on_settle(
+                id,
+                Box::new(move |outcome| {
+                    resolver.settle_inline(match outcome {
+                        Ok(value) => __tsr_js_from_0(value),
+                        Err(thrown) => Err(thrown),
+                    })
+                }),
+            );
+            Ok(promise)
+        }
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_15: __tsr_js::Ty = __tsr_js::Ty::Handle(Some((1, &["DOMParser"])), "DOMParser");
@@ -23560,7 +24817,10 @@ fn __tsr_js_to_15(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_15(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_16: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "Document");
@@ -23570,27 +24830,42 @@ fn __tsr_js_to_16(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_16(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_17: __tsr_js::Ty = __tsr_js::Ty::Nullish(&__TSR_JS_TY_0);
 
 fn __tsr_js_to_17(value: &Option<Option<Vec<u16>>>) -> __tsr_js::Value {
-    match value { Some(Some(value)) => __tsr_js_to_0(value), Some(None) => __tsr_js::Value::Null, None => __tsr_js::Value::Undefined }
+    match value {
+        Some(Some(value)) => __tsr_js_to_0(value),
+        Some(None) => __tsr_js::Value::Null,
+        None => __tsr_js::Value::Undefined,
+    }
 }
 
 fn __tsr_js_from_17(value: __tsr_js::Value) -> Result<Option<Option<Vec<u16>>>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Undefined | __tsr_js::Value::Absent => Ok(None), __tsr_js::Value::Null => Ok(Some(None)), value => __tsr_js_from_0(value).map(|value| Some(Some(value))) }
+    match value {
+        __tsr_js::Value::Undefined | __tsr_js::Value::Absent => Ok(None),
+        __tsr_js::Value::Null => Ok(Some(None)),
+        value => __tsr_js_from_0(value).map(|value| Some(Some(value))),
+    }
 }
 
-static __TSR_JS_TY_18: __tsr_js::Ty = __tsr_js::Ty::Handle(Some((1, &["XMLSerializer"])), "XMLSerializer");
+static __TSR_JS_TY_18: __tsr_js::Ty =
+    __tsr_js::Ty::Handle(Some((1, &["XMLSerializer"])), "XMLSerializer");
 
 fn __tsr_js_to_18(value: &__tsr_js::Object) -> __tsr_js::Value {
     __tsr_js::Value::Object(value.clone())
 }
 
 fn __tsr_js_from_18(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_19: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "Node");
@@ -23600,44 +24875,99 @@ fn __tsr_js_to_19(value: &__tsr_js::Object) -> __tsr_js::Value {
 }
 
 fn __tsr_js_from_19(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
-static __TSR_JS_TY_20: __tsr_js::Ty = __tsr_js::Ty::Handle(None, "JSZipGeneratorOptions<\"uint8array\">");
+static __TSR_JS_TY_20: __tsr_js::Ty =
+    __tsr_js::Ty::Handle(None, "JSZipGeneratorOptions<\"uint8array\">");
 
 fn __tsr_js_to_20(value: &__tsr_js::Object) -> __tsr_js::Value {
     __tsr_js::Value::Object(value.clone())
 }
 
 fn __tsr_js_from_20(value: __tsr_js::Value) -> Result<__tsr_js::Object, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Object(value) => Ok(value), _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Object(value) => Ok(value),
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
-static __TSR_JS_TY_21: __tsr_js::Ty = __tsr_js::Ty::Record(&[("type", false, &__TSR_JS_TY_0), ("compression", false, &__TSR_JS_TY_0)]);
+static __TSR_JS_TY_21: __tsr_js::Ty = __tsr_js::Ty::Record(&[
+    ("type", false, &__TSR_JS_TY_0),
+    ("compression", false, &__TSR_JS_TY_0),
+]);
 
 fn __tsr_js_to_21(value: &Record) -> __tsr_js::Value {
-    __tsr_js::Value::Record(vec![("type", __tsr_js_to_0(&value.type_)), ("compression", __tsr_js_to_0(&value.compression))])
+    __tsr_js::Value::Record(vec![
+        ("type", __tsr_js_to_0(&value.type_)),
+        ("compression", __tsr_js_to_0(&value.compression)),
+    ])
 }
 
 fn __tsr_js_from_21(value: __tsr_js::Value) -> Result<Record, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Record(items) => { let mut items = items.into_iter(); let v0 = items.next().map_or(__tsr_js::Value::Absent, |(_, value)| value); let v1 = items.next().map_or(__tsr_js::Value::Absent, |(_, value)| value); Ok(Record { type_: __tsr_js_from_0(v0)?, compression: __tsr_js_from_0(v1)? }) } _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Record(items) => {
+            let mut items = items.into_iter();
+            let v0 = items
+                .next()
+                .map_or(__tsr_js::Value::Absent, |(_, value)| value);
+            let v1 = items
+                .next()
+                .map_or(__tsr_js::Value::Absent, |(_, value)| value);
+            Ok(Record {
+                type_: __tsr_js_from_0(v0)?,
+                compression: __tsr_js_from_0(v1)?,
+            })
+        }
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
 static __TSR_JS_TY_22: __tsr_js::Ty = __tsr_js::Ty::Promise(&__TSR_JS_TY_6, false);
 
 fn __tsr_js_to_22(value: &Promise<Vec<u8>>) -> __tsr_js::Value {
     let id = __tsr_js::promise_id();
-    value.observe(move |outcome| __tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_6(&value) })));
+    value.observe(move |outcome| {
+        __tsr_js::resolve(
+            id,
+            outcome.map(|value| {
+                let _ = &value;
+                __tsr_js_to_6(&value)
+            }),
+        )
+    });
     __tsr_js::Value::Promise(id)
 }
 
 fn __tsr_js_from_22(value: __tsr_js::Value) -> Result<Promise<Vec<u8>>, __tsr_js::Thrown> {
-    match value { __tsr_js::Value::Promise(id) => { let (promise, resolver) = Promise::with_resolvers(); __tsr_js::on_settle(id, Box::new(move |outcome| resolver.settle_inline(match outcome { Ok(value) => __tsr_js_from_6(value), Err(thrown) => Err(thrown) }))); Ok(promise) } _ => Err(__tsr_js::unexpected()) }
+    match value {
+        __tsr_js::Value::Promise(id) => {
+            let (promise, resolver) = Promise::with_resolvers();
+            __tsr_js::on_settle(
+                id,
+                Box::new(move |outcome| {
+                    resolver.settle_inline(match outcome {
+                        Ok(value) => __tsr_js_from_6(value),
+                        Err(thrown) => Err(thrown),
+                    })
+                }),
+            );
+            Ok(promise)
+        }
+        _ => Err(__tsr_js::unexpected()),
+    }
 }
 
-static __TSR_JS_TY_23: __tsr_js::Ty = __tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
+static __TSR_JS_TY_23: __tsr_js::Ty =
+    __tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
 
-fn __tsr_js_fc_23(values: Vec<__tsr_js::Value>, function: &self::__TsrFn17) -> Result<__tsr_js::Value, __tsr_js::Thrown> {
+fn __tsr_js_fc_23(
+    values: Vec<__tsr_js::Value>,
+    function: &self::__TsrFn17,
+) -> Result<__tsr_js::Value, __tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(__tsr_js::Value::Undefined))?;
@@ -23647,29 +24977,73 @@ fn __tsr_js_fc_23(values: Vec<__tsr_js::Value>, function: &self::__TsrFn17) -> R
 
 fn __tsr_js_to_23(value: &self::__TsrFn17) -> __tsr_js::Value {
     let function = value.clone();
-    __tsr_js::Value::Function(__tsr_js::register(::std::sync::Arc::new(move |values| __tsr_js_fc_23(values, &function))), &__TSR_JS_TY_23)
+    __tsr_js::Value::Function(
+        __tsr_js::register(::std::sync::Arc::new(move |values| {
+            __tsr_js_fc_23(values, &function)
+        })),
+        &__TSR_JS_TY_23,
+    )
 }
 
 /// Element.getElementsByTagNameNS
-fn __tsr_js_op0_method_get_elements_by_tag_name_ns(receiver: __tsr_js::Object, a0: Vec<u16>, a1: Vec<u16>) -> Result<__tsr_js::Object, Error> {
+fn __tsr_js_op0_method_get_elements_by_tag_name_ns(
+    receiver: __tsr_js::Object,
+    a0: Vec<u16>,
+    a1: Vec<u16>,
+) -> Result<__tsr_js::Object, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "getElementsByTagNameNS", receiver: Some(receiver), result: &__TSR_JS_TY_1, label: "Element.getElementsByTagNameNS", spreads: &[] };
-    let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "getElementsByTagNameNS",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_1,
+        label: "Element.getElementsByTagNameNS",
+        spreads: &[],
+    };
+    let value = __tsr_js::call(
+        &__TSR_JS_BUNDLE,
+        op,
+        vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)],
+        &mut [],
+    )?;
     __tsr_js_from_1(value)
 }
 
 /// LiveNodeList<Element>.length
 fn __tsr_js_op1_get_length(receiver: __tsr_js::Object) -> Result<f64, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Get, path: &[], member: "length", receiver: Some(receiver), result: &__TSR_JS_TY_2, label: "LiveNodeList<Element>.length", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Get,
+        path: &[],
+        member: "length",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_2,
+        label: "LiveNodeList<Element>.length",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_2(value)
 }
 
 /// LiveNodeList<Element>.item
-fn __tsr_js_op2_method_item(receiver: __tsr_js::Object, a0: f64) -> Result<Option<__tsr_js::Object>, Error> {
+fn __tsr_js_op2_method_item(
+    receiver: __tsr_js::Object,
+    a0: f64,
+) -> Result<Option<__tsr_js::Object>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "item", receiver: Some(receiver), result: &__TSR_JS_TY_4, label: "LiveNodeList<Element>.item", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "item",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_4,
+        label: "LiveNodeList<Element>.item",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_2(&a0)], &mut [])?;
     __tsr_js_from_4(value)
 }
@@ -23677,7 +25051,16 @@ fn __tsr_js_op2_method_item(receiver: __tsr_js::Object, a0: f64) -> Result<Optio
 /// Element.textContent
 fn __tsr_js_op3_get_text_content(receiver: __tsr_js::Object) -> Result<Option<Vec<u16>>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Get, path: &[], member: "textContent", receiver: Some(receiver), result: &__TSR_JS_TY_5, label: "Element.textContent", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Get,
+        path: &[],
+        member: "textContent",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_5,
+        label: "Element.textContent",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_5(value)
 }
@@ -23685,7 +25068,16 @@ fn __tsr_js_op3_get_text_content(receiver: __tsr_js::Object) -> Result<Option<Ve
 /// jszip.default.loadAsync
 fn __tsr_js_op4_method_default_load_async(a0: &[u8]) -> Result<Promise<__tsr_js::Object>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &["default"], member: "loadAsync", receiver: None, result: &__TSR_JS_TY_8, label: "jszip.default.loadAsync", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &["default"],
+        member: "loadAsync",
+        receiver: None,
+        result: &__TSR_JS_TY_8,
+        label: "jszip.default.loadAsync",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_6(a0)], &mut [])?;
     __tsr_js_from_8(value)
 }
@@ -23693,32 +25085,82 @@ fn __tsr_js_op4_method_default_load_async(a0: &[u8]) -> Result<Promise<__tsr_js:
 /// JSZipObject.dir
 fn __tsr_js_op5_get_dir(receiver: __tsr_js::Object) -> Result<bool, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Get, path: &[], member: "dir", receiver: Some(receiver), result: &__TSR_JS_TY_9, label: "JSZipObject.dir", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Get,
+        path: &[],
+        member: "dir",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_9,
+        label: "JSZipObject.dir",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_9(value)
 }
 
 /// JSZip.forEach
-fn __tsr_js_op6_method_for_each(receiver: __tsr_js::Object, a0: __tsr_js::Callback<'_>) -> Result<(), Error> {
+fn __tsr_js_op6_method_for_each(
+    receiver: __tsr_js::Object,
+    a0: __tsr_js::Callback<'_>,
+) -> Result<(), Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "forEach", receiver: Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
-    let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js::Value::Callback(0, &__TSR_JS_TY_12)], &mut [a0])?;
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "forEach",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_11,
+        label: "JSZip.forEach",
+        spreads: &[],
+    };
+    let value = __tsr_js::call(
+        &__TSR_JS_BUNDLE,
+        op,
+        vec![__tsr_js::Value::Callback(0, &__TSR_JS_TY_12)],
+        &mut [a0],
+    )?;
     let _ = value;
     Ok(())
 }
 
 /// JSZip.file
-fn __tsr_js_op7_method_file(receiver: __tsr_js::Object, a0: Vec<u16>) -> Result<Option<__tsr_js::Object>, Error> {
+fn __tsr_js_op7_method_file(
+    receiver: __tsr_js::Object,
+    a0: Vec<u16>,
+) -> Result<Option<__tsr_js::Object>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "file", receiver: Some(receiver), result: &__TSR_JS_TY_13, label: "JSZip.file", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "file",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_13,
+        label: "JSZip.file",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0)], &mut [])?;
     __tsr_js_from_13(value)
 }
 
 /// JSZipObject.async
-fn __tsr_js_op8_method_async(receiver: __tsr_js::Object, a0: Vec<u16>) -> Result<Promise<Vec<u16>>, Error> {
+fn __tsr_js_op8_method_async(
+    receiver: __tsr_js::Object,
+    a0: Vec<u16>,
+) -> Result<Promise<Vec<u16>>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "async", receiver: Some(receiver), result: &__TSR_JS_TY_14, label: "JSZipObject.async", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "async",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_14,
+        label: "JSZipObject.async",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0)], &mut [])?;
     __tsr_js_from_14(value)
 }
@@ -23726,31 +25168,81 @@ fn __tsr_js_op8_method_async(receiver: __tsr_js::Object, a0: Vec<u16>) -> Result
 /// new @xmldom/xmldom.DOMParser
 fn __tsr_js_op9_new_domparser() -> Result<__tsr_js::Object, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 1, kind: __tsr_js::Kind::New, path: &["DOMParser"], member: "", receiver: None, result: &__TSR_JS_TY_15, label: "new @xmldom/xmldom.DOMParser", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 1,
+        kind: __tsr_js::Kind::New,
+        path: &["DOMParser"],
+        member: "",
+        receiver: None,
+        result: &__TSR_JS_TY_15,
+        label: "new @xmldom/xmldom.DOMParser",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_15(value)
 }
 
 /// DOMParser.parseFromString
-fn __tsr_js_op10_method_parse_from_string(receiver: __tsr_js::Object, a0: Vec<u16>, a1: Vec<u16>) -> Result<__tsr_js::Object, Error> {
+fn __tsr_js_op10_method_parse_from_string(
+    receiver: __tsr_js::Object,
+    a0: Vec<u16>,
+    a1: Vec<u16>,
+) -> Result<__tsr_js::Object, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "parseFromString", receiver: Some(receiver), result: &__TSR_JS_TY_16, label: "DOMParser.parseFromString", spreads: &[] };
-    let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "parseFromString",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_16,
+        label: "DOMParser.parseFromString",
+        spreads: &[],
+    };
+    let value = __tsr_js::call(
+        &__TSR_JS_BUNDLE,
+        op,
+        vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)],
+        &mut [],
+    )?;
     __tsr_js_from_16(value)
 }
 
 /// Document.documentElement
-fn __tsr_js_op11_get_document_element(receiver: __tsr_js::Object) -> Result<Option<__tsr_js::Object>, Error> {
+fn __tsr_js_op11_get_document_element(
+    receiver: __tsr_js::Object,
+) -> Result<Option<__tsr_js::Object>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Get, path: &[], member: "documentElement", receiver: Some(receiver), result: &__TSR_JS_TY_4, label: "Document.documentElement", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Get,
+        path: &[],
+        member: "documentElement",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_4,
+        label: "Document.documentElement",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_4(value)
 }
 
 /// Element.getAttribute
-fn __tsr_js_op12_method_get_attribute(receiver: __tsr_js::Object, a0: Vec<u16>) -> Result<Option<Option<Vec<u16>>>, Error> {
+fn __tsr_js_op12_method_get_attribute(
+    receiver: __tsr_js::Object,
+    a0: Vec<u16>,
+) -> Result<Option<Option<Vec<u16>>>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "getAttribute", receiver: Some(receiver), result: &__TSR_JS_TY_17, label: "Element.getAttribute", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "getAttribute",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_17,
+        label: "Element.getAttribute",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_0(&a0)], &mut [])?;
     __tsr_js_from_17(value)
 }
@@ -23758,31 +25250,76 @@ fn __tsr_js_op12_method_get_attribute(receiver: __tsr_js::Object, a0: Vec<u16>) 
 /// new @xmldom/xmldom.XMLSerializer
 fn __tsr_js_op13_new_xmlserializer() -> Result<__tsr_js::Object, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 1, kind: __tsr_js::Kind::New, path: &["XMLSerializer"], member: "", receiver: None, result: &__TSR_JS_TY_18, label: "new @xmldom/xmldom.XMLSerializer", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 1,
+        kind: __tsr_js::Kind::New,
+        path: &["XMLSerializer"],
+        member: "",
+        receiver: None,
+        result: &__TSR_JS_TY_18,
+        label: "new @xmldom/xmldom.XMLSerializer",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![], &mut [])?;
     __tsr_js_from_18(value)
 }
 
 /// XMLSerializer.serializeToString
-fn __tsr_js_op14_method_serialize_to_string(receiver: __tsr_js::Object, a0: __tsr_js::Object) -> Result<Vec<u16>, Error> {
+fn __tsr_js_op14_method_serialize_to_string(
+    receiver: __tsr_js::Object,
+    a0: __tsr_js::Object,
+) -> Result<Vec<u16>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "serializeToString", receiver: Some(receiver), result: &__TSR_JS_TY_0, label: "XMLSerializer.serializeToString", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "serializeToString",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_0,
+        label: "XMLSerializer.serializeToString",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_19(&a0)], &mut [])?;
     __tsr_js_from_0(value)
 }
 
 /// JSZip.generateAsync
-fn __tsr_js_op15_method_generate_async(receiver: __tsr_js::Object, a0: &Record) -> Result<Promise<Vec<u8>>, Error> {
+fn __tsr_js_op15_method_generate_async(
+    receiver: __tsr_js::Object,
+    a0: &Record,
+) -> Result<Promise<Vec<u8>>, Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "generateAsync", receiver: Some(receiver), result: &__TSR_JS_TY_22, label: "JSZip.generateAsync", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "generateAsync",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_22,
+        label: "JSZip.generateAsync",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_21(a0)], &mut [])?;
     __tsr_js_from_22(value)
 }
 
 /// JSZip.forEach
-fn __tsr_js_op16_method_for_each(receiver: __tsr_js::Object, a0: self::__TsrFn17) -> Result<(), Error> {
+fn __tsr_js_op16_method_for_each(
+    receiver: __tsr_js::Object,
+    a0: self::__TsrFn17,
+) -> Result<(), Error> {
     __tsr_js::start(&__TSR_JS_BUNDLE);
-    let op = __tsr_js::Op { entry: 0, kind: __tsr_js::Kind::Method, path: &[], member: "forEach", receiver: Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
+    let op = __tsr_js::Op {
+        entry: 0,
+        kind: __tsr_js::Kind::Method,
+        path: &[],
+        member: "forEach",
+        receiver: Some(receiver),
+        result: &__TSR_JS_TY_11,
+        label: "JSZip.forEach",
+        spreads: &[],
+    };
     let value = __tsr_js::call(&__TSR_JS_BUNDLE, op, vec![__tsr_js_to_23(&a0)], &mut [])?;
     let _ = value;
     Ok(())
@@ -23798,7 +25335,8 @@ pub mod __tsr_host_console;
 #[path = "docx_summary/runtime/dyn.rs"]
 pub mod __tsr_dyn;
 
-pub type __TsrFn17 = __tsr_func::Func<dyn Fn(Vec<u16>, __tsr_js::Object) -> Result<(), Error> + Send + Sync>;
+pub type __TsrFn17 =
+    __tsr_func::Func<dyn Fn(Vec<u16>, __tsr_js::Object) -> Result<(), Error> + Send + Sync>;
 
 #[path = "docx_summary/runtime/func.rs"]
 pub mod __tsr_func;
@@ -23820,21 +25358,20 @@ pub mod __tsr_async;
 
 /// Passes the handle a rejected promise's error holds (a thrown class instance) to a
 /// collection (see `__tsr_async::trace_error`).
-fn __tsr_thrown_trace(_: &(dyn ::core::any::Any + Send + Sync), _: &mut __tsr_object::Tracer) {
-}
+fn __tsr_thrown_trace(_: &(dyn ::core::any::Any + Send + Sync), _: &mut __tsr_object::Tracer) {}
 
 #[path = "docx_summary/runtime/normalize.rs"]
 pub mod __tsr_normalize;
 
+#[path = "docx_summary/runtime/array_ops.rs"]
+mod __tsr_array_ops;
+#[path = "docx_summary/runtime/int_ops.rs"]
+mod __tsr_int_ops;
 #[allow(clippy::all, clippy::pedantic)]
 #[path = "docx_summary/runtime/normalize_unicode.rs"]
 pub mod __tsr_normalize_unicode;
 #[path = "docx_summary/runtime/text_ops.rs"]
 mod __tsr_text_ops;
-#[path = "docx_summary/runtime/int_ops.rs"]
-mod __tsr_int_ops;
-#[path = "docx_summary/runtime/array_ops.rs"]
-mod __tsr_array_ops;
 
 #[path = "docx_summary/runtime/uncaught.rs"]
 pub mod __tsr_uncaught;
