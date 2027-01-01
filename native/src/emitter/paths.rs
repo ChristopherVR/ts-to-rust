@@ -421,6 +421,8 @@ fn names(source: &str) -> BTreeMap<&str, bool> {
                 | "mod"
                 | "trait"
                 | "use"
+                // (`pub use TOTAL as total`, which other code may name.)
+                | "as"
                 | "macro_rules"
         );
         let fixed = next.starts_with("::")
@@ -650,6 +652,15 @@ pub(super) fn hoist_allows(source: &str) -> String {
         ] {
             *counts.entry(lint.to_owned()).or_default() += 2;
         }
+    }
+    // (Text was a list of numbers, of which the lint says nothing.)
+    if source
+        .lines()
+        .any(|line| line.contains("js!(") && line.contains(").to_vec()"))
+    {
+        *counts
+            .entry("clippy::unnecessary_to_owned".to_owned())
+            .or_default() += 2;
     }
     let mut shared: Vec<&str> = counts
         .iter()

@@ -21,8 +21,10 @@ import { success, workspace } from './compare.mjs';
 export const WASM_BINDGEN = '0.2.130';
 const FUTURES = '0.4.80';
 const repository = fileURLToPath(new URL('../../', import.meta.url));
-// One target directory for every wasm test, so the crates build once.
+// One target directory for every wasm test, so the crates build once. Each test process has its own
+// crate name there: test files may run at once.
 const TARGET = join(repository, 'target', 'wasm-tests');
+const CRATE = `wasm_case_${process.pid}`;
 
 // Why the wasm tests cannot run here, or undefined when they can.
 export function wasmUnavailable() {
@@ -94,7 +96,7 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
   mkdirSync(join(root, 'src'));
   write('src/generated.rs', read('generated.rs'));
   write('rust-toolchain.toml', readFileSync(join(repository, 'rust-toolchain.toml'), 'utf8'));
-  write('Cargo.toml', `[package]\nname = "wasm_case"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n`
+  write('Cargo.toml', `[package]\nname = "${CRATE}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n`
     + `[lib]\ncrate-type = ["cdylib"]\n\n[dependencies]\n${dependencies(read, root)}\n\n[workspace]\n`);
   write('src/lib.rs', [
     '#[allow(dead_code)]',
@@ -114,9 +116,9 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
     '--target-dir', TARGET, ...rest]);
   success(cargo('clippy', '--', '-D', 'warnings'));
   success(cargo('build', '--release'));
-  const wasm = join(TARGET, 'wasm32-unknown-unknown', 'release', 'wasm_case.wasm');
-  success(run('wasm-bindgen', ['--target', 'nodejs', '--out-dir', 'pkg-node', wasm]));
-  success(run('wasm-bindgen', ['--target', 'web', '--out-dir', 'pkg-web', wasm]));
+  const wasm = join(TARGET, 'wasm32-unknown-unknown', 'release', `${CRATE}.wasm`);
+  success(run('wasm-bindgen', ['--target', 'nodejs', '--out-name', 'wasm_case', '--out-dir', 'pkg-node', wasm]));
+  success(run('wasm-bindgen', ['--target', 'web', '--out-name', 'wasm_case', '--out-dir', 'pkg-web', wasm]));
 
   // The Rust error is `name: message`, which the harness prints as Node's error.
   write('wasm.cjs', `${CONSOLE}\nreport(require('./pkg-node/wasm_case.js').run().catch(text => {\n`

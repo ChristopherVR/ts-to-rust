@@ -310,7 +310,7 @@ fn generated_scalar_code_uses_native_names_and_preserves_export_aliases() {
     assert!(rust.contains("pub const UNIT_COUNT"));
     assert!(rust.contains("pub fn read_value_("));
     assert!(rust.contains("if extra_count > UNIT_COUNT {"));
-    assert!(rust.contains("(extra_count + 1_f64) * 2_f64"));
+    assert!(rust.contains("(extra_count + 1.0) * 2.0"));
     assert!(!rust.contains("#[allow"), "{rust}");
     compile_and_run(
         &format!("#![deny(non_snake_case, non_upper_case_globals, unused_parens)]\n{rust}"),
