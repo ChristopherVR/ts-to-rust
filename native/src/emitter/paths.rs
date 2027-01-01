@@ -57,7 +57,7 @@ const fn part_of_name(byte: u8) -> bool {
 }
 
 /// The end of the string, character, lifetime or comment at `at`, if there is one.
-fn skipped(text: &str, at: usize) -> Option<usize> {
+pub(super) fn skipped(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let rest = &text[at..];
     let quoted = |from: usize, quote: u8| {

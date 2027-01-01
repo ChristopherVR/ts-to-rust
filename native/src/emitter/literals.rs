@@ -62,12 +62,70 @@ pub(super) const JOIN_MACRO: &str = r"
 /// The parts of a template or a `+` of strings, joined from left to right.
 macro_rules! join_text {
     ($first:expr $(, $part:expr)+ $(,)?) => {{
-        let mut text: ::std::vec::Vec<u16> = $first;
-        $(text.extend_from_slice($part);)+
+        // (Text of its own is added to where it is, borrowed text is copied first.)
+        let mut text: ::std::vec::Vec<u16> = ::core::convert::Into::into($first);
+        $(text.extend_from_slice(&$part);)+
         text
     }};
 }
 ";
+
+/// `first` and the slices `parts` as one string. The macro borrows what it is given.
+pub(super) fn joined(first: String, mut parts: Vec<String>) -> String {
+    let first = match first.strip_suffix(".to_vec()") {
+        Some(text) if text.starts_with("js!(") && closes_at_end(&text["js!".len()..]) => {
+            text.to_owned()
+        }
+        // (`${a} b` starts with the empty text.)
+        _ if first == "::std::vec![]" && parts.len() > 1 && is_slice(&parts[0]) => parts.remove(0),
+        _ => first,
+    };
+    let parts: Vec<&str> = parts.iter().map(|part| borrowed(part)).collect();
+    format!("join_text!({first}, {})", parts.join(", "))
+}
+
+fn is_slice(text: &str) -> bool {
+    text.ends_with(".as_slice()") || text.starts_with("js!(") && closes_at_end(&text["js!".len()..])
+}
+
+// What `part` is a slice of, without the parentheses a method call needed.
+fn borrowed(part: &str) -> &str {
+    let Some(whole) = part.strip_suffix(".as_slice()") else {
+        return part;
+    };
+    // (A list of numbers, which nothing else gives a type.)
+    if whole.starts_with('[') {
+        return part;
+    }
+    if whole.starts_with('(') && closes_at_end(whole) {
+        &whole[1..whole.len() - 1]
+    } else {
+        whole
+    }
+}
+
+// Whether the parenthesis `text` starts with is closed by its last character.
+fn closes_at_end(text: &str) -> bool {
+    let (mut at, mut depth) = (0, 0usize);
+    while at < text.len() {
+        if let Some(end) = super::paths::skipped(text, at) {
+            at = end;
+            continue;
+        }
+        match text.as_bytes()[at] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1 == text.len();
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
 
 /// The units of a string literal as a `&'static [u16]`. Text that is not valid Unicode (a lone
 /// surrogate) and very long text is a list of numbers.
@@ -105,7 +163,35 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{owned_text, text_slice};
+    use super::{joined, owned_text, text_slice};
+
+    #[test]
+    fn joined_text_names_what_it_joins() {
+        let join = |first: &str, parts: &[&str]| {
+            joined(
+                first.to_owned(),
+                parts.iter().map(|part| (*part).to_owned()).collect(),
+            )
+        };
+        assert_eq!(
+            join(
+                "js!(\"a)\").to_vec()",
+                &["sku.as_slice()", "(text(n)).as_slice()"]
+            ),
+            "join_text!(js!(\"a)\"), sku, text(n))"
+        );
+        assert_eq!(
+            join("::std::vec![]", &["(text(n)).as_slice()", "js!(\"b\")"]),
+            "join_text!((text(n)).as_slice(), js!(\"b\"))"
+        );
+        assert_eq!(
+            join(
+                "line",
+                &["(a).of(b).as_slice()", "[1, 2].as_slice()", "view"]
+            ),
+            "join_text!(line, (a).of(b), [1, 2].as_slice(), view)"
+        );
+    }
 
     #[test]
     fn text_is_written_as_text() {

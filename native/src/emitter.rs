@@ -12215,10 +12215,7 @@ impl<'m> Emitter<'m> {
                     .rev()
                     .map(|right| self.text_view(right, scope))
                     .collect::<Result<Vec<_>>>()?;
-                (
-                    Scalar::Text,
-                    format!("join_text!({rust}, {})", parts.join(", ")),
-                )
+                (Scalar::Text, literals::joined(rust, parts))
             }
             Expr::DecodeText {
                 encoding,
