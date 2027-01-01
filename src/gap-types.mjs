@@ -393,6 +393,8 @@ export function createWidener({ checker, types, isLibrary, change, copy }) {
     if (ts.isBinaryExpression(value) && [K.QuestionQuestionToken, K.BarBarToken].includes(value.operatorToken.kind)) {
       return [value.left, value.right].forEach(arm => expression(arm, path, have));
     }
+    // (`on && items()`: what it gives of the left is no array.)
+    if (ts.isBinaryExpression(value) && value.operatorToken.kind === K.AmpersandAmpersandToken) return expression(value.right, path, have);
     if (ts.isBinaryExpression(value) && (value.operatorToken.kind === K.EqualsToken
         || [K.QuestionQuestionEqualsToken, K.BarBarEqualsToken].includes(value.operatorToken.kind))) {
       return [value.left, value.right].forEach(arm => expression(arm, path, have ?? checker.getTypeAtLocation(value.left)));

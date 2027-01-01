@@ -981,3 +981,27 @@ export async function main(): Promise<string> {
 }
 
 `, ['main']));
+
+test('arrays with gaps given by (test && f()) || g()', t => compareStrings(t, `
+interface Block { id: string }
+function group(blocks: readonly Block[], value: string): Block[] | undefined {
+  if (value === 'skip') return undefined;
+  return blocks.map(block => ({ id: block.id + value }));
+}
+function plain(blocks: readonly Block[], at: number): Block[] {
+  const output: Block[] = [];
+  let i = at;
+  for (const block of blocks) { output[i] = block; i += 1; }
+  return output;
+}
+function fill(blocks: Block[], value: string | undefined, at: number): Block[] {
+  const output = (value !== undefined && group(blocks, value)) || plain(blocks, at);
+  return output;
+}
+function length(blocks: Block[], on: boolean): number { const all = (on && plain(blocks, 2)) || blocks; return all.length; }
+function describe(blocks: Block[]): string { let out = ''; blocks.forEach((b, i) => { out += i + b.id; }); return out + blocks.length + (1 in blocks); }
+export function main(): string {
+  const blocks = [{ id: 'a' }, { id: 'b' }];
+  return [describe(fill(blocks, 'x', 0)), describe(fill(blocks, 'skip', 2)), describe(fill(blocks, undefined, 0)), length(blocks, true), length(blocks, false)].join('|');
+}
+`, ['main']));
