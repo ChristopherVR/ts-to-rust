@@ -19,6 +19,8 @@ release workflow uses it as the GitHub release notes.
   ([configuration](docs/configuration.md#ts-to-rust-batch-convert-many-files)).
 - Files of a large project convert faster: reading its `tsconfig.json` listed every file the project
   includes, only for the list not to be used.
+- A package selected with `--compile-package` takes no time in the conversion of a program that does not
+  name it.
 - Programs that share many collections convert in fewer steps: one lowering finds what all functions need
   shared, where each found one thing. (The numbers in names such as `SharedArray3` may change.)
 - A program with an array method on a collection of another function could end in `Cannot access

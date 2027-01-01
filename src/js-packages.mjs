@@ -183,6 +183,12 @@ function packageFile(found, name, subpath, esm = false) {
 // `require` calls, relative ones inside a package and bare ones naming other installed
 // packages, which are compiled from source with it (found from the requiring module as Node's
 // `require` finds them). Node.js built-in modules are recorded, not loaded.
+// Fails where `loadPackage` would for a package that is not there.
+export function findPackage(name, fromDirectory, projectRoot) {
+  if (!packageName.test(name)) throw new Error('Expected an exact package name after --compile-package: ' + name);
+  const root = locatePackage(name, fromDirectory, projectRoot, 'package is not installed within the selected project');
+  return packageFile(root, name, '');
+}
 export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages = builtinPackageMap() } = {}) {
   if (!packageName.test(name)) throw new Error('Expected an exact package name after --compile-package: ' + name);
   const root = locatePackage(name, fromDirectory, projectRoot, 'package is not installed within the selected project');

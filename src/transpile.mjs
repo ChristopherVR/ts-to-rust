@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
@@ -8,6 +9,7 @@ import { workspaceRoot } from './workspace-root.mjs';
 import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, XMLDOM } from './dom-types.mjs';
 import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
+import { findPackage } from './js-packages.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { checkedWhole, filesToCheck, noteChecked, noteRewrite } from './rewrite-checks.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
@@ -599,23 +601,31 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
         ...packageSourceFiles(packageSources).map(file => resolve(file))])];
       // Uses of the packages' objects their declarations leave out (see src/undeclared-members.mjs).
       const projectRoot = project && workspaceRoot(dirname(project));
-      const packages = loadPackages(input, projectRoot, compilePackages, builtinPackages);
-      const beyond = rewritePackageUses(callers, sources, packages);
+      // Typing a package takes seconds: one the program's modules do not name is not used. (lib.dom's
+      // node types name the compiled xmldom classes, see src/dom-types.mjs.)
+      const modules = callers.getSourceFiles().filter(file => !file.isDeclarationFile).map(file => file.text);
+      const texts = [...modules, ...packageSourceFiles(packageSources).map(file => readFileSync(file, 'utf8'))];
+      const used = compilePackages.filter(name => {
+        findPackage(name, dirname(input), projectRoot);
+        return builtinPackages.length || texts.some(text => text.includes(name))
+          || name === XMLDOM && domTypeEdits(callers, programFilesOf(callers)).edits.size;
+      });
+      const packages = loadPackages(input, projectRoot, used, builtinPackages);
+      const beyond = used.length ? rewritePackageUses(callers, sources, packages) : undefined;
       if (beyond) callers = beyond.program;
       written = callers;
       const programFiles = programFilesOf(callers);
-      // lib.dom's node types name the compiled xmldom classes (see src/dom-types.mjs).
-      dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
+      dom = used.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
-      lowered = lowerPackages(input, projectRoot, compilePackages, sources, { callers, packages,
+      lowered = used.length ? lowerPackages(input, projectRoot, used, sources, { callers, packages,
         programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
-        programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) });
+        programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) }) : undefined;
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
     }
-    baseHost = hostOptions => packageHost(hostOptions, lowered);
+    if (lowered) baseHost = hostOptions => packageHost(hostOptions, lowered);
   }
   // TypeScript packages compiled from their own source, each under its own options; the
   // program and the other packages see them through their declaration surfaces (see

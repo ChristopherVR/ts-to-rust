@@ -883,6 +883,18 @@ test('an ES module package without declarations compiles from its source', t => 
   'package.json': JSON.stringify({ name: 'esm', type: 'module', main: 'index.js' }), 'index.js': 'export const x = 1;\n' } }],
 "import { x } from 'esm';\nexport function main(): number { return x; }\n", ['--compile-package', 'esm']));
 
+test('a package the program never names is not compiled', t => {
+  const { write, compile } = workspace(t, [{ bad: { 'package.json': JSON.stringify({ name: 'bad', main: 'index.js' }),
+    'index.js': 'function f() { return arguments[0] ? 1 : 2; }\nexports.f = f;\n' } }]);
+  write('entry.ts', "import { one } from './other';\nexport function g(): number { return one; }\n");
+  write('other.ts', 'export const one = 1;\n');
+  const result = compile('--compile-package', 'bad');
+  assert.equal(result.status, 0, result.stderr);
+  // (A module the entry imports may be the one that names it.)
+  write('other.ts', "export { f as one } from 'bad';\n");
+  assert.notEqual(compile('--compile-package', 'bad').status, 0);
+});
+
 test('missing packages are rejected', t => {
   const { write, compile } = workspace(t, []);
   write('entry.ts', "export function g(): number { return 1; }\n");
