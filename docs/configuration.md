@@ -118,7 +118,7 @@ Each run writes the front end to `front-end-<version>-<hash>.mjs` in a cache dir
 |---|---|
 | `TS_TO_RUST_NODE` | The Node.js executable (default: `node` on the `PATH`). It must be version 22 or newer. |
 | `TS_TO_RUST_TYPESCRIPT` | A `typescript` package directory to use instead of searching from the project, for example a global install (`npm root -g` + `/typescript`). The version check still applies. |
-| `TS_TO_RUST_CACHE_DIR` | Where the front end file is written (default: `%LOCALAPPDATA%\ts-to-rust` on Windows, `~/Library/Caches/ts-to-rust` on macOS, `$XDG_CACHE_HOME/ts-to-rust` or `~/.cache/ts-to-rust` elsewhere). Files of older versions can be deleted at any time. |
+| `TS_TO_RUST_CACHE_DIR` | Where the front end file is written (default: `%LOCALAPPDATA%\ts-to-rust` on Windows, `~/Library/Caches/ts-to-rust` on macOS, `$XDG_CACHE_HOME/ts-to-rust` or `~/.cache/ts-to-rust` elsewhere). Files of older versions can be deleted at any time. What each `--compile-package` package was typed as is kept in `packages` beside the front end (at most 64 files), so the next program using it the same way converts faster; it is typed again when a file of the package, its declarations or the TypeScript version changes. |
 
 Errors of the binary itself (no Node.js, an old Node.js, no TypeScript, an unwritable cache directory) are prefixed with `ts-to-rust:` and exit with status 1; otherwise the exit status is the front end's.
 

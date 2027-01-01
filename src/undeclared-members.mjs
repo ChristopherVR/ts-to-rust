@@ -528,6 +528,7 @@ export function rewriteUndeclaredMembers(program, files, packages, makeHost = cr
         + edits.reduce((sum, edit) => edit.end <= position && edit.start < text.length ? sum + edit.text.length - (edit.end - edit.start) : sum, 0)));
     }
     module.text = applyEdits(text, edits).text;
+    (pkg.edited ??= []).push([file, module.text]);
   }
   const declarations = new Map([...declarationEdits].map(([file, edits]) => [file, applyEdits(program.getSourceFile(file)?.text
     ?? ts.sys.readFile(file), edits).text]));

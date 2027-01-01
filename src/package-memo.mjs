@@ -5,7 +5,8 @@
 // question is kept with its answer. A later program answers the kept questions first, and where
 // every answer is the same the typing is too: the questions are asked in an order the answers
 // before them decide. Only kept while the files on disk are taken as unchanged
-// (`withFilesUnchanged`), and only for a package that could be typed.
+// (`withFilesUnchanged`) or on disk (`store`, src/package-store.mjs), and only for a package that could
+// be typed.
 import ts from 'typescript';
 import { signatureKey } from './infer.mjs';
 import { strip } from './js-model.mjs';
@@ -49,11 +50,11 @@ function answersOf(argumentsAt, memberNames, usedNames) {
 
 // `type({ argumentsAt, memberNames, used })` types the package from what it is given and returns
 // { environment, files, wrappers, consumerMethods }; `used(consumerMethods)` gives the names used.
-export function typedOnce(identity, { argumentsAt, memberNames, usedNames }, type) {
-  const packages = rememberedPackages();
+export function typedOnce(identity, { argumentsAt, memberNames, usedNames }, type, store) {
+  const packages = rememberedPackages() ?? (store && new Map());
   if (!packages || !argumentsAt) return type({ argumentsAt, memberNames, used: usedNames });
   const key = JSON.stringify(identity);
-  if (!packages.has(key)) packages.set(key, []);
+  if (!packages.has(key)) packages.set(key, store?.read() ?? []);
   const kept = packages.get(key);
   const answers = answersOf(argumentsAt, memberNames, usedNames);
 
@@ -108,6 +109,7 @@ export function typedOnce(identity, { argumentsAt, memberNames, usedNames }, typ
   if (renames < 2 && renamed.every(item => item.length === 3)) {
     kept.unshift({ before, after, sites: renamed, result });
     kept.splice(KEPT);
+    store?.write(kept);
   }
   return result;
 }

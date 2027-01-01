@@ -62,6 +62,8 @@ release workflow uses it as the GitHub release notes.
 - Modules that only give a program types are set aside before its `--compile-package` packages are typed, not
   after. Files that take a type from a large project convert in about half the time, and package code only
   such modules call is left out of the Rust.
+- What a `--compile-package` package is typed as is kept in the cache directory for the next run. Programs that use
+  it the same way skip typing it, which takes up to 15 seconds for `@xmldom/xmldom`.
 - `ts-to-rust batch` checks a module once for all the programs in which it and what it imports read the
   same, also after packages are typed. Files that load much of a large project convert several times faster.
 - Programs using packages from `--compile-package` no longer read and parse every module again for each package.

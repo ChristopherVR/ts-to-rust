@@ -21,6 +21,7 @@ import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 import { refusedDestructured } from './js-rewrites.mjs';
 import { apart, createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { typedOnce } from './package-memo.mjs';
+import { packageStore } from './package-store.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { rewriteUndeclaredMembers, unreadableView } from './undeclared-members.mjs';
 
@@ -162,7 +163,7 @@ function analyzePackage(pkg, errors, imported, argumentsAt, memberNames) {
   const declarations = pkg.types && program.getSourceFile(pkg.types);
   const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name, argumentsAt,
     unused: memberNames && deadMethods(model, memberNames) }, imported });
-  return { model, types };
+  return { model, types, read: program.getSourceFiles().map(file => file.fileName) };
 }
 
 // A package's analysis and typed modules, first without the methods nothing calls. What those
@@ -171,14 +172,14 @@ function analyzePackage(pkg, errors, imported, argumentsAt, memberNames) {
 // `used(consumerMethods)`: the names the program uses once its calls name those methods.
 function typedPackage(pkg, names, { argumentsAt, memberNames, used: usedAfter }) {
   const typed = called => {
-    const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt, called);
+    const { model, types, read } = analyzePackage(pkg, undefined, names, argumentsAt, called);
     for (const view of pkg.views ?? []) {
       const failure = unreadableView(view, types.heldValues(view.file, view.method));
       if (failure) jsFail(view.node, `reading a property of a member the package's declarations leave out: ${failure}`);
     }
     const used = types.consumerMethods.size ? usedAfter(types.consumerMethods) : memberNames;
     const files = emitPackage(model, types, names, { memberNames: used, readNames: argumentsAt?.memberNames });
-    return { files, environment: model.environment, wrappers: types.wrappers(), consumerMethods: types.consumerMethods };
+    return { files, environment: model.environment, wrappers: types.wrappers(), consumerMethods: types.consumerMethods, read };
   };
   try {
     return typed(memberNames);
@@ -242,9 +243,12 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     const facts = { argumentsAt, memberNames,
       usedNames: consumerMethods => new Set(inputs.flatMap(input => [...usedNames(input, consumerMethods)])) };
     const typed = given => typedPackage(pkg, names, given);
+    const identity = [pkg.name, pkg.folder, pkg.entry, pkg.types, [...pkg.packages], builtinPackages, names && [...names],
+      // (What the program uses beyond its declarations, written into them and its modules: src/undeclared-members.mjs.)
+      pkg.typesText, pkg.edited];
     const { files, environment: reads, wrappers: handles, consumerMethods } = pkg.views?.length
       ? typed({ argumentsAt, memberNames, used: facts.usedNames })
-      : typedOnce([pkg.name, pkg.folder, pkg.entry, pkg.types, [...pkg.packages], builtinPackages, names && [...names]], facts, typed);
+      : typedOnce(identity, facts, typed, packageStore(pkg, identity));
     for (const [name, text] of consumerMethods) {
       const source = name.getSourceFile();
       if (!edits.has(source)) edits.set(source, []);

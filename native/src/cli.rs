@@ -160,6 +160,8 @@ fn convert(arguments: Vec<OsString>) -> Result<ExitCode, String> {
         .arg(&front_end)
         .args(arguments)
         .env("TS_TO_RUST_EMITTER", emitter)
+        // (Beside the front end, whose folder is named after its content.)
+        .env("TS_TO_RUST_PACKAGE_DIR", front_end.with_file_name("packages"))
         .status()
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
