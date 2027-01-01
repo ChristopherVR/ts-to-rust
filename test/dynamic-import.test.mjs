@@ -1164,6 +1164,22 @@ export const TEXT = [...FIRST].length + ':' + sum() + ':' + new Uint8Array(POWER
   'second.ts': "import { KINDS } from './kinds.js';\nexport const SECOND = [...KINDS.values()].map(value => value + '!').join('');\n",
 }, ['run'], ['run: a,b,p,true,false5:7:1-2-43/x!y!']));
 
+// (`unfrozen` asserts that something read-only may change, which could have been `CODES`.)
+test('a constant read under an asserted read-only type is the same whenever it is read', t => traces(t, `
+export const started = Date.now();
+const frozen: readonly number[] = [1, 2];
+const unfrozen = (): number => (frozen as number[]).length;
+export async function run(): Promise<string> {
+  const { BY_LENGTH, isCode } = await import('./lexemes.js');
+  const { check } = await import('./other.js');
+  return BY_LENGTH.join() + isCode('#N/A') + check('x') + unfrozen();
+}
+`, {
+  'model.ts': "export const CODES = ['#N/A', '#REF!', '#SPILL!'] as const;\nexport const isCode = (value: string): boolean => (CODES as readonly string[]).includes(value);\n",
+  'lexemes.ts': "import { CODES, isCode } from './model.js';\nexport const BY_LENGTH = [...CODES].sort((a, b) => b.length - a.length);\nexport { isCode };\n",
+  'other.ts': "import { isCode } from './model.js';\nexport const check = (value: string): boolean => isCode(value);\n",
+}, ['run'], ['run: #SPILL!,#REF!,#N/Atruefalse2']));
+
 // (Making the Map calls `by`, but none of the functions it returns: `sum` runs after the load.)
 const METHODS = `import { sum } from './sum.js';
 type Check = (values: readonly number[]) => string;
@@ -1200,6 +1216,9 @@ test('code of a module only import() loads that something outside it can see fai
       'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
   ['a read-only list asserted to change', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
     { 'data.ts': "export const list: readonly number[] = [1];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { (list as number[]).push(2); }",
+      'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
+  ['a list asserted to be another and kept', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
+    { 'data.ts': "export const list: readonly number[] = [1];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { const items = list as number[]; items.push(2); }",
       'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
   ['a list that changes, taken from an object', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
     { 'data.ts': "export const { list }: { list: number[] } = { list: [1] };", 'other.ts': "import { list } from './data.js';\nexport function change(): void { list.push(2); }",

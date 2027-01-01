@@ -15,6 +15,8 @@ release workflow uses it as the GitHub release notes.
   that code, also without the parameter types of functions nothing calls. A large program that imports
   a few functions of many is also refused or converted sooner.
 - `const table = [f, g] as const` in module code that runs in `init()` converts.
+- Code of a module `import()` loads may use a constant of another module that is read under an
+  asserted read-only type, `(CODES as readonly string[]).includes(text)`.
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has
   top-level code.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.

@@ -87,6 +87,12 @@ export function createUnchangedConstants({ checker, modules, canonical, isLibrar
       if (primitive(type)) return true;
       const { parent } = node;
       if (ts.isTypeOfExpression(parent)) return true;
+      // (`(CODES as readonly string[]).includes(text)`: what is done with it under that type counts.)
+      if (ts.isAsExpression(parent) && !ts.isConstTypeReference(parent.type) && all(type, primitive)
+          && all(checker.getTypeAtLocation(parent), primitive) && !primitive(checker.getTypeAtLocation(parent))) {
+        node = parent;
+        continue;
+      }
       if (ts.isSpreadElement(parent) || ts.isForOfStatement(parent) && parent.expression === node) return kept(type);
       if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
         const call = parent.parent;

@@ -91,9 +91,10 @@ The 40 application-style programs in [`test/scenarios`](https://github.com/Chris
 
 - Async functions typed with `any` passed as a function value and awaited (user-written functions/methods with `any` parameters and return types, and abstract generic base classes whose non-overridden methods wrap `this` in a subclass at a larger type such as `abstract class Schema<T> { array(): Schema<T[]> { return new ArraySchema<T>(this); } }`, are now supported).
 
+A program refused for something unsupported is converted again without the functions, methods and `instanceof` branches that no run can reach from the entry module's exports, `main` and the code that runs while modules load. Anything reached in a way the compiler does not follow (a computed member, a namespace or class used as a value, a decorator, an accessor, a conversion to a primitive) counts as reached, so an unsupported feature in such code still fails the conversion.
+
 ## Trust
 
-- A program refused for something unsupported is converted again without the functions, methods and `instanceof` branches that no run can reach from the entry module's exports, `main` and the code that runs while modules load. Anything reached in a way the compiler does not follow (a computed member, a namespace or class used as a value, a decorator, an accessor, a conversion to a primitive) counts as reached, so an unsupported feature in such code still fails the conversion.
 - The compiler never runs the program it converts, with two exceptions. Module data computed at compile time runs in a fresh, deterministic Node `vm` context, which is not a security boundary (Node's `vm` module does not isolate untrusted code). The initialization of packages compiled from JavaScript is interpreted by the compiler's own evaluator (`src/js-eval.mjs`), which accepts only a deterministic subset without I/O. Compile only sources you trust, as you would when running their build scripts.
 - The compiler does not run project build scripts, bundler configuration, plugins or package managers.
 
