@@ -5626,6 +5626,44 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       then: { kind: 'union', op: 'truthy', value: { kind: 'variable', name }, type: 'bool' } }, right: FALSE };
   }
 
+  // `{ base: base! }` where `base` of the object may be null itself: JavaScript puts the null there
+  // (the assertion checks nothing). The value of `x!` for a place written in the program whose type
+  // has what `x` may be empty with; undefined where only the present value has a place.
+  function passedEmpty(node, value) {
+    const inner = nullishOf(value.type) ?? definedOf(value.type);
+    // (An element read so proves the element present: src/array-bounds.mjs.)
+    if (!inner || ts.isElementAccessExpression(stripParens(node.expression))) return undefined;
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isConditionalExpression(use.parent) && use.parent.condition !== use) use = use.parent;
+    const { parent } = use;
+    const declaredCall = () => {
+      const declaration = checker.getResolvedSignature(parent)?.declaration;
+      return declaration && !declaration.getSourceFile().isDeclarationFile;
+    };
+    if (!(ts.isPropertyAssignment(parent) && parent.initializer === use || ts.isReturnStatement(parent)
+        || ts.isArrowFunction(parent) || ts.isArrayLiteralExpression(parent)
+        || (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(use) && declaredCall())) return undefined;
+    const place = checker.getContextualType(use);
+    const has = (type, flag) => (type.isUnion() ? type.types : [type]).some(part => part.flags & flag);
+    // (The contextual type of an optional property leaves its undefined out.)
+    const object = ts.isPropertyAssignment(parent) && checker.getContextualType(parent.parent);
+    const name = ts.isPropertyAssignment(parent) && checker.getSymbolAtLocation(parent.name)?.name;
+    const optional = object && (object.isUnion() ? object.types : [object])
+      .some(part => name !== undefined && checker.getPropertyOfType(part, name)?.flags & ts.SymbolFlags.Optional);
+    if (!place || !optional && !has(place, ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return undefined;
+    const from = checker.getTypeAtLocation(node.expression);
+    const kept = flag => !has(from, flag) || has(place, flag) || optional && flag === ts.TypeFlags.Undefined;
+    const held = valueType(place);
+    const type = !optional || !held || nullishOf(held) ? held : !definedOf(held) ? optionalOf(held)
+      : has(place, ts.TypeFlags.Null) ? `nullish<${definedOf(held)}>` : held;
+    if (kept(ts.TypeFlags.Null) && kept(ts.TypeFlags.Undefined)) {
+      // (What is held as `T | null` is the same as what is held as `T | undefined`.)
+      return has(from, ts.TypeFlags.Null | ts.TypeFlags.Undefined) && type === value.type ? value : undefined;
+    }
+    return nullishOf(value.type) && has(from, ts.TypeFlags.Null) && kept(ts.TypeFlags.Null) && type === optionalOf(inner)
+      && !insideCaughtBlock(node) ? { type, ir: { kind: 'unwrap', value: value.ir } } : undefined;
+  }
+
   // The collection kinds a collection holds inside, outermost first.
   function heldKinds(type) {
     const kinds = [];
@@ -10761,6 +10799,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
+      const passed = passedEmpty(node, value);
+      if (passed) return passed;
       // `x!.f` in a try block with a catch clause: reading `f` of `undefined` (or `null`) throws
       // a TypeError the catch clause sees.
       const read = (definedOf(value.type) || nullishOf(value.type)) && (insideCaughtBlock(node) || caughtCalls(node)) && readProperty(node);

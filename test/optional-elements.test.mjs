@@ -26,3 +26,28 @@ test('a destructured element that may be missing needs a type that admits it', a
     ['nested', 'interface P { text: string }\nexport function f(ps: (P | undefined)[]): string { const [{ text }] = ps as P[]; return text; }\n', /./u],
   ]);
 });
+
+const ASSERTED = `
+interface P { text: string }
+interface Three { base: P | null; mine?: P | null; theirs: P | undefined; n: number | null }
+function pick(list: (P | null)[]): Three { const [base, mine, theirs] = list; const last = list[3];
+  return { base: base!, mine: mine!, theirs: last === null ? undefined : last!, n: theirs ? 1 : null }; }
+function first(x: P | null): P | null { return x!; }
+function or(x: P | null | undefined, y: P | null): string { const z = first(x!) ?? y; return z === null ? 'null' : z.text; }
+function opt(x?: number): string { return x === undefined ? 'none' : String(x); }
+function pass(x: number | undefined): string { return opt(x!) + opt((x)!); }
+function many(x: P | null, y: P | null): number { const all: (P | null)[] = [x!, y!]; return all.filter(p => p === null).length; }
+function caught(x: string | null): string | null { try { return x!; } catch { return 'caught'; } }
+const arrow = (x: number | null): number | null => x!;
+function dflt(x: number = 4): number { return x; }
+function defaulted(x: number | undefined): number { return dflt(x!); }
+export function main(): string {
+  return [JSON.stringify(pick([{ text: 'a' }, null])), JSON.stringify(pick([null, { text: 'b' }, { text: 'c' }, null])), or(null, { text: 'q' }), or({ text: 'r' }, null), or(null, null),
+    pass(undefined), pass(2), many(null, { text: 't' }), String(caught(null)), caught('k'), String(arrow(null)), arrow(3), defaulted(undefined), defaulted(1)].join('|');
+}
+`;
+
+test('an asserted value keeps null and undefined where its place takes them', async t => {
+  await compareStrings(t, ASSERTED, ['main']);
+  await compareStrings(t, ASSERTED, ['main'], {}, false, { exactOptionalPropertyTypes: true });
+});

@@ -1569,6 +1569,9 @@ Host APIs:
   stopped.
 - `const [a, b] = list` converts for arrays whose elements may be `undefined` or `null`, also with
   default values; a missing element is `undefined` where the list holds `null`.
+- `x!` given to a place of the program whose type takes the `null` or `undefined` that `x` may hold
+  (`{ base: base! }` where `base` of the object may be `null`, an argument, a returned value or an array
+  element) passes it on, as JavaScript does; the program stopped.
 
 ## 0.1.0
 
