@@ -17882,6 +17882,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           callback: { element: name, type: wanted, body: [{ kind: 'return', value: kept }] } }
           : { kind: 'optionalchain', input: ir, name, then: { kind: 'some', value: kept } } };
       }
+      // How many there are does not depend on what they are.
+      if (op === 'filter' && ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'length') return { type: arrayOf(element), ir };
       if (wanted && recordOf(wanted)) fail(node, `the elements ${op} keeps have a narrower type than those of the array; give the array that type, or make them with map`);
     }
     const mapped = typedMap ? { kind: 'typednew', type: typedMap, source: ir } : ir;

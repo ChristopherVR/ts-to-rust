@@ -168,5 +168,8 @@ export function constantBindings(node, list, { checker }) {
   if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return;
   const type = checker.getTypeAtLocation(key);
   if (!type.isStringLiteral() || !isName(type.value)) return;
+  // (What a module chosen at run time exports is read by the keys written there.)
+  const holder = node.parent.parent, source = ts.isVariableDeclaration(holder) && holder.initializer && strip(holder.initializer);
+  if (source && ts.isAwaitExpression(source) && ts.isCallExpression(strip(source.expression)) && strip(source.expression).expression.kind === ts.SyntaxKind.ImportKeyword) return;
   list.push({ start: node.propertyName.getStart(), end: node.propertyName.end, text: type.value });
 }

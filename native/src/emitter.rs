@@ -16120,10 +16120,36 @@ fn without_parens(rust: &str) -> &str {
     }
 }
 
+/// Whether the Rust is one call of a sort whose comparison may fail.
+fn is_failing_sort(rust: &str) -> bool {
+    let Some(given) = ["try_sorted_by(", "try_merge_sorted_by("]
+        .iter()
+        .find_map(|name| {
+            rust.strip_prefix("self::__tsr_array_ops::")?
+                .strip_prefix(name)
+        })
+    else {
+        return false;
+    };
+    let mut depth = 1_usize;
+    for (index, char) in given.char_indices() {
+        match char {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return index + 1 == given.len();
+        }
+    }
+    false
+}
+
 /// `Ok(value)`, or the `Result` itself where `value` is a list collected from a callback that may
-/// fail, with its `?`.
+/// fail, or a sort that may, with its `?`.
 fn succeeded(value: &str) -> String {
     match value.strip_suffix('?') {
+        Some(result) if is_failing_sort(result) => result.to_owned(),
         Some(result)
             if result.ends_with(".collect::<::core::result::Result<::std::vec::Vec<_>, _>>()")
                 && !result.contains('?')

@@ -31897,6 +31897,8 @@ function constantBindings(node, list, { checker }) {
   if (!typescript_default.isIdentifier(key) && !typescript_default.isStringLiteralLike(key)) return;
   const type = checker.getTypeAtLocation(key);
   if (!type.isStringLiteral() || !isName(type.value)) return;
+  const holder = node.parent.parent, source = typescript_default.isVariableDeclaration(holder) && holder.initializer && strip5(holder.initializer);
+  if (source && typescript_default.isAwaitExpression(source) && typescript_default.isCallExpression(strip5(source.expression)) && strip5(source.expression).expression.kind === typescript_default.SyntaxKind.ImportKeyword) return;
   list.push({ start: node.propertyName.getStart(), end: node.propertyName.end, text: type.value });
 }
 
@@ -95959,6 +95961,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           callback: { element: name, type: wanted, body: [{ kind: "return", value: kept }] }
         } : { kind: "optionalchain", input: ir2, name, then: { kind: "some", value: kept } } };
       }
+      if (op === "filter" && typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name.text === "length") return { type: arrayOf(element), ir: ir2 };
       if (wanted && recordOf(wanted)) fail2(node, `the elements ${op} keeps have a narrower type than those of the array; give the array that type, or make them with map`);
     }
     const mapped = typedMap ? { kind: "typednew", type: typedMap, source: ir2 } : ir2;
