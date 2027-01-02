@@ -136,13 +136,24 @@ const withoutBody = node => {
   return { start: code.getStart(node.getSourceFile()), end: code.end, text: NEVER };
 };
 
+// Whether a module's statement does or exports something when it runs, other than as a function no
+// `export` is written on.
+function hasRunningCode(statement) {
+  if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isImportDeclaration(statement)
+      || ts.isExportDeclaration(statement) || ts.isEmptyStatement(statement)) return false;
+  if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) return true;
+  return !(ts.isFunctionDeclaration(statement)
+    || ts.isVariableStatement(statement) && statement.declarationList.declarations.every(item => moduleFunction(item)));
+}
+
 // A function of no parameters in place of `node`; undefined for a generator or a function without a name.
 function emptied(node) {
   const named = nameOf(node);
   if (!named?.name || node.asteriskToken) return undefined;
   const source = node.getSourceFile(), statement = named === node ? node : named.parent.parent;
-  // (One that no export names is left out.)
-  if (ts.isSourceFile(statement.parent) && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)
+  // (One that no export names is left out. Where nothing but types would be left it stays, for the
+  // module to be refused as one that exports nothing: its `export` may have been forgotten.)
+  if (ts.isSourceFile(statement.parent) && source.statements.some(hasRunningCode) && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)
       && (named === node || named.parent.declarations.length === 1)
       && !source.statements.some(other => ts.isExportDeclaration(other) && !other.moduleSpecifier && other.exportClause && ts.isNamedExports(other.exportClause)
         && other.exportClause.elements.some(item => (item.propertyName ?? item.name).text === named.name.text))) {

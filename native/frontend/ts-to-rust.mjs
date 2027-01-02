@@ -62485,11 +62485,16 @@ var withoutBody = (node) => {
   const code = node.body ?? node;
   return { start: code.getStart(node.getSourceFile()), end: code.end, text: NEVER };
 };
+function hasRunningCode(statement) {
+  if (typescript_default.isInterfaceDeclaration(statement) || typescript_default.isTypeAliasDeclaration(statement) || typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement) || typescript_default.isEmptyStatement(statement)) return false;
+  if (statement.modifiers?.some((modifier2) => modifier2.kind === K63.ExportKeyword)) return true;
+  return !(typescript_default.isFunctionDeclaration(statement) || typescript_default.isVariableStatement(statement) && statement.declarationList.declarations.every((item) => moduleFunction(item)));
+}
 function emptied(node) {
   const named3 = nameOf(node);
   if (!named3?.name || node.asteriskToken) return void 0;
   const source = node.getSourceFile(), statement = named3 === node ? node : named3.parent.parent;
-  if (typescript_default.isSourceFile(statement.parent) && !statement.modifiers?.some((modifier2) => modifier2.kind === K63.ExportKeyword) && (named3 === node || named3.parent.declarations.length === 1) && !source.statements.some((other) => typescript_default.isExportDeclaration(other) && !other.moduleSpecifier && other.exportClause && typescript_default.isNamedExports(other.exportClause) && other.exportClause.elements.some((item) => (item.propertyName ?? item.name).text === named3.name.text))) {
+  if (typescript_default.isSourceFile(statement.parent) && source.statements.some(hasRunningCode) && !statement.modifiers?.some((modifier2) => modifier2.kind === K63.ExportKeyword) && (named3 === node || named3.parent.declarations.length === 1) && !source.statements.some((other) => typescript_default.isExportDeclaration(other) && !other.moduleSpecifier && other.exportClause && typescript_default.isNamedExports(other.exportClause) && other.exportClause.elements.some((item) => (item.propertyName ?? item.name).text === named3.name.text))) {
     return { start: statement.getStart(source, true), end: statement.end, text: "" };
   }
   const async = Boolean(node.modifiers?.some((modifier2) => modifier2.kind === K63.AsyncKeyword));
