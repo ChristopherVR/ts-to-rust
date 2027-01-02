@@ -16385,7 +16385,11 @@ fn succeeded(value: &str) -> String {
 /// The value an optional expression holds: `items[i as usize]` for the element of an array at a
 /// whole number, which stops the program too where there is none.
 fn defined_value(rust: &str, ty: Scalar) -> String {
-    element_read(rust, ty.is_owned()).unwrap_or_else(|| format!("{rust}.expect({UNWRAP_MESSAGE})"))
+    // (A function is called or lent out as a value of its own.)
+    Some(rust)
+        .filter(|_| !ty.has_function())
+        .and_then(|rust| element_read(rust, ty.is_owned()))
+        .unwrap_or_else(|| format!("{rust}.expect({UNWRAP_MESSAGE})"))
 }
 
 /// The element of an array an optional read is of, read by indexing.

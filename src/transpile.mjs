@@ -3785,6 +3785,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       // A `void` element (`Promise.all([f(), g()])` of promises of nothing) holds `undefined`.
       // A function element is an owned function value (`Object.entries` of a namespace's functions).
       const field = element.flags === ts.TypeFlags.Void ? 'unit' : toFunc(rooted(ownedType(element)));
+      // (The array of `[node.id, []]` is what the pair is used as says.)
+      if (checker.isArrayType(element) && checker.getTypeArguments(element)[0].flags & ts.TypeFlags.Never) return undefined;
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) return undefined;
       fields.push({ name: '_' + index, type: field });
     }
@@ -12070,7 +12072,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
               const held = definedOf(field.type) ?? field.type;
               if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
             }
-          } else sharedFields(sourceFields.filter(field => fieldOf(field.name) && !overwritten(field.name)), spread);
+          } else if (sharedRecordOf(type)) sharedFields(sourceFields.filter(field => fieldOf(field.name) && !overwritten(field.name)), spread);
           const sourceType = member?.part ?? checker.getNonNullableType(checker.getTypeAtLocation(part?.source ?? spread));
           noteFlow(input.type, type, spread);
           for (const field of fields) {

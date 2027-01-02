@@ -408,6 +408,14 @@ export function f(): string {
   const config: Config = { opts: { a: 1 }, n: 1 }; const made = full(config); made.opts.b = 2; made.seen = true;
   return JSON.stringify([it, two, rest, table, wide, config, made]) + wide.seen.size;
 }
+interface Third { id: number; tags: string[]; z?: number }
+class Box { item: Noted; constructor(it: Item) { this.item = { ...it, note: 'n' }; } add(s: string): void { this.item.tags.push(s); } }
+export function h(): string {
+  const it: Item = { id: 1, tags: ['a'] }; const two: Noted = { ...it, id: 2 }; const three: Third = { ...two, id: 3 }; three.tags.push('b'); three.z = 1;
+  const box = new Box(it); box.add('k'); const held = two.tags; held.push('v');
+  const nodes = [{ id: 'a' }, { id: 'b' }]; const out: Map<string, string[]> = new Map(nodes.map(node => [node.id, []])); out.get('a')!.push('z');
+  return JSON.stringify([it, two, three, box.item]) + out.get('a')!.length + out.get('b')!.length;
+}
 export function g(): string {
   const it: Item = { id: 1, tags: ['a'] }; const assigned: Noted = Object.assign({}, it, { note: 'n' }); assigned.tags.push('b');
   return it.tags.join() + assigned.tags.join();
@@ -422,7 +430,7 @@ export function f(): string {
   return evs.map(log).join() + keys;
 }
 `;
-test('objects made by spreads and rest share the collections of what they copy', t => compareStrings(t, SPREAD_COLLECTIONS, ['f', 'g']));
+test('objects made by spreads and rest share the collections of what they copy', t => compareStrings(t, SPREAD_COLLECTIONS, ['f', 'g', 'h']));
 test('unions are taken apart with rest and for...in', t => compareStrings(t, UNION_RESTS, ['f']));
 
 test('forms whose missing values could not be told are refused', async t => {

@@ -84449,6 +84449,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const fields2 = [];
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
       const field = element.flags === typescript_default.TypeFlags.Void ? "unit" : toFunc(rooted(ownedType(element)));
+      if (checker.isArrayType(element) && checker.getTypeArguments(element)[0].flags & typescript_default.TypeFlags.Never) return void 0;
       if (!field || field === "bytes" || field === "dataview" || hasFn(field)) return void 0;
       fields2.push({ name: "_" + index, type: field });
     }
@@ -91347,7 +91348,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
               const held2 = definedOf(field2.type) ?? field2.type;
               if (isCollection(held2)) failShared(spread, shareableKind(held2), "spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set");
             }
-          } else sharedFields(sourceFields.filter((field2) => fieldOf(field2.name) && !overwritten(field2.name)), spread);
+          } else if (sharedRecordOf(type)) sharedFields(sourceFields.filter((field2) => fieldOf(field2.name) && !overwritten(field2.name)), spread);
           const sourceType = member?.part ?? checker.getNonNullableType(checker.getTypeAtLocation(part?.source ?? spread));
           noteFlow(input.type, type, spread);
           for (const field2 of fields2) {
