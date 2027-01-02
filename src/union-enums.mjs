@@ -25,7 +25,8 @@ export function variantNames(values, tag = 'kind') {
   for (const value of values) {
     // (A string with letters Rust names are not made of here keeps the union a struct.)
     if (/[^\x00-\x7f]/u.test(value)) return undefined;
-    const name = pascal(value);
+    // (`UTC` is Utc, as Rust writes an acronym.)
+    const written = pascal(value), name = /^[A-Z]{3,}$/u.test(written) ? written[0] + written.slice(1).toLowerCase() : written;
     const base = /^[A-Z]/u.test(name) && name !== 'Self' ? name : pascal(tag) + name;
     if (!/^[A-Z][A-Za-z0-9]*$/u.test(base)) return undefined;
     let unique = base;

@@ -145,28 +145,13 @@ const SHADES: &[u16] = js!(" .:-=+*#%@");
 pub fn ascii_art(view: &View) -> Vec<u16> {
     // A character cell is about twice as tall as it is wide: sample every other row of a view
     // twice as tall.
-    let cells: View = {
-        let property4 = view.center_x;
-        {
-            let property3 = view.center_y;
-            {
-                let property2 = view.span;
-                {
-                    let property1 = view.width;
-                    {
-                        let property0 = view.max_iterations;
-                        View {
-                            center_x: property4,
-                            center_y: property3,
-                            span: property2,
-                            width: property1,
-                            height: view.height * 2.0,
-                            max_iterations: property0,
-                        }
-                    }
-                }
-            }
-        }
+    let cells: View = View {
+        center_x: view.center_x,
+        center_y: view.center_y,
+        span: view.span,
+        width: view.width,
+        max_iterations: view.max_iterations,
+        height: view.height * 2.0,
     };
     let mut lines: Vec<Vec<u16>> = Vec::new();
     {

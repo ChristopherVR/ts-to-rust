@@ -25304,11 +25304,10 @@ pub mod __tsr_host_fs;
 #[path = "docx_summary/runtime/host_console.rs"]
 pub mod __tsr_host_console;
 
+pub type __TsrFn17 = Func<dyn Fn(Vec<u16>, __tsr_js::Object) -> Result<(), Error> + Send + Sync>;
 #[allow(clippy::all, clippy::pedantic)]
 #[path = "docx_summary/runtime/dyn.rs"]
 pub mod __tsr_dyn;
-
-pub type __TsrFn17 = Func<dyn Fn(Vec<u16>, __tsr_js::Object) -> Result<(), Error> + Send + Sync>;
 
 #[path = "docx_summary/runtime/func.rs"]
 pub mod __tsr_func;

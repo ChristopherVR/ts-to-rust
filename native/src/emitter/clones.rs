@@ -46,7 +46,7 @@ impl Emitter<'_> {
         };
         let (from, ty) = if let Some((place, ty)) = self.place(value, scope)? {
             // (A narrowed optional place, `x.as_ref().expect(..)`, is a reference already.)
-            let borrowed = matches!(value, Expr::Unwrap { .. })
+            let borrowed = super::is_reference(value, &place)
                 || matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
             (
                 if borrowed {
@@ -184,6 +184,52 @@ impl Emitter<'_> {
             let made = self.clone_of(element, &next, plain, depth + 1)?;
             return Ok(format!(
                 "{from}.iter().map(|{next}| {made}).collect::<::std::vec::Vec<_>>()"
+            ));
+        }
+        if let Some((name, variants)) = self.enum_of(ty) {
+            let mut arms = Vec::new();
+            let all = self.enum_places(&name, variants)?;
+            for (path, fields) in &all {
+                let (mut changes, mut bound) = (String::new(), Vec::new());
+                for (field, held) in fields {
+                    if self.holds_handle(*held, 0)? {
+                        let made = self.clone_of(*held, &next, plain, depth + 1)?;
+                        changes += &format!("*{field} = {{ let {next} = &*{field}; {made} }}; ");
+                        bound.push(field.as_str());
+                    } else if !self.clonable_value(*held) {
+                        return invalid(format!("structuredClone cannot copy {held}"));
+                    }
+                }
+                if !bound.is_empty() {
+                    let rest = if bound.len() < fields.len() {
+                        ", .."
+                    } else {
+                        ""
+                    };
+                    let pattern = format!("{path} {{ {}{rest} }}", bound.join(", "));
+                    arms.push((pattern, changes));
+                }
+            }
+            let copy = format!("__tsr_record_{depth}");
+            let change = match arms.as_slice() {
+                [(pattern, changes)] if all.len() > 1 => {
+                    format!("if let {pattern} = &mut {copy} {{ {changes}}}")
+                }
+                _ => {
+                    let other = if arms.len() < all.len() {
+                        "_ => {} "
+                    } else {
+                        ""
+                    };
+                    let arms: String = arms
+                        .iter()
+                        .map(|(pattern, changes)| format!("{pattern} => {{ {changes}}} "))
+                        .collect();
+                    format!("match &mut {copy} {{ {arms}{other}}}")
+                }
+            };
+            return Ok(format!(
+                "{{ let mut {copy} = {from}.clone(); {change} {copy} }}"
             ));
         }
         if let Some(fields) = ty

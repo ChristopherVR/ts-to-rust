@@ -410,3 +410,68 @@ test('an array read later under another name is not moved into an object', t => 
     console.log(count([1, 2]));
   `);
 });
+
+test('copies with changed fields read in order, without locals for what is copied', t => {
+  const rust = script(t, `
+interface Run { text: string; bold?: boolean; tags: string[]; image?: { alt: string } | undefined }
+let calls = 0;
+function label(alt: string): string { calls++; return alt + calls; }
+function copy(run: Run): Run { return { ...run, image: run.image ? { ...run.image, alt: label(run.image.alt) } : undefined }; }
+function mapped(runs: Run[], f: (s: string) => string): Run[] { return runs.map(run => ({ ...run, text: f(run.text) })); }
+function second(run: Run): Run { return { ...run, text: label('a'), tags: [label('b')] }; }
+const r: Run = { text: 'a', tags: ['x'], image: { alt: 'b' } };
+console.log(JSON.stringify([copy(r), mapped([r], s => s + s), second(r)]), calls);
+`);
+  assert.doesNotMatch(rust, /\{ let property\d+ = [\w.()]+;\s*\{/u);
+  assert.match(rust, /bold: run\.bold\(\), tags: run\.tags\(\), image: run\.image\(\), text: f\(/u);
+});
+
+test('an object put in a list beside a list of its type is shared from the start', t => {
+  script(t, `
+interface Run { text: string; tags: string[] }
+function renamed(run: Run): Run { return { ...run, text: 'z' }; }
+function tags(run: Run): string[] { return run.tags; }
+const r: Run = { text: 'a', tags: ['x'] };
+console.log(JSON.stringify([r, [renamed(r)]]), tags(r).length);
+`);
+});
+
+test('enums of unions are lent, copied in depth and named without acronyms', t => {
+  const rust = script(t, `
+type Effect = { kind: 'glow'; radius: number; color?: { v: string; mods: string[] } } | { kind: 'soft'; radius: number } | { kind: 'blur'; names: string[]; zone: 'UTC' | 'local' };
+interface Shape { id: number; effects: Effect[]; main?: Effect }
+function size(text: string, sizes: Map<string, number>): number { if (text === '') return 0; return sizes.get(text) ?? text.length; }
+type Cmd = { kind: 'move'; x: string; y: string } | { kind: 'close' };
+function draw(cmds: Cmd[], sizes: Map<string, number>): string {
+  const out: string[] = [];
+  for (const cmd of cmds) { switch (cmd.kind) { case 'move': { const x = size(cmd.x, sizes), y = size(cmd.y, sizes); out.push('M ' + x + ' ' + y); break; } case 'close': out.push('Z'); } }
+  return out.join(' ');
+}
+const s: Shape = { id: 1, effects: [{ kind: 'glow', radius: 2, color: { v: 'red', mods: ['a'] } }, { kind: 'soft', radius: 1 }], main: { kind: 'blur', names: ['q'], zone: 'UTC' } };
+const t = structuredClone(s); t.id = 9;
+for (const e of t.effects) if (e.kind === 'glow' && e.color) { e.color.mods.push('b'); e.color.v = 'blue'; }
+for (const shape of [s, t]) for (const e of shape.effects) if (e.kind === 'glow') console.log(shape.id, e.radius, e.color?.v, e.color?.mods.join());
+if (t.main?.kind === 'blur') console.log(t.main.names.length, t.main.zone === 'UTC');
+console.log(draw([{ kind: 'move', x: 'a', y: 'bcd' }, { kind: 'close' }], new Map([['a', 7]])));
+`);
+  assert.match(rust, /\bUtc\b/u);
+});
+
+test('a function type that takes unknown has its runtime where nothing calls it', t => {
+  script(t, `
+interface Limits { size: number; createOpenError?: (cause: unknown) => Error }
+function size(l: Limits): number { return l.size; }
+console.log(size({ size: 3 }));
+`);
+});
+
+test('a variant may hold undefined where one instance of its generic union says so', t => {
+  script(t, `
+type Res<T> = { ok: true; value: T } | { ok: false; error: string };
+function good<T>(value: T): Res<T> { return { ok: true, value }; }
+function inner(n: number): Res<number> { return n < 0 ? { ok: false, error: 'neg' } : good(n); }
+function maybe(n: number): Res<number | undefined> { return n > 1 ? good<number | undefined>(undefined) : n > 0 ? { ok: true, value: undefined } : inner(n); }
+function show(r: Res<number | undefined>): string { return r.ok ? 'v' + String(r.value) + (r.value === undefined) : r.error; }
+console.log(show(maybe(2)), show(maybe(1)), show(maybe(0)), show(maybe(-1)), inner(3).ok);
+`);
+});

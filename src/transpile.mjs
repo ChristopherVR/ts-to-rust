@@ -3725,8 +3725,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // The instantiations of a generic alias with the same fields are one record.
     const shapeKey = generic ? `${union.aliasSymbol.name}:${JSON.stringify(list)}` : undefined;
     if (shapeKey && !pending.name && genericUnionRecords.has(shapeKey)) {
-      if (!open) recordsByType.set(key, genericUnionRecords.get(shapeKey));
-      return genericUnionRecords.get(shapeKey);
+      const same = genericUnionRecords.get(shapeKey);
+      // (`Result<string | undefined>` is the record of `Result<string>`, whose value may then be missing.)
+      const tags = unionTags.get(recordOf(same));
+      for (const member of tags ? members : []) {
+        const value = checker.getTypeOfSymbol(checker.getPropertyOfType(member, tags.tag));
+        const known = tags.members.find(item => item.value === (tags.boolean ? checker.typeToString(value) : value.value));
+        if (known) known.required = known.required.filter(field => alwaysHeld(member).includes(field));
+      }
+      if (!open) recordsByType.set(key, same);
+      return same;
     }
     const name = pending.name ?? unionRecordName(union);
     const made = { name, fields: list };
@@ -3752,10 +3760,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           checker.getPropertiesOfType(member).map(own => ({ name: own.name, decl: declared(own) }))),
         value: kinds[index], fields: checker.getPropertiesOfType(member).map(property => property.name),
         // (Those it always has, whether or not the others do.)
-        required: checker.getPropertiesOfType(member).filter(property => {
-          const type = ownedType(checker.getTypeOfSymbol(property));
-          return !(property.flags & ts.SymbolFlags.Optional) && type && !definedOf(type) && !nullishOf(type);
-        }).map(property => property.name) })) });
+        required: alwaysHeld(member) })) });
     }
     if (!discriminant && !relativePart) looseUnionRecords.add(name);
     if (recursiveRecords.has(name)) shareRecord(name, undefined, { mutated: false });
@@ -3773,6 +3778,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return result;
   }
   const genericUnionRecords = new Map();
+
+  // The fields an object of the type `member` always has a value for.
+  function alwaysHeld(member) {
+    return checker.getPropertiesOfType(member).filter(property => {
+      const type = ownedType(checker.getTypeOfSymbol(property));
+      return !(property.flags & ts.SymbolFlags.Optional) && type && !definedOf(type) && !nullishOf(type);
+    }).map(property => property.name);
+  }
 
   // A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`,
   // ...: fixed length, every element required, read by literal index or destructuring.
@@ -3868,6 +3881,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // The fields of the class a record compiles to can have names of their own.
     for (const [name, info] of sharedRecords) {
       recordList.find(record => record.name === name).fields.forEach(field => {
+        // (A shared object's collection is read through `load`, which checks that it may be.)
+        if (isCollection(definedOf(field.type) ?? field.type) && (propertyReads.get(field) ?? []).some(read => read.kind === 'field')
+            && identityRequests.late(name)) {
+          fail(entry, `objects with the collection ${field.name} are shared by a type used after they were read`);
+        }
         const { ir } = info.members.get(field.name) ?? {};
         if (ir && ir !== field.name) for (const read of propertyReads.get(field) ?? []) if (read.kind === 'field') read.name = ir;
       });
@@ -5095,6 +5113,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (target === HELD) return widening.conceal(value, node).ir;
     // A `never[]` read as another array: both are empty. (One the program may change is refused, as
     // the `never[]` would change with it.)
+    if (value.type === 'array<unit>' && value.ir.kind === 'arrayliteral' && !value.ir.items.length) {
+      // (A new `[]` is what is expected of it.)
+      const shared = sharedCollectionOf(target), type = shared?.sharedCollection ?? target;
+      const made = elementOf(type) && { ...value.ir, type };
+      if (made) return shared ? { kind: 'objnew', class: shared.name, fields: [made] } : made;
+    }
     if (value.type === 'array<unit>' && ['field', 'variable', 'load'].includes(value.ir.kind) && elementOf(target) && !definedOf(elementOf(target))
         && !nullishOf(elementOf(target)) && ![DYN, HELD].includes(elementOf(target))) return { kind: 'arrayliteral', type: target, items: [] };
     // A slot of an array that stores holes and `undefined` (src/holes.mjs): any value, `undefined`
@@ -14085,8 +14109,6 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const chosen = names.map(name => name !== undefined && fields.find(field => field.name === name));
     let type = valueType(checker.getTypeAtLocation(node));
     if (!chosen.length || chosen.some(field => !field) || !type) return undefined;
-    // (`if (o[key] !== undefined) String(o[key])`: what takes a missing value is given what is there.)
-    if (handlesMissing(node) && !definedOf(type) && !nullishOf(type) && chosen.some(field => definedOf(field.type))) type = optionalOf(type);
     if (chosen.some(field => funcOf(definedOf(field.type) ?? field.type))) type = toFunc(type) ?? type;
     // A field of an object whose fields change is read under its lock (see `findSharedRecords`).
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
@@ -14094,9 +14116,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const name = once && '__tsr_lookup' + chainCount++;
     const object = once ? { kind: 'variable', name } : input.ir;
     const key = once ? { kind: 'variable', name: name + '_key' } : index.ir;
-    const read = field => coerce(narrowRead({ type: field.type, ir: shared
+    const values = new Map(chosen.map(field => [field, narrowRead({ type: field.type, ir: shared
       ? { kind: 'load', target: { kind: 'field', object, field: shared.members.get(field.name).ir } }
-      : recordRead(field, object) }, node), type, node);
+      : recordRead(field, object) }, node)]));
+    // (`if (o[key] !== undefined) String(o[key])`: what takes a missing value is given what is there.)
+    if (handlesMissing(node) && !definedOf(type) && !nullishOf(type) && [...values.values()].some(value => definedOf(value.type))) type = optionalOf(type);
+    const read = field => coerce(values.get(field), type, node);
     let ir = read(chosen.at(-1));
     if (!symbol && mayBeOtherKey(node, index.ir)) {
       if (chosen.length === 1 && typeSubst.size) narrowing();

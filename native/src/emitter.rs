@@ -5,6 +5,7 @@ mod bigints;
 mod buffers;
 mod classes;
 mod clones;
+mod copies;
 mod dict_loops;
 mod dynamic;
 mod dynamic_host;
@@ -36,6 +37,7 @@ mod regexp;
 mod spills;
 mod strings;
 mod tidy;
+mod unused;
 mod variants;
 mod views;
 mod weak;
@@ -804,6 +806,8 @@ impl<'m> Emitter<'m> {
         }
         let (host_runtimes, host_crates) = emitter.host_runtimes();
         emitter.output.borrow_mut().push_str(&host_runtimes);
+        // (A function type may take or give a dynamic value.)
+        emitter.function_aliases()?;
         // `response.json()` parses with the dynamic value runtime, and performance entries
         // hold their `detail` in it.
         let dynamic_values = emitter.data_reasons
@@ -1280,7 +1284,15 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the Map and Set helper");
             }
             emitter.output.borrow_mut().push('\n');
-            emitter.output.borrow_mut().push_str(include_str!("map.rs"));
+            let values = emitter.output.borrow().contains(".map_values(");
+            let (before, rest) = include_str!("map.rs")
+                .split_once("    // @helper map_values\n")
+                .expect("a marked part");
+            let (part, after) = rest
+                .split_once("    // @end-helper\n")
+                .expect("a marked part");
+            let map = [before, if values { part } else { "" }, after].concat();
+            emitter.output.borrow_mut().push_str(&map);
             if emitter.output.borrow().contains("self::__tsr_symbol::") {
                 emitter.output.borrow_mut().push_str(
                     "\nimpl self::__tsr_map::IdentityKey for self::__tsr_symbol::Symbol {}\n",
@@ -1483,7 +1495,9 @@ impl<'m> Emitter<'m> {
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
         let output = tidy::tidy(&accessors::with_methods(&output, &handles));
+        let output = copies::with_fields_in_order(&output);
         let output = dict_loops::without_unused_pairs(output);
+        let output = unused::without_unused(&output);
         // (By the names as emitted.)
         let stems: HashMap<&str, String> = emitter
             .files
@@ -1521,7 +1535,19 @@ impl<'m> Emitter<'m> {
     /// The aliases of the owned function value types the output names (`__TsrFnN`), and the
     /// function value and cell runtimes when used.
     fn function_types(&self) -> Result<()> {
-        let mut defined = std::collections::BTreeSet::new();
+        self.function_aliases()?;
+        self.function_runtime()
+    }
+
+    /// The aliases of the function types named so far that have none yet.
+    fn function_aliases(&self) -> Result<()> {
+        let mut defined: std::collections::BTreeSet<u32> = self
+            .output
+            .borrow()
+            .split("\npub type __TsrFn")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(" = ")?.0.parse().ok())
+            .collect();
         loop {
             let pending: std::collections::BTreeSet<u32> = {
                 let output = self.output.borrow();
@@ -1556,6 +1582,10 @@ impl<'m> Emitter<'m> {
                 .expect("writing to a String cannot fail");
             }
         }
+        Ok(())
+    }
+
+    fn function_runtime(&self) -> Result<()> {
         if self.output.borrow().contains("self::__tsr_func::") {
             if self.uses_global_name("__tsr_func") {
                 return invalid("module binding conflicts with the function value helper");
@@ -8193,7 +8223,7 @@ impl<'m> Emitter<'m> {
             if let Some((place, found)) = self.place(expression, scope)?
                 && found == ty
             {
-                if matches!(expression, Expr::Unwrap { .. }) {
+                if is_reference(expression, &place) {
                     return Ok(place);
                 }
                 return Ok(format!("&{place}"));
@@ -8216,7 +8246,7 @@ impl<'m> Emitter<'m> {
         }
         if let Some((place, _)) = self.place(expression, scope)? {
             // A narrowed optional place (`x.as_ref().expect(..)`) is already a reference.
-            if matches!(expression, Expr::Unwrap { .. }) {
+            if is_reference(expression, &place) {
                 return Ok(place);
             }
             return Ok(format!("&{place}"));
@@ -16382,14 +16412,23 @@ fn succeeded(value: &str) -> String {
     }
 }
 
+/// Whether the place of an expression is a reference already: a narrowed optional value is
+/// (`x.as_ref().expect(..)`), but not what a pattern bound (`(*x)`).
+fn is_reference(expression: &Expr, place: &str) -> bool {
+    matches!(expression, Expr::Unwrap { .. })
+        && !(place.starts_with("(*") && narrowed::closing(place, 0) == Some(place.len() - 1))
+}
+
 /// The value an optional expression holds: `items[i as usize]` for the element of an array at a
 /// whole number, which stops the program too where there is none.
 fn defined_value(rust: &str, ty: Scalar) -> String {
     // (A function is called or lent out as a value of its own.)
-    Some(rust)
-        .filter(|_| !ty.has_function())
-        .and_then(|rust| element_read(rust, ty.is_owned()))
-        .unwrap_or_else(|| format!("{rust}.expect({UNWRAP_MESSAGE})"))
+    let read = if ty.has_function() {
+        None
+    } else {
+        element_read(rust, ty.is_owned())
+    };
+    read.unwrap_or_else(|| format!("{rust}.expect({UNWRAP_MESSAGE})"))
 }
 
 /// The element of an array an optional read is of, read by indexing.
@@ -16408,6 +16447,12 @@ pub(crate) fn element_read(rust: &str, owned: bool) -> Option<String> {
         && is_path(holder)
         && let Some((name, read)) = body.split_once("| ")
         && is_path(name)
+        // (An array of its own has a method for this: `xs.item(0.0)`, see `accessors`.)
+        && !["items", "elements", "contents"].iter().any(|items| {
+            read.strip_prefix("self::__tsr_array_ops::at(o.ref_")
+                .and_then(|rest| rest.strip_prefix(items))
+                .is_some_and(|rest| rest.starts_with("()"))
+        })
     {
         return Some(format!(
             "{holder}.with(|{name}| {})",

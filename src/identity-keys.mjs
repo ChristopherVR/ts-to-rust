@@ -31,6 +31,14 @@ export function createIdentityRequests({ known, wanted, recordOf, definedOf, nul
       if (kind) wanted.add(kind);
       return Boolean(kind);
     },
+    // A record got its identity after code was lowered with it as a copied value (a later type holds
+    // it in a union: `Run | Run[]`). Whether the program can be lowered again with it from the start.
+    late(name) {
+      const origin = source(name);
+      if (!origin || known.has(origin)) return false;
+      wanted.add(origin);
+      return true;
+    },
     // The TypeScript type the record type `type` was made from.
     source: type => source(recordOf(defined(type))),
     // Whether `type` is a record that has no identity yet.

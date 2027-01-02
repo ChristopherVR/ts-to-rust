@@ -48,6 +48,9 @@ fn repeats_a_word(name: &str, variants: &Variants) -> bool {
         || same(names().map(last).collect())
 }
 
+/// The path of a variant, and its fields with their types.
+type VariantPlaces = (String, Vec<(String, Scalar)>);
+
 /// A test of an enum's tag: the local, its enum and the variants (by index) it holds for.
 struct TagTest<'e> {
     local: &'e str,
@@ -394,6 +397,27 @@ impl<'m> Emitter<'m> {
             if negate { "!" } else { "" },
             Self::bare_pattern(&record, variants, variant)
         )))
+    }
+
+    /// The variants of an enum: the path of each, and its fields with their types.
+    pub(super) fn enum_places(
+        &self,
+        record: &str,
+        variants: &Variants,
+    ) -> Result<Vec<VariantPlaces>> {
+        let fields = |variant: &Variant| {
+            Self::held_fields(variants, variant)
+                .map(|name| {
+                    let (_, emitted) = self.enum_field(record, name)?;
+                    Ok((emitted.to_owned(), self.held_type(record, variant, name)?))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        variants
+            .members
+            .iter()
+            .map(|variant| Ok((format!("{record}::{}", variant.name), fields(variant)?)))
+            .collect()
     }
 
     fn bare_pattern(record: &str, variants: &Variants, variant: &Variant) -> String {

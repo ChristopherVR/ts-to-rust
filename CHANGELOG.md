@@ -20,6 +20,8 @@ release workflow uses it as the GitHub release notes.
   are types. In `[{ next: [2] }, { next: [] }]` the empty array gets the type of the one beside it.
 - An array put in an object while another name for it is still read (`console.log(list, size(), JSON.stringify({ list }))`) no longer gives Rust that does not compile.
 - Elements that TypeScript says are there (`table[round]!`, `words[(i - 3) & 7]!`) are read as `table[round as usize]` wherever the index is a whole number.
+- `JSON.stringify([item, [item]])` beside a function that copies such an item (`{ ...item, name }`) converts; it ended in an internal error.
+- A type with an unused function that takes `unknown` (`onError?: (cause: unknown) => Error`) no longer gives Rust that does not compile.
 - A key from a list written in the program (`for (const key of ['size', 'bold'] as const)`) is no longer tested against the names of its type,
   and a key such a list got through an assertion (`(KEYS as unknown as string[]).push('id')`) stops the program; it read as `undefined`.
 - Object types with keys that are no identifiers (`{ 'started-time': string; n: number }`) convert; their Rust field is `started_time`.
@@ -32,6 +34,9 @@ release workflow uses it as the GitHub release notes.
     JavaScript tools (`eslint-disable`, `@ts-expect-error`) are left out.
   - Text is written as text, `js!("unknown SKU ")`, instead of a list of numbers. The compiler works the UTF-16 out, so
     nothing is added to what the program does when it runs.
+  - A copy with changed fields is one literal, `Run { bold: run.bold, text: f(run) }`, with the fields in the order JavaScript reads them. What it
+    copied was in a local of its own for each field, one block in the other.
+  - Runtime functions and constants that nothing uses are left out.
   - Templates and `+` of strings are `join_text!(js!("unknown SKU "), sku)`, and throwing an instance of an error class is one call.
   - Each TypeScript file has its Rust file. `orders.rs` holds what the entry declares, `orders/stock/item.rs` what
     `stock/item.ts` does, and `orders/runtime/*.rs` what the program needs of JavaScript. `orders.rs` names the others, so a

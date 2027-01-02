@@ -8509,7 +8509,7 @@ impl Emitter<'_> {
         if let Some((place, ty)) = self.place(value, scope)? {
             // A borrowed parameter is already a reference, as is a narrowed optional place
             // (`x.as_ref().expect(..)`).
-            let borrowed = matches!(value, Expr::Unwrap { .. })
+            let borrowed = super::is_reference(value, &place)
                 || matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
             let reference = if borrowed { place } else { format!("&{place}") };
             return Ok((ty, format!("::std::borrow::ToOwned::to_owned({reference})")));

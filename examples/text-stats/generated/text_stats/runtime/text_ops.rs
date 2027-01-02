@@ -24,10 +24,6 @@ fn is_space(unit: u16) -> bool {
     )
 }
 
-pub(super) fn trim(text: &[u16], start: bool, end: bool) -> Vec<u16> {
-    trimmed(text, start, end).to_vec()
-}
-
 /// The part of `text` that `trim` / `trimStart` / `trimEnd` keeps, borrowed.
 pub(super) fn trimmed(text: &[u16], start: bool, end: bool) -> &[u16] {
     let mut from = 0;

@@ -274,8 +274,8 @@ console.log(first('a'), first('b'), first('z'), up('ab'), up(''), up(), up2('q')
 console.log(pick('a'), pick('c'), pick('z'), keys({ q: 2 }), keys({ r: 2 }), keys(), loop(['a', undefined, 'skip', '', 'b', 'end', 'c']), swap({ sites: [1, 2] }, { sites: [] }), swap(), swap(undefined, { sites: [] }), swap({ sites: [1] }, { sites: [1, 2] }), swap({ sites: [] }));
 try { thrown(''); } catch (e) { console.log((e as Error).message); } console.log(thrown('ok'), opt(), opt(defs.get('b')), opt(defs.get('b')), defs.get('b'));
   `);
-  for (const form of [/let d = DEFS\s*\.get\(k\.as_slice\(\)\)\s*\.filter\(/u, /let Some\(t\) = t\.as_ref\(\)\.filter\(\|t\| !t\.is_empty\(\)\) else \{/u,
-    /let Some\(n\) = n\.filter\(\|&n\| !\(n < 0\.0 \|\| n > 10\.0\)\) else \{/u, /if let Some\(a\) = &a && a\.has\(js!\("q"\), true\) \{/u]) assert.match(rust, form);
+  for (const form of [/let d = DEFS\.get\(k\.as_slice\(\)\)\?;/u, /let Some\(t\) = t\.as_ref\(\)\.filter\(\|t\| !t\.is_empty\(\)\) else \{/u,
+    /let Some\(n\) = n else \{\s*return [^;]+;\s*\};\s*if n < 0\.0 \|\| n > 10\.0 \{/u, /if let Some\(a\) = &a && a\.has\(js!\("q"\), true\) \{/u]) assert.match(rust, form);
 });
 
 test('more values that may be missing', t => script(t, `

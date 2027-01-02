@@ -367,6 +367,7 @@ pub mod __tsr_map {
         }
     }
 
+    // @helper map_values
     impl<K: Key, V> Map<K, V> {
         /// The same keys with what `make` makes of their values.
         pub fn map_values<U>(self, make: impl Fn(V) -> U) -> Map<K, U> {
@@ -382,6 +383,7 @@ pub mod __tsr_map {
             }
         }
     }
+    // @end-helper
 
     impl<K: Key, V: Clone> Map<K, Vec<V>> {
         pub fn push_group(&mut self, key: K, item: V) {

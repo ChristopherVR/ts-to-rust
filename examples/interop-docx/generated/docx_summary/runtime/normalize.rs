@@ -128,7 +128,11 @@ pub fn checked_form(text: &[u16], form: &[u16]) -> Result<Vec<u16>, bool> {
 }
 
 /// `normalize` with its RangeError as an error.
-pub fn checked(text: &[u16], compose_parts: bool, compatibility: bool) -> Result<Vec<u16>, ()> {
+pub(super) fn checked(
+    text: &[u16],
+    compose_parts: bool,
+    compatibility: bool,
+) -> Result<Vec<u16>, ()> {
     let tables = &*TABLES;
     let mut points = Vec::with_capacity(text.len());
     for point in ::core::char::decode_utf16(text.iter().copied()) {
