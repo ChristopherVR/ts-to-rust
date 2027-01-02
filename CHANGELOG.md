@@ -10,6 +10,12 @@ release workflow uses it as the GitHub release notes.
   members of a union could pick the wrong member. Such objects can now be printed and given to `JSON.stringify` too.
 - `filter`, `find` and type guards narrow a union of object types to some of its members: `shapes.filter(s => s.kind !== 'circle')`.
 - `Object.entries` and `Object.values` give `null` for a `T | null` property holding it where another property is optional; they gave `undefined`.
+- Spreads and object rest into an object of another type (`const copy: Noted = { ...item }`) share the arrays, maps and dictionaries of what
+  they copy where the program changes them. The new object had copies of its own, so a change through one did not show in the other.
+- The console shows objects without a prototype as Node.js does (`[Object: null prototype] { a: [ 1 ] }`: `Object.groupBy`, `Object.create(null)`,
+  `match.groups`), and no longer shows `note: undefined` for a property an object does not have and its type does not declare.
+- `Object.groupBy` by a union of strings converts, and the groups of it and of `Map.groupBy` can be changed. So do `const { type, ...rest } = event` and
+  `for (const key in event)` of a union of objects, and the console output of values that are always `null`.
 - Object types with keys that are no identifiers (`{ 'started-time': string; n: number }`) convert; their Rust field is `started_time`.
   `JSON.stringify` takes objects such as `Record<'up' | 'down', string[]>`.
 - An index signature with named properties of the same type (`{ [key: string]: number; total: number }`, also as an intersection) is a

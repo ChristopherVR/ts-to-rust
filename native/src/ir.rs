@@ -56,6 +56,9 @@ pub(crate) struct Module {
     /// The records and class hierarchies `util.inspect` shows, named by `InspectShape::Ref`.
     #[serde(default)]
     pub inspect: Vec<InspectShape>,
+    /// The console shows dictionaries, and some have no prototype.
+    #[serde(default)]
+    pub baredicts: bool,
     /// Timers run on a virtual clock instead of the wall clock (`--virtual-clock`).
     #[serde(default)]
     pub virtualclock: bool,
@@ -405,6 +408,7 @@ pub(crate) enum InspectShape {
         v: Box<InspectShape>,
     },
     Undefined,
+    Null,
     Number,
     Bool,
     Text,
@@ -2052,6 +2056,9 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         entries: Vec<DictEntry>,
+        /// `Object.create(null)`.
+        #[serde(default)]
+        bare: bool,
     },
     /// Ordered parts of a dictionary spread literal (`{ a: 1, ...other }`).
     DictMerge {
@@ -2245,6 +2252,9 @@ pub(crate) enum Expr {
         /// read once and each element when its turn comes, skipping indices past the end.
         #[serde(default)]
         live: bool,
+        /// The shared handle each group of `groupBy` is in.
+        #[serde(default)]
+        group: Option<Scalar>,
     },
     /// `items.sort(compare?)` (or `items.reverse()` when `reverse`) of an array the
     /// expression owns: a stable sort, returning it.

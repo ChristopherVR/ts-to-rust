@@ -14,7 +14,35 @@ pub mod __tsr_dict {
         /// Array-index keys (`this[i] = child`), held as integers: they come first in property
         /// order, ascending, and a numeric key is stored without formatting it as text.
         ints: BTreeMap<u32, T>,
+        // @helper dict_bare
+        bare: Bare,
+        // @end-helper
     }
+
+    // @helper dict_bare
+    /// Whether the object has no prototype, as those of `Object.groupBy`, `Object.create(null)` and
+    /// `match.groups` have none: the console says so. Two dictionaries are equal without it.
+    #[derive(Clone, Debug, Default)]
+    struct Bare(bool);
+
+    impl PartialEq for Bare {
+        fn eq(&self, _: &Self) -> bool {
+            true
+        }
+    }
+
+    impl<T> Dict<T> {
+        pub fn without_prototype(mut self) -> Self {
+            self.bare = Bare(true);
+            self
+        }
+
+        pub fn is_bare(&self) -> bool {
+            self.bare.0
+        }
+    }
+
+    // @end-helper
 
     /// Names every plain object inherits from `Object.prototype`. Reading one that the
     /// dictionary does not own yields a function in JavaScript, which has no native value.
@@ -76,6 +104,9 @@ pub mod __tsr_dict {
                 entries: Vec::with_capacity(entries.len()),
                 index: HashMap::with_capacity(entries.len()),
                 ints: BTreeMap::new(),
+                // @helper dict_bare
+                bare: Bare::default(),
+                // @end-helper
             };
             for (key, value) in entries {
                 dict.set(key, value);
@@ -99,6 +130,23 @@ pub mod __tsr_dict {
         }
     }
 
+    // @helper dict_map_values
+    impl<T> Dict<T> {
+        /// The same keys with what `make` makes of their values.
+        pub fn map_values<U: Clone>(self, make: impl Fn(T) -> U) -> Dict<U> {
+            let named = self.entries.into_iter();
+            Dict::from_entries(
+                self.ints
+                    .into_iter()
+                    .map(|(index, value)| (index_text(index), value))
+                    .chain(named)
+                    .map(|(key, value)| (key, make(value)))
+                    .collect(),
+            )
+        }
+    }
+
+    // @end-helper
     // @helper dict_group
     impl<E: Clone> Dict<Vec<E>> {
         pub fn push_group(&mut self, key: Vec<u16>, item: E) {

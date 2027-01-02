@@ -2000,6 +2000,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   let hostObjects;
   // Whether a dynamic value is written as JSON or printed.
   let dynamicInspected = false;
+  // Whether the console shows dictionaries, and whether the program makes any without a prototype.
+  let dictInspected = false, bareDicts = false;
   let fileBytes;
   const dynamicHosts = () => hostObjects ??= createDynamicHosts({ checker, fail,
     requestViews: (node, kind, message) => views.unsupported(node, [kind], message), coerce: (value, target, node) => coerce(value, target, node),
@@ -6331,6 +6333,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (!spread && !owned && !aliasesOf().copyExact(stripAssertions(node))) failShared(node, shareableKind(type), reason);
     const inner = heldKinds(type).at(-1);
     if (inner && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner), reason);
+  }
+
+  // The fields of an object that a spread or object rest gives to another object, of a type whose
+  // objects are not shared: both hold the same collections, which some code may change.
+  function sharedFields(fields, node) {
+    for (const field of fields) {
+      const held = definedOf(field.type) ?? field.type, inner = heldKinds(held).at(-1);
+      if (isCollection(held) && !aliasesOf().fieldConstant(field.name)) failShared(node, shareableKind(held), 'the objects share the collection in ' + field.name + ', which the program changes');
+      if (isCollection(held) && inner && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner), 'the objects share the collections in ' + field.name + ', which the program changes');
+    }
   }
 
   // `store` keeps a copy of a borrowed parameter: exact when no other use of the parameter could
@@ -11561,7 +11573,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         return { type: DYN, ir: { kind: 'dyn', op: 'bare', args: [] } };
       }
       if (!dictOf(type)) fail(node, 'Object.create(null) must be typed as a dictionary (Record<string, T>)');
-      return { type, ir: { kind: 'dictliteral', type, entries: [] } };
+      bareDicts = true;
+      return { type, ir: { kind: 'dictliteral', type, entries: [], bare: true } };
     }
     if (ts.isCallExpression(node) && node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0])
         && ts.isPropertyAccessExpression(node.expression) && !q(node.expression) && node.expression.name.text === 'freeze'
@@ -12022,7 +12035,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
               const held = definedOf(field.type) ?? field.type;
               if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
             }
-          }
+          } else sharedFields(sourceFields.filter(field => fieldOf(field.name) && !overwritten(field.name)), spread);
           const sourceType = member?.part ?? checker.getNonNullableType(checker.getTypeAtLocation(part?.source ?? spread));
           noteFlow(input.type, type, spread);
           for (const field of fields) {
@@ -12121,7 +12134,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       // Constants can be placed directly, even if a literal has thousands of fields.
       const positions = new Map(fields.map((field, index) => [field.name, index]));
       const order = [...current.keys()].map(name => positions.get(name))
-        .filter(index => !['literal', 'textliteral', 'nonfinite', 'undefined'].includes(values[index].kind));
+        .filter(index => !['literal', 'textliteral', 'nonfinite', 'undefined'].includes(values[index].kind)
+          // (Nor does reading a field that is always `null` wait for anything.)
+          && !(['unit', 'nullunit'].includes(fields[index].type) && values[index].kind === 'field'));
       let prefix = order.length;
       while (prefix && (prefix === order.length || order[prefix - 1] < order[prefix])) prefix--;
       // (What a later initializer could change in a shared source is read before it: see `early` below. A
@@ -15550,6 +15565,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (irType === 'f64') return { t: 'number' };
     if (irType === 'bool') return { t: 'bool' };
     if (irType === 'text') return { t: 'text' };
+    if (irType === 'unit') return { t: 'undefined' };
+    if (irType === 'nullunit') return { t: 'null' };
     if (irType === 'bigint') return { t: 'bigint' };
     if (irType === 'symbol') return { t: 'symbol' };
     if (irType === 'date') return { t: 'date' };
@@ -15596,6 +15613,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     if (dictOf(irType)) {
       const element = dictionaryElement(defined, irType);
+      dictInspected = true;
       if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };
@@ -15652,7 +15670,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (!property || field.hidden) {
           if (hasFn(field.type) || funcOf(definedOf(field.type))) unsupported(`a record with the function field ${field.name}`);
           const v = undeclaredShape(field, inspectShape, node) ?? unsupported('this record');
-          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {}, ...ir });
+          // (A property the type does not declare may be missing, as one it declares optional.)
+          entry.shape.fields.push({ field: field.name, v, ...field.hidden || mayBeUndefined(field.type) ? { optional: true } : {}, ...ir });
           continue;
         }
         if (hasFn(field.type)) unsupported(`a record with the function field ${field.name}`);
@@ -16830,7 +16849,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const pair = mapOf(outType);
       if (!pair) fail(node, 'unsupported Map.groupBy result type: ' + typeName(checker.getTypeAtLocation(node)));
       const callback = lowerCallback(node.arguments[1], locals, { element, result: pair[0], owner: 'from' });
-      return { type: outType, ir: { kind: 'arraycallback', op: 'groupbymap', input: part.ir, callback } };
+      const handle = sharedCollectionOf(pair[1])?.sharedCollection === arrayOf(element) ? { group: pair[1] } : {};
+      return { type: outType, ir: { kind: 'arraycallback', op: 'groupbymap', input: part.ir, callback, ...handle } };
     }
     if (ts.isIdentifier(target.expression) && target.expression.text === 'Object' && builtin(target.expression)
         && target.name.text === 'groupBy') {
@@ -16843,8 +16863,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const groupType = arrayOf(element);
       const outType = unshared(safeValueType(checker.getTypeAtLocation(node)));
       const isOpt = dictOf(outType) === optionalOf(groupType);
-      const resultType = isOpt ? outType : `dict<${groupType}>`;
+      bareDicts = true;
       const callback = lowerCallback(node.arguments[1], locals, { element, result: 'text', owner: 'from' });
+      // (Groups the program changes are shared: each is put in a handle once it is complete.)
+      if (sharedCollections.has(groupType)) {
+        const group = classType(sharedCollections.get(groupType)), optional = dictOf(outType) === optionalOf(group);
+        return { type: `dict<${optional ? optionalOf(group) : group}>`,
+          ir: { kind: 'arraycallback', op: optional ? 'groupbydictopt' : 'groupbydict', input: part.ir, callback, group } };
+      }
+      const resultType = isOpt ? outType : `dict<${groupType}>`;
       return {
         type: resultType,
         ir: { kind: 'arraycallback', op: isOpt ? 'groupbydictopt' : 'groupbydict', input: part.ir, callback },
@@ -23991,6 +24018,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (elementOf(input.type) === 'text') {
         return input.ir.kind === 'variable' ? undefinedRead(optionalOf('dict<optionaltext>')) : undefined;
       }
+      bareDicts = true;
       return typed(optionalOf('dict<optionaltext>'), { kind: 'matchgroups', input: input.ir });
     }
     // `match.groups.name` or `match.groups['name']`.
@@ -39114,6 +39142,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     ...(host.processEvents() || streams ? { processevents: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
+    ...(dictInspected && bareDicts ? { baredicts: true } : {}),
     ...(hosts.length ? { hosts } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size && !load ? { typeonly: true } : {}),
     ...(load ? { load: loadName() } : {}),

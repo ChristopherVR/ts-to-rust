@@ -32132,7 +32132,7 @@ var outermost2 = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
-var FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
+var FORMS = [copiedInstances, groupedKeys, unionRests, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
 var SHOWN_FORMS = [shownArguments];
 var SPECIALIZED_FORMS = [constantBindings, mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
@@ -32260,6 +32260,43 @@ function checkedLists(node, list, { checker, isLibrary: isLibrary3 }) {
   if (own.length !== 1 || isAny(itemOf(own[0]))) return;
   const text2 = checker.typeToString(own[0], node, typescript_default.TypeFormatFlags.NoTruncation | typescript_default.TypeFormatFlags.UseSingleQuotesForStringLiteralType);
   list.push({ start: receiver.getStart(), end: receiver.getStart(), text: "(" }, { start: receiver.end, end: receiver.end, text: ` as ${text2})` });
+}
+function groupedKeys(node, list, { checker, isLibrary: isLibrary3 }) {
+  if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "groupBy" || !typescript_default.isIdentifier(node.expression.expression) || node.expression.expression.text !== "Object" || !checker.getSymbolAtLocation(node.expression.expression)?.declarations?.some((item) => isLibrary3(item.getSourceFile()))) return;
+  const type = checker.getTypeAtLocation(node), properties2 = checker.getPropertiesOfType(type);
+  if (!properties2.length || checker.getIndexInfosOfType(type).length || !properties2.every((item) => item.flags & typescript_default.SymbolFlags.Optional)) return;
+  const group2 = checker.getNonNullableType(checker.getTypeOfSymbol(properties2[0]));
+  list.push(
+    { start: node.getStart(), end: node.getStart(), text: "(" },
+    { start: node.end, end: node.end, text: ` as { [key: string]: ${checker.typeToString(group2, node, typescript_default.TypeFormatFlags.NoTruncation)} })` }
+  );
+}
+function joinedMembers(type, node, checker) {
+  if (!type.isUnion() || type.types.some((part) => !(part.flags & (typescript_default.TypeFlags.Object | typescript_default.TypeFlags.Intersection)) || part.getCallSignatures().length || part.getConstructSignatures().length || checker.getIndexInfosOfType(part).length || checker.isArrayLikeType(part) || part.symbol?.flags & typescript_default.SymbolFlags.Class)) return void 0;
+  const members2 = /* @__PURE__ */ new Map();
+  for (const part of type.types) for (const property2 of checker.getPropertiesOfType(part)) {
+    if (property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor) || property2.name.startsWith("__@")) return void 0;
+    if (!members2.has(property2.name)) members2.set(property2.name, { count: 0, optional: false, types: /* @__PURE__ */ new Set() });
+    const member = members2.get(property2.name), own = checker.getTypeOfSymbol(property2);
+    const optional = Boolean(property2.flags & typescript_default.SymbolFlags.Optional);
+    member.count++;
+    member.optional ||= optional;
+    for (const item of own.isUnion() && !(own.flags & typescript_default.TypeFlags.Boolean) ? own.types : [own]) {
+      if (optional && item.flags & typescript_default.TypeFlags.Undefined && !namesUndefined(property2, checker)) continue;
+      const text2 = checker.typeToString(item, node, typescript_default.TypeFormatFlags.NoTruncation);
+      member.types.add(item.getCallSignatures().length ? `(${text2})` : text2);
+    }
+  }
+  return `{ ${[...members2].map(([name, { count, optional, types }]) => `${JSON.stringify(name)}${optional || count < type.types.length ? "?" : ""}: ${[...types].join(" | ") || "undefined"}`).join("; ")} }`;
+}
+function unionRests(node, list, { checker }) {
+  if (typescript_default.isVariableDeclaration(node) && typescript_default.isObjectBindingPattern(node.name) && node.initializer && !node.type && node.name.elements.at(-1)?.dotDotDotToken) {
+    const text2 = joinedMembers(checker.getTypeAtLocation(node.initializer), node, checker);
+    if (text2) list.push({ start: node.name.end, end: node.name.end, text: `: ${text2}` });
+  } else if (typescript_default.isForInStatement(node)) {
+    const text2 = joinedMembers(checker.getTypeAtLocation(node.expression), node, checker);
+    if (text2) list.push({ start: node.expression.getStart(), end: node.expression.end, text: `(${node.expression.getText()} as ${text2})` });
+  }
 }
 function namesUndefined(property2, checker) {
   const node = property2.valueDeclaration?.type;
@@ -33197,13 +33234,13 @@ function shownArguments(node, list, { checker }) {
   if (!arrow && !typescript_default.isExpressionStatement(node.parent)) return;
   const primitive2 = (argument) => {
     const type = checker.getTypeAtLocation(argument);
-    return (type.isUnion() ? type.types : [type]).every((part) => !(part.flags & (typescript_default.TypeFlags.Object | typescript_default.TypeFlags.NonPrimitive | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter)));
+    return (type.isUnion() ? type.types : [type]).every((part) => !(part.flags & (typescript_default.TypeFlags.Object | typescript_default.TypeFlags.Intersection | typescript_default.TypeFlags.NonPrimitive | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter)));
   };
   const runs = (argument) => {
     let found = false;
     (function visit(at) {
       if (typescript_default.isFunctionLike(at)) return;
-      if (typescript_default.isCallExpression(at) || typescript_default.isNewExpression(at) || typescript_default.isTemplateExpression(at) || typescript_default.isAwaitExpression(at) || typescript_default.isDeleteExpression(at) || typescript_default.isPropertyAccessExpression(at) && checker.getSymbolAtLocation(at.name)?.flags & typescript_default.SymbolFlags.Accessor || typescript_default.isBinaryExpression(at) && typescript_default.isAssignmentOperator(at.operatorToken.kind) || (typescript_default.isPrefixUnaryExpression(at) || typescript_default.isPostfixUnaryExpression(at)) && [K35.PlusPlusToken, K35.MinusMinusToken].includes(at.operator)) found = true;
+      if (typescript_default.isCallExpression(at) || typescript_default.isNewExpression(at) || typescript_default.isTemplateExpression(at) || typescript_default.isAwaitExpression(at) || typescript_default.isDeleteExpression(at) || typescript_default.isSpreadAssignment(at) || typescript_default.isSpreadElement(at) || typescript_default.isPropertyAccessExpression(at) && checker.getSymbolAtLocation(at.name)?.flags & typescript_default.SymbolFlags.Accessor || typescript_default.isBinaryExpression(at) && typescript_default.isAssignmentOperator(at.operatorToken.kind) || (typescript_default.isPrefixUnaryExpression(at) || typescript_default.isPostfixUnaryExpression(at)) && [K35.PlusPlusToken, K35.MinusMinusToken].includes(at.operator)) found = true;
       typescript_default.forEachChild(at, visit);
     })(argument);
     return found;
@@ -82603,6 +82640,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
   let hostObjects;
   let dynamicInspected = false;
+  let dictInspected = false, bareDicts = false;
   let fileBytes;
   const dynamicHosts = () => hostObjects ??= createDynamicHosts({
     checker,
@@ -86462,6 +86500,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (!spread && !owned2 && !aliasesOf().copyExact(stripAssertions(node))) failShared(node, shareableKind(type), reason);
     const inner3 = heldKinds(type).at(-1);
     if (inner3 && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner3), reason);
+  }
+  function sharedFields(fields2, node) {
+    for (const field of fields2) {
+      const held2 = definedOf(field.type) ?? field.type, inner3 = heldKinds(held2).at(-1);
+      if (isCollection(held2) && !aliasesOf().fieldConstant(field.name)) failShared(node, shareableKind(held2), "the objects share the collection in " + field.name + ", which the program changes");
+      if (isCollection(held2) && inner3 && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner3), "the objects share the collections in " + field.name + ", which the program changes");
+    }
   }
   function keepOnce(type, store2, parameter, value = store2) {
     if (!streamsRuntimeNode(parameter) && !storesOnce(checker, store2, parameter)) exactHeld(type, value);
@@ -90822,7 +90867,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         return { type: DYN, ir: { kind: "dyn", op: "bare", args: [] } };
       }
       if (!dictOf(type)) fail2(node, "Object.create(null) must be typed as a dictionary (Record<string, T>)");
-      return { type, ir: { kind: "dictliteral", type, entries: [] } };
+      bareDicts = true;
+      return { type, ir: { kind: "dictliteral", type, entries: [], bare: true } };
     }
     if (typescript_default.isCallExpression(node) && node.arguments.length === 1 && !typescript_default.isSpreadElement(node.arguments[0]) && typescript_default.isPropertyAccessExpression(node.expression) && !q(node.expression) && node.expression.name.text === "freeze" && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" && builtin(node.expression.expression)) {
       const inner3 = stripAssertions(node.arguments[0]);
@@ -91241,7 +91287,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
               const held2 = definedOf(field2.type) ?? field2.type;
               if (isCollection(held2)) failShared(spread, shareableKind(held2), "spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set");
             }
-          }
+          } else sharedFields(sourceFields.filter((field2) => fieldOf(field2.name) && !overwritten(field2.name)), spread);
           const sourceType = member?.part ?? checker.getNonNullableType(checker.getTypeAtLocation(part?.source ?? spread));
           noteFlow(input.type, type, spread);
           for (const field2 of fields2) {
@@ -91335,7 +91381,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         fail2(node, "missing property " + field.name);
       });
       const positions = new Map(fields2.map((field, index) => [field.name, index]));
-      const order = [...current.keys()].map((name) => positions.get(name)).filter((index) => !["literal", "textliteral", "nonfinite", "undefined"].includes(values[index].kind));
+      const order = [...current.keys()].map((name) => positions.get(name)).filter((index) => !["literal", "textliteral", "nonfinite", "undefined"].includes(values[index].kind) && !(["unit", "nullunit"].includes(fields2[index].type) && values[index].kind === "field"));
       let prefix = order.length;
       while (prefix && (prefix === order.length || order[prefix - 1] < order[prefix])) prefix--;
       const stable2 = !leadingSpread?.there && (!leadingSpread || !sharedRecordOf(leadingSpread.type) || !ran);
@@ -94398,6 +94444,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (irType === "f64") return { t: "number" };
     if (irType === "bool") return { t: "bool" };
     if (irType === "text") return { t: "text" };
+    if (irType === "unit") return { t: "undefined" };
+    if (irType === "nullunit") return { t: "null" };
     if (irType === "bigint") return { t: "bigint" };
     if (irType === "symbol") return { t: "symbol" };
     if (irType === "date") return { t: "date" };
@@ -94441,6 +94489,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     if (dictOf(irType)) {
       const element = dictionaryElement(defined, irType);
+      dictInspected = true;
       if (!element && isEnumSymbol(defined.symbol)) return { t: "dict", v: { t: unionOf(dictOf(irType)) ? "union" : "text" } };
       if (!element) unsupported3("this dictionary");
       return { t: "dict", v: inspectShape(element, dictOf(irType), node) };
@@ -94489,7 +94538,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (!property2 || field.hidden) {
           if (hasFn(field.type) || funcOf(definedOf(field.type))) unsupported3(`a record with the function field ${field.name}`);
           const v = undeclaredShape(field, inspectShape, node) ?? unsupported3("this record");
-          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {}, ...ir2 });
+          entry.shape.fields.push({ field: field.name, v, ...field.hidden || mayBeUndefined2(field.type) ? { optional: true } : {}, ...ir2 });
           continue;
         }
         if (hasFn(field.type)) unsupported3(`a record with the function field ${field.name}`);
@@ -95542,7 +95591,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const pair = mapOf(outType);
       if (!pair) fail2(node, "unsupported Map.groupBy result type: " + typeName(checker.getTypeAtLocation(node)));
       const callback = lowerCallback(node.arguments[1], locals, { element, result: pair[0], owner: "from" });
-      return { type: outType, ir: { kind: "arraycallback", op: "groupbymap", input: part.ir, callback } };
+      const handle = sharedCollectionOf(pair[1])?.sharedCollection === arrayOf(element) ? { group: pair[1] } : {};
+      return { type: outType, ir: { kind: "arraycallback", op: "groupbymap", input: part.ir, callback, ...handle } };
     }
     if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && target.name.text === "groupBy") {
       if (node.arguments.length !== 2 || node.arguments.some(typescript_default.isSpreadElement)) {
@@ -95554,8 +95604,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const groupType = arrayOf(element);
       const outType = unshared(safeValueType(checker.getTypeAtLocation(node)));
       const isOpt = dictOf(outType) === optionalOf2(groupType);
-      const resultType = isOpt ? outType : `dict<${groupType}>`;
+      bareDicts = true;
       const callback = lowerCallback(node.arguments[1], locals, { element, result: "text", owner: "from" });
+      if (sharedCollections.has(groupType)) {
+        const group2 = classType(sharedCollections.get(groupType)), optional = dictOf(outType) === optionalOf2(group2);
+        return {
+          type: `dict<${optional ? optionalOf2(group2) : group2}>`,
+          ir: { kind: "arraycallback", op: optional ? "groupbydictopt" : "groupbydict", input: part.ir, callback, group: group2 }
+        };
+      }
+      const resultType = isOpt ? outType : `dict<${groupType}>`;
       return {
         type: resultType,
         ir: { kind: "arraycallback", op: isOpt ? "groupbydictopt" : "groupbydict", input: part.ir, callback }
@@ -102178,6 +102236,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (elementOf(input.type) === "text") {
         return input.ir.kind === "variable" ? undefinedRead(optionalOf2("dict<optionaltext>")) : void 0;
       }
+      bareDicts = true;
       return typed(optionalOf2("dict<optionaltext>"), { kind: "matchgroups", input: input.ir });
     }
     const groupName = typescript_default.isPropertyAccessExpression(node) ? node.name.text : typescript_default.isElementAccessExpression(node) && typescript_default.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : void 0;
@@ -115492,6 +115551,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     ...host.processEvents() || streams ? { processevents: true } : {},
     ...jsonTable.length ? { json: jsonTable } : {},
     ...inspectTable.length ? { inspect: inspectTable } : {},
+    ...dictInspected && bareDicts ? { baredicts: true } : {},
     ...hosts.length ? { hosts } : {},
     ...interopIr ? { interop: interopIr } : {},
     ...!exposed.size && !load3 ? { typeonly: true } : {},

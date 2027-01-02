@@ -252,6 +252,8 @@ pub(crate) struct Emitter<'m> {
     locale_texts: (&'m [String], &'m [Vec<u32>]),
     used_regexes: RefCell<std::collections::BTreeSet<usize>>,
     helper_fragments: RefCell<HashSet<&'static str>>,
+    /// The console shows dictionaries, and some have no prototype.
+    bare_dicts: bool,
     loop_labels: std::cell::Cell<usize>,
     /// Enclosing callback bodies, innermost last: `return` leaves the labeled block.
     callbacks: RefCell<Vec<CallbackFrame>>,
@@ -687,7 +689,14 @@ impl<'m> Emitter<'m> {
             locale_tables: &module.localetables,
             locale_texts: (&module.localestrings, &module.localecolumns),
             used_regexes: RefCell::default(),
-            helper_fragments: RefCell::default(),
+            helper_fragments: RefCell::new(
+                module
+                    .baredicts
+                    .then_some("dict_bare")
+                    .into_iter()
+                    .collect(),
+            ),
+            bare_dicts: module.baredicts,
             loop_labels: std::cell::Cell::new(0),
             callbacks: RefCell::new(Vec::new()),
             fallible_params: failing.params,
@@ -4853,7 +4862,8 @@ impl<'m> Emitter<'m> {
                 };
                 (
                     format!(
-                        "let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"
+                        "let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new()){};",
+                        self.bare_call()
                     ),
                     dict_ty,
                     Box::new(move |value: &str, item: &str| {
@@ -4872,7 +4882,8 @@ impl<'m> Emitter<'m> {
                 };
                 (
                     format!(
-                        "let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"
+                        "let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new()){};",
+                        self.bare_call()
                     ),
                     dict_ty,
                     Box::new(move |value: &str, item: &str| {
@@ -8632,6 +8643,51 @@ impl<'m> Emitter<'m> {
         )))
     }
 
+    /// The groups of a `groupBy`, each in a shared handle.
+    fn shared_groups(
+        &self,
+        (ty, rust): (Scalar, String),
+        handle: Scalar,
+    ) -> Result<(Scalar, String)> {
+        let Some(class) = handle.class_name() else {
+            return invalid("the groups of a groupBy are shared through a handle");
+        };
+        if let (Some(key), Some(_)) = (ty.map_key(), ty.map_value()) {
+            let Some(ty) = Scalar::map(key, handle) else {
+                return invalid("unsupported groups of Map.groupBy");
+            };
+            return Ok((ty, format!("({rust}).map_values(self::{class}::of)")));
+        }
+        self.require_helpers(&["dict_map_values", "dict_keys"]);
+        let optional = ty
+            .dict_value()
+            .is_some_and(|value| value.defined().is_some());
+        let value = if optional {
+            Scalar::optional(handle)
+        } else {
+            Some(handle)
+        };
+        let Some(ty) = value.and_then(Scalar::dict) else {
+            return invalid("unsupported groups of Object.groupBy");
+        };
+        let make = if optional {
+            format!("|group| group.map(self::{class}::of)")
+        } else {
+            format!("self::{class}::of")
+        };
+        let bare = self.bare_call();
+        Ok((ty, format!("({rust}).map_values({make}){bare}")))
+    }
+
+    /// What makes a new dictionary one without a prototype, where the console tells.
+    fn bare_call(&self) -> &'static str {
+        if self.bare_dicts {
+            ".without_prototype()"
+        } else {
+            ""
+        }
+    }
+
     fn require_helpers(&self, fragments: &[&'static str]) {
         self.helper_fragments.borrow_mut().extend(fragments);
     }
@@ -9715,7 +9771,13 @@ impl<'m> Emitter<'m> {
                 let dict = Scalar::dict(Scalar::OptionalText).expect("string dictionaries");
                 (
                     Scalar::optional(dict).expect("dictionaries can be optional"),
-                    format!("{value}.groups().map(self::__tsr_dict::Dict::from_entries)"),
+                    if self.bare_dicts {
+                        format!(
+                            "{value}.groups().map(|groups| self::__tsr_dict::Dict::from_entries(groups).without_prototype())"
+                        )
+                    } else {
+                        format!("{value}.groups().map(self::__tsr_dict::Dict::from_entries)")
+                    },
                 )
             }
             Expr::MatchRange {
@@ -9796,7 +9858,7 @@ impl<'m> Emitter<'m> {
                 identifier(name)?;
                 (Scalar::OptionalText, format!("{value}.group({name:?})"))
             }
-            Expr::DictLiteral { ty, entries } => {
+            Expr::DictLiteral { ty, entries, bare } => {
                 let Some(element) = ty.dict_value() else {
                     return invalid("dictionary literal requires a dictionary type");
                 };
@@ -9816,7 +9878,10 @@ impl<'m> Emitter<'m> {
                 };
                 (
                     *ty,
-                    format!("self::__tsr_dict::Dict::<{element}>::from_entries({entries})"),
+                    format!(
+                        "self::__tsr_dict::Dict::<{element}>::from_entries({entries}){}",
+                        if *bare { self.bare_call() } else { "" }
+                    ),
                 )
             }
             Expr::DictMerge { ty, parts } => {
@@ -10598,10 +10663,22 @@ impl<'m> Emitter<'m> {
                 callback,
                 initial,
                 live,
+                group,
             } => match self.extremum_of(input, callback, scope)? {
                 Some(found) => (Scalar::F64, found),
                 None => {
-                    self.array_callback(*op, input, callback, initial.as_deref(), *live, scope)?
+                    let made = self.array_callback(
+                        *op,
+                        input,
+                        callback,
+                        initial.as_deref(),
+                        *live,
+                        scope,
+                    )?;
+                    match group {
+                        Some(handle) => self.shared_groups(made, *handle)?,
+                        None => made,
+                    }
                 }
             },
             Expr::ArraySort {

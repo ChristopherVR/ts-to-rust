@@ -375,3 +375,16 @@ test('nothing follows a switch that returns for every case, where the function m
   const body = rust.slice(rust.indexOf('fn pick(')).split('\n}')[0];
   assert.doesNotMatch(body, /\n {4}None/u);
 });
+
+test('the console shows objects without a prototype, null fields and absent properties as Node.js does', t => {
+  script(t, `
+    const made: Record<string, number> = Object.create(null); made.a = 1; console.log(made); console.log(/(?<y>\\d+)/.exec('a12')?.groups);
+    const plain: Record<string, number> = { q: 1 }; console.log(plain);
+    type Page<T, M = null> = { items: T[]; next: number | null; meta: M };
+    function mapPage<A, B, M>(p: Page<A, M>, f: (a: A) => B): Page<B, M> { return { ...p, items: p.items.map(f) }; }
+    const page: Page<number> = { items: [1], next: 2, meta: null }; console.log(mapPage(page, n => '#' + n), page);
+    type Item = { id: number } & { tags: string[] }; type Noted = Item & { note?: string };
+    const it: Item = { id: 1, tags: ['a'] }; const count = (item: { tags: string[] }): number => item.tags.length; console.log(it, count(it));
+    const two: Noted = { ...it, id: 2 }; two.note = 'n'; two.tags.push('b'); const all: Item[] = [it, two]; console.log(all, it);
+  `);
+});

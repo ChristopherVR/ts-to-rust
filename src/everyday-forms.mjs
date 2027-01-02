@@ -71,7 +71,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
+const FORMS = [copiedInstances, groupedKeys, unionRests, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
 
 // Those for a program refused because of an object the console shows.
 export const SHOWN_FORMS = [shownArguments];
@@ -210,6 +210,54 @@ function checkedLists(node, list, { checker, isLibrary }) {
   if (own.length !== 1 || isAny(itemOf(own[0]))) return;
   const text = checker.typeToString(own[0], node, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseSingleQuotesForStringLiteralType);
   list.push({ start: receiver.getStart(), end: receiver.getStart(), text: '(' }, { start: receiver.end, end: receiver.end, text: ` as ${text})` });
+}
+
+// `Object.groupBy(users, user => user.role)` by a union of strings: TypeScript types the groups as an
+// object of optional properties. They are a dictionary, which has them in the order they were met.
+function groupedKeys(node, list, { checker, isLibrary }) {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.name.text !== 'groupBy'
+      || !ts.isIdentifier(node.expression.expression) || node.expression.expression.text !== 'Object'
+      || !checker.getSymbolAtLocation(node.expression.expression)?.declarations?.some(item => isLibrary(item.getSourceFile()))) return;
+  const type = checker.getTypeAtLocation(node), properties = checker.getPropertiesOfType(type);
+  if (!properties.length || checker.getIndexInfosOfType(type).length || !properties.every(item => item.flags & ts.SymbolFlags.Optional)) return;
+  const group = checker.getNonNullableType(checker.getTypeOfSymbol(properties[0]));
+  list.push({ start: node.getStart(), end: node.getStart(), text: '(' },
+    { start: node.end, end: node.end, text: ` as { [key: string]: ${checker.typeToString(group, node, ts.TypeFormatFlags.NoTruncation)} })` });
+}
+
+// The one object type that has the properties of every member of a union, those only some have
+// being optional; undefined where a member is no plain object type.
+function joinedMembers(type, node, checker) {
+  if (!type.isUnion() || type.types.some(part => !(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) || part.getCallSignatures().length
+      || part.getConstructSignatures().length || checker.getIndexInfosOfType(part).length || checker.isArrayLikeType(part) || part.symbol?.flags & ts.SymbolFlags.Class)) return undefined;
+  const members = new Map();
+  for (const part of type.types) for (const property of checker.getPropertiesOfType(part)) {
+    if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor) || property.name.startsWith('__@')) return undefined;
+    if (!members.has(property.name)) members.set(property.name, { count: 0, optional: false, types: new Set() });
+    const member = members.get(property.name), own = checker.getTypeOfSymbol(property);
+    const optional = Boolean(property.flags & ts.SymbolFlags.Optional);
+    member.count++;
+    member.optional ||= optional;
+    for (const item of own.isUnion() && !(own.flags & ts.TypeFlags.Boolean) ? own.types : [own]) {
+      if (optional && item.flags & ts.TypeFlags.Undefined && !namesUndefined(property, checker)) continue;
+      const text = checker.typeToString(item, node, ts.TypeFormatFlags.NoTruncation);
+      member.types.add(item.getCallSignatures().length ? `(${text})` : text);
+    }
+  }
+  return `{ ${[...members].map(([name, { count, optional, types }]) =>
+    `${JSON.stringify(name)}${optional || count < type.types.length ? '?' : ''}: ${[...types].join(' | ') || 'undefined'}`).join('; ')} }`;
+}
+
+// `const { type, ...rest } = event` and `for (const key in event)` of a union of objects: what is
+// left over is one object whose properties are those the member has.
+function unionRests(node, list, { checker }) {
+  if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && !node.type && node.name.elements.at(-1)?.dotDotDotToken) {
+    const text = joinedMembers(checker.getTypeAtLocation(node.initializer), node, checker);
+    if (text) list.push({ start: node.name.end, end: node.name.end, text: `: ${text}` });
+  } else if (ts.isForInStatement(node)) {
+    const text = joinedMembers(checker.getTypeAtLocation(node.expression), node, checker);
+    if (text) list.push({ start: node.expression.getStart(), end: node.expression.end, text: `(${node.expression.getText()} as ${text})` });
+  }
 }
 
 // Whether the type a property is declared with names `undefined`, or is not written.
@@ -1342,7 +1390,7 @@ function shownArguments(node, list, { checker }) {
   if (!arrow && !ts.isExpressionStatement(node.parent)) return;
   const primitive = argument => {
     const type = checker.getTypeAtLocation(argument);
-    return (type.isUnion() ? type.types : [type]).every(part => !(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive
+    return (type.isUnion() ? type.types : [type]).every(part => !(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection | ts.TypeFlags.NonPrimitive
       | ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)));
   };
   const runs = argument => {
@@ -1350,6 +1398,7 @@ function shownArguments(node, list, { checker }) {
     (function visit(at) {
       if (ts.isFunctionLike(at)) return;
       if (ts.isCallExpression(at) || ts.isNewExpression(at) || ts.isTemplateExpression(at) || ts.isAwaitExpression(at) || ts.isDeleteExpression(at)
+        || ts.isSpreadAssignment(at) || ts.isSpreadElement(at)
         || ts.isPropertyAccessExpression(at) && checker.getSymbolAtLocation(at.name)?.flags & ts.SymbolFlags.Accessor
         || ts.isBinaryExpression(at) && ts.isAssignmentOperator(at.operatorToken.kind)
         || (ts.isPrefixUnaryExpression(at) || ts.isPostfixUnaryExpression(at)) && [K.PlusPlusToken, K.MinusMinusToken].includes(at.operator)) found = true;

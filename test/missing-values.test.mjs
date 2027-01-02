@@ -392,6 +392,39 @@ export function f(): string {
 test('an index signature with named properties of its type is a dictionary', t => compareStrings(t, NAMED_ENTRIES, ['f']));
 test('patterns take dictionaries apart, with computed keys, defaults and the rest', t => compareStrings(t, DICTIONARY_PATTERNS, ['f']));
 
+const SPREAD_COLLECTIONS = `
+interface Item { id: number; tags: string[] }
+interface Noted { id: number; tags: string[]; note?: string }
+interface Table { rows: number[][]; n: number }
+interface Wide { rows: number[][]; n: number; seen: Map<string, number>; k?: number }
+interface Config { opts: Record<string, number>; n: number }
+interface Full { opts: Record<string, number>; n: number; seen?: boolean }
+const full = (config: Config): Full => ({ ...config, n: config.n + 1 });
+export function f(): string {
+  const it: Item = { id: 1, tags: ['a'] }; const two: Noted = { ...it, id: 2 }; two.note = 'n'; two.tags.push('b');
+  const { id, ...rest } = it; rest.tags.push('c');
+  const table: Table = { rows: [[1]], n: id }; const wide: Wide = { ...table, seen: new Map() }; wide.rows[0]!.push(2); wide.k = 1;
+  const wider: Wide & { z: number } = { ...wide, z: 1 }; wider.seen.set('a', 1);
+  const config: Config = { opts: { a: 1 }, n: 1 }; const made = full(config); made.opts.b = 2; made.seen = true;
+  return JSON.stringify([it, two, rest, table, wide, config, made]) + wide.seen.size;
+}
+export function g(): string {
+  const it: Item = { id: 1, tags: ['a'] }; const assigned: Noted = Object.assign({}, it, { note: 'n' }); assigned.tags.push('b');
+  return it.tags.join() + assigned.tags.join();
+}
+`;
+const UNION_RESTS = `
+type Ev = { type: 'add'; item: string; at: number | null } | { type: 'del'; id: number } | { type: 'clear' };
+const evs: Ev[] = [{ type: 'add', item: 'a', at: null }, { type: 'del', id: 3 }, { type: 'clear' }];
+function log(ev: Ev): string { const { type, ...data } = ev; return type + JSON.stringify(data) + Object.keys(data).join(); }
+export function f(): string {
+  let keys = ''; for (const ev of evs) for (const key in ev) keys += key + ' ';
+  return evs.map(log).join() + keys;
+}
+`;
+test('objects made by spreads and rest share the collections of what they copy', t => compareStrings(t, SPREAD_COLLECTIONS, ['f', 'g']));
+test('unions are taken apart with rest and for...in', t => compareStrings(t, UNION_RESTS, ['f']));
+
 test('forms whose missing values could not be told are refused', async t => {
   const REFUSED = [
     ['a slice of a match whose groups may be missing', "export function f(s: string): string { const m = /(a)?(b)?/.exec(s)!; return m.slice(1).map(x => String(x)).join(); }", /expected a string and supported numeric arguments/u],

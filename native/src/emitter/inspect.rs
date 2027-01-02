@@ -104,6 +104,7 @@ impl Emitter<'_> {
         let console = "self::__tsr_host_console";
         Ok(match shape {
             InspectShape::Undefined => format!("{VALUE}::Undefined"),
+            InspectShape::Null => format!("{VALUE}::Null"),
             InspectShape::Number => {
                 if ty != Scalar::F64 {
                     return invalid("inspect number shape over a non-number");
@@ -284,8 +285,13 @@ impl Emitter<'_> {
                 };
                 self.require_helpers(&["dict_keys", "dict_values"]);
                 let built = self.inspect_build(v, value, &next, depth + 1)?;
+                let class = if self.bare_dicts {
+                    format!("{var}.is_bare().then_some(\"[Object: null prototype]\")")
+                } else {
+                    "::core::option::Option::None".to_owned()
+                };
                 format!(
-                    "{{ let mut __tsr_fields = ::std::vec::Vec::new(); let __tsr_values = {var}.values(); for (__tsr_key, {next}) in {var}.keys().into_iter().zip(__tsr_values.iter()) {{ let {next}: &{} = {next}; __tsr_fields.push((::std::borrow::Cow::Owned(__tsr_key), {built})); }} {VALUE}::Object({OBJECT} {{ id: 0, class: ::core::option::Option::None, fields: __tsr_fields, accessors: &[] }}) }}",
+                    "{{ let mut __tsr_fields = ::std::vec::Vec::new(); let __tsr_values = {var}.values(); for (__tsr_key, {next}) in {var}.keys().into_iter().zip(__tsr_values.iter()) {{ let {next}: &{} = {next}; __tsr_fields.push((::std::borrow::Cow::Owned(__tsr_key), {built})); }} {VALUE}::Object({OBJECT} {{ id: 0, class: {class}, fields: __tsr_fields, accessors: &[] }}) }}",
                     Self::inspect_view(value)
                 )
             }
@@ -385,6 +391,7 @@ impl Emitter<'_> {
         };
         match shape {
             InspectShape::Undefined
+            | InspectShape::Null
             | InspectShape::Number
             | InspectShape::Bool
             | InspectShape::Bigint

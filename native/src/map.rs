@@ -367,6 +367,22 @@ pub mod __tsr_map {
         }
     }
 
+    impl<K: Key, V> Map<K, V> {
+        /// The same keys with what `make` makes of their values.
+        pub fn map_values<U>(self, make: impl Fn(V) -> U) -> Map<K, U> {
+            Map {
+                entries: self
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.map(|(key, value)| (key, make(value))))
+                    .collect(),
+                index: self.index,
+                offset: self.offset,
+                live: self.live,
+            }
+        }
+    }
+
     impl<K: Key, V: Clone> Map<K, Vec<V>> {
         pub fn push_group(&mut self, key: K, item: V) {
             let key = key.normalized();

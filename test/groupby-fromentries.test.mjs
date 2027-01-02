@@ -61,3 +61,19 @@ test('Map.groupBy, Object.groupBy, and Object.fromEntries match JavaScript', asy
     'tsconfig.json': TSCONFIG,
   });
 });
+
+const BY_KIND = `
+import { inspect } from 'node:util';
+type Ev = { type: 'add'; item: string } | { type: 'del'; id: number } | { type: 'clear' };
+const evs: Ev[] = [{ type: 'del', id: 3 }, { type: 'add', item: 'a' }, { type: 'clear' }];
+export function f(): string {
+  const groups = Object.groupBy(evs, ev => ev.type), ages = Object.groupBy([40, 5, 20], n => n > 18 ? 'adult' : 'minor');
+  const { add = [], clear = [] } = groups;
+  return Object.keys(groups).join() + Object.keys(ages).join() + ages.adult?.join() + groups.del?.length + add.length + clear.length + ('minor' in ages);
+}
+export function g(): string {
+  const by = Object.groupBy(['ab', 'b'], word => word.charAt(0));
+  return inspect(by) + inspect([by]) + inspect({ ...by }) + inspect(Object.groupBy(['x'], () => 'only'));
+}
+`;
+test('groups by a union of strings are a dictionary in the order they were met', t => compareStrings(t, BY_KIND, ['f', 'g'], { 'tsconfig.json': TSCONFIG }));
