@@ -3,6 +3,21 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.179
+
+- Give constants in variants as defaults at once (90c0e9fb)
+- Keep refusing a module left with types alone, whose export may have been forgotten (b8bd02e1)
+- Count a property that is null as there, tell it from a missing object in optional chains, and narrow unions in filter (07963cbd)
+- Return a failing sort's result as it is, count filtered unions, and keep refusing run-time module keys (ce96d552)
+- Write sorts as one call, leave forEach callbacks with continue, and let fresh typed arrays be sorted (38094552)
+- Convert pick and omit with written keys, records proven narrower, and asserted constants (4cd3defa)
+- Convert handler tables, values made where they are first asked for, type guards in filter and find, and mixed ordering (3f0fbd46)
+- Leave out pairs no loop makes any more, and take the entries of a dictionary as they are (a9c529cd)
+- Write loops over dictionaries by key and value, convert more everyday code, and let go of objects while waiting (c49eccc7)
+- Take values that may be missing by patterns, and call functions, maps and sets the way Rust code does (73b66f9c)
+
+Built from main commit 90c0e9fbf56384b798fd1dff76270d3ef400047b.
+
 ## Unreleased
 
 - A property that is `null` counts as there again. `'email' in user`, `Object.hasOwn`, `Object.keys` and `Object.entries` left out a
