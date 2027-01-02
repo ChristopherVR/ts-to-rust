@@ -262,3 +262,26 @@ test('a union a string tells apart is an enum, with its comments', t => {
   assert.match(rust, /Shape::DotMark \{ \.\. \} => /u);
   assert.match(rust, /matches!\(s, Shape::Rect \{ w, h, \.\. \} if \*w > \*h\)/u);
 });
+
+test('a union a boolean tells apart is an enum', t => {
+  const rust = script(t, `
+    type Result<T> = { ok: true; value: T } | { ok: false; error: string; code?: number };
+    type Step = { done: false; next: number } | { done: true };
+    const parse = (s: string): Result<number> => { const n = Number(s); return Number.isNaN(n) ? { ok: false, error: 'bad ' + s } : { ok: true, value: n }; };
+    const names = (s: string): Result<string[]> => s ? { ok: true, value: s.split(',') } : { ok: false, error: 'empty', code: 4 };
+    for (const s of ['1', 'x']) { const r = parse(s); if (r.ok) console.log(r.value + 1); else console.log(r.error); }
+    function both(a: string, b: string): Result<number> {
+      const x = parse(a); if (!x.ok) return x;
+      const y = parse(b); if (y.ok === false) return { ok: false, error: y.error + '!', code: 2 };
+      return { ok: true, value: x.value * y.value };
+    }
+    for (const [a, b] of [['2', '3'], ['q', '1'], ['1', 'w']] as const) { const r = both(a, b); console.log(r.ok, r.ok ? r.value : (r.error + (r.code ?? '-'))); }
+    const step = (n: number): Step => n > 2 ? { done: true } : { done: false, next: n + 1 };
+    let at = step(0), guard = 0; while (!at.done && guard++ < 9) at = step(at.next); console.log(guard, at.done);
+    console.log(['a,b', ''].map(names).filter(r => r.ok).map(r => r.value.length).join(), ['a,b', ''].map(names).map(r => r.ok ? r.value.join('+') : r.error).join());
+    type Same = { k: 'a'; x: number } | { k: 'a'; y: string } | { k: 'b' };
+    const same: Same[] = [{ k: 'a', x: 1 }, { k: 'a', y: 'z' }, { k: 'b' }]; console.log(same.map(s => s.k === 'a' ? ('x' in s ? s.x : s.y) : 'b').join());
+  `);
+  assert.match(rust, /pub enum Step \{\s*NotDone \{\s*next: f64,?\s*\},\s*Done,\s*\}/u);
+  assert.match(rust, /if let Result::Err \{ error, \.\. \} = &y/u);
+});

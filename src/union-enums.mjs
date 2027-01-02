@@ -48,6 +48,13 @@ export function memberSources(declared, properties) {
   return own;
 }
 
+// Those of a boolean: `ok` tells Ok from Err, `done` Done from NotDone.
+function booleanNames(values, tag) {
+  const name = pascal(tag);
+  if (!/^[A-Z][A-Za-z0-9]*$/u.test(name) || name === 'Self') return undefined;
+  return values.map(value => value === 'true' ? name : name === 'Ok' ? 'Err' : 'Not' + name);
+}
+
 const unitsOf = text => [...Array(text.length).keys()].map(index => text.charCodeAt(index));
 const recordOf = type => /^record<([A-Za-z0-9]+)>$/u.exec(type ?? '')?.[1];
 
@@ -57,14 +64,15 @@ const recordOf = type => /^record<([A-Za-z0-9]+)>$/u.exec(type ?? '')?.[1];
 export function markEnums(ir, tags, reads) {
   const records = new Map(ir.records.map(record => [record.name, record]));
   const possible = new Map();
-  for (const [name, { tag, members }] of tags) {
-    const record = records.get(name), names = variantNames(members.map(member => member.value), tag);
-    if (!record || !names || record.fields.find(field => field.name === tag)?.type !== 'text') continue;
+  for (const [name, { tag, boolean, members }] of tags) {
+    const values = members.map(member => member.value);
+    const record = records.get(name), names = boolean ? booleanNames(values, tag) : variantNames(values, tag);
+    if (!record || !names || record.fields.find(field => field.name === tag)?.type !== (boolean ? 'bool' : 'text')) continue;
     // (What holds objects, functions or promises is traced and copied field by field.)
     if (record.fields.some(field => /class<|func|promise|fn[(<]/u.test(field.type))) continue;
     // (A field the record was given later belongs to no member.)
     if (record.fields.some(field => !members.some(member => member.fields.includes(field.name)))) continue;
-    possible.set(name, { tag, members: members.map((member, index) => ({ name: names[index], value: unitsOf(member.value),
+    possible.set(name, { tag, boolean: Boolean(boolean), members: members.map((member, index) => ({ name: names[index], value: unitsOf(member.value),
       fields: member.fields, required: member.required, ...member.sources })) });
   }
   if (!possible.size) return;
@@ -98,6 +106,7 @@ export function markEnums(ir, tags, reads) {
   const textOf = value => {
     if (value?.kind === 'move' && bound.has(value.name)) return textOf(bound.get(value.name).value);
     if (value?.kind === 'textliteral') return String(value.units);
+    if (value?.kind === 'literal' && value.type === 'bool') return String(unitsOf(value.value));
     const read = value?.kind === 'field' && value.input.kind === 'variable' && reads.get(value);
     if (!read) return undefined;
     const from = recordWith.get(read.field);
@@ -105,12 +114,12 @@ export function markEnums(ir, tags, reads) {
     // (A record of its own, every object of which is made with the one string.)
     if (!from || inTables(from)) return undefined;
     const index = records.get(from).fields.indexOf(read.field);
-    const made = new Set((literals.get(from) ?? []).map(literal => literal.fields[index].kind === 'textliteral' ? String(literal.fields[index].units) : undefined));
+    const made = new Set((literals.get(from) ?? []).map(literal => ['textliteral', 'literal'].includes(literal.fields[index].kind) ? textOf(literal.fields[index]) : undefined));
     return made.size === 1 ? [...made][0] : undefined;
   };
   const changes = [];
   for (const name of [...possible.keys()]) {
-    const { tag, members } = possible.get(name), { fields } = records.get(name);
+    const { tag, boolean, members } = possible.get(name), { fields } = records.get(name);
     const at = fields.findIndex(field => field.name === tag);
     for (const literal of literals.get(name) ?? []) {
       const text = textOf(literal.fields[at]);
@@ -122,7 +131,7 @@ export function markEnums(ir, tags, reads) {
         possible.delete(name);
         break;
       }
-      changes.push({ name, literal, at, member, fields });
+      changes.push({ name, literal, at, member, fields, boolean });
     }
   }
   const unused = new Set();
@@ -136,7 +145,7 @@ export function markEnums(ir, tags, reads) {
   };
   assignments(items);
   assignments(classes ?? []);
-  for (const { name, literal, at, member, fields } of changes) {
+  for (const { name, literal, at, member, fields, boolean } of changes) {
     if (!possible.has(name)) continue;
     fields.forEach((field, index) => {
       const value = literal.fields[index];
@@ -153,7 +162,7 @@ export function markEnums(ir, tags, reads) {
         return;
       }
       if (value.kind === 'move') unused.add(value.name);
-      literal.fields[index] = index === at ? { kind: 'textliteral', units: member.value } : { kind: 'undefined', type: field.type };
+      literal.fields[index] = index === at ? boolean ? { kind: 'literal', type: 'bool', value: String.fromCharCode(...member.value) } : { kind: 'textliteral', units: member.value } : { kind: 'undefined', type: field.type };
     });
   }
   const without = node => {

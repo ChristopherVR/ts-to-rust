@@ -1467,8 +1467,10 @@ pub(crate) struct Record {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Variants {
-    /// The field holding the string.
+    /// The field holding the string, or the boolean (`true` and `false` as the variants' values).
     pub tag: String,
+    #[serde(default)]
+    pub boolean: bool,
     pub members: Vec<Variant>,
 }
 

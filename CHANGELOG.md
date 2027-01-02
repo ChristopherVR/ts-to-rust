@@ -179,6 +179,8 @@ release workflow uses it as the GitHub release notes.
   is `enum Shape { Circle { r: f64 }, Rect { w: f64, h: f64 } }`, and tests of `s.kind` are `match`, `if let` and `matches!`. Code that
   used the struct such a union was has to change: fields are read by `match` or through methods (`s.r()` is an `Option`). A union that is
   printed, given to `JSON.stringify` or holds objects that are shared stays a struct.
+  One a boolean tells apart is an enum as well: `{ ok: true; value: T } | { ok: false; error: string }` has the variants `Ok` and `Err`, and a
+  `done` `Done` and `NotDone`.
 - `shapes.filter(s => s.kind !== 'circle')`, and `find`, convert where TypeScript gives what they keep a narrower union.
 - The comments of a field whose Rust name differs (`displayName`, `display_name`) are kept, and those of unions, their members and fields.
 - A `switch` over a property compares it where it is instead of copying it first, and `x ** 2` is `x * x`. `(out[section] ??= {})[key] = value`

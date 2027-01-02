@@ -16,6 +16,16 @@ const METHODS: &str = "/*__TSR_METHODS ";
 /// Writes the statements of a branch at a depth.
 type WriteBranch<'a> = dyn Fn(&[Stmt], &mut Scopes, usize) -> Result<()> + 'a;
 
+const TRUE: [u16; 4] = [116, 114, 117, 101];
+const FALSE: [u16; 5] = [102, 97, 108, 115, 101];
+
+fn of_value<'v>(variants: &'v Variants, value: &[u16]) -> Option<&'v Variant> {
+    variants
+        .members
+        .iter()
+        .find(|variant| variant.value == value)
+}
+
 /// A test of an enum's tag: the local, its enum and the variants (by index) it holds for.
 struct TagTest<'e> {
     local: &'e str,
@@ -183,6 +193,17 @@ impl<'m> Emitter<'m> {
         let Some((record, variants)) = self.enum_of(self.expression_type(input, scope)?) else {
             return Ok(None);
         };
+        if name == variants.tag && variants.boolean {
+            let (receiver, _) = self.receiver(input, scope)?;
+            let Some(variant) = of_value(variants, &TRUE) else {
+                return invalid(format!("enum {record} has no variant for true"));
+            };
+            let pattern = Self::bare_pattern(&record, variants, variant);
+            return Ok(Some(Rendered {
+                ty: Scalar::Bool,
+                rust: format!("::core::matches!({receiver}, {pattern})"),
+            }));
+        }
         if name == variants.tag {
             let tag = self.enum_tag(input, name, scope)?.expect("an enum's tag");
             return Ok(Some(Rendered {
@@ -228,7 +249,7 @@ impl<'m> Emitter<'m> {
         let Some((record, variants)) = self.enum_of(self.expression_type(input, scope)?) else {
             return Ok(None);
         };
-        if name != variants.tag {
+        if name != variants.tag || variants.boolean {
             return Ok(None);
         }
         let (receiver, _) = self.receiver(input, scope)?;
@@ -289,14 +310,12 @@ impl<'m> Emitter<'m> {
                 CompileError::InvalidIr(format!("enum {record} literal has no field {name}"))
             })
         };
-        let Expr::TextLiteral { units } = value_of(&variants.tag)? else {
-            return invalid(format!("enum {record} literal requires a constant tag"));
+        let value = match value_of(&variants.tag)? {
+            Expr::TextLiteral { units } => units.clone(),
+            Expr::Literal { value, .. } if variants.boolean => value.encode_utf16().collect(),
+            _ => return invalid(format!("enum {record} literal requires a constant tag")),
         };
-        let Some(variant) = variants
-            .members
-            .iter()
-            .find(|variant| variant.value == *units)
-        else {
+        let Some(variant) = of_value(variants, &value) else {
             return invalid(format!("enum {record} has no such variant"));
         };
         let mut fields = Vec::new();
@@ -341,9 +360,59 @@ impl<'m> Emitter<'m> {
         })
     }
 
+    /// The test of a boolean tag (see `tag_test`).
+    fn flag_test<'e>(
+        &self,
+        input: &'e Expr,
+        name: &str,
+        is: bool,
+        scope: &Scopes,
+    ) -> Option<TagTest<'e>> {
+        let Expr::Variable { name: local } = input else {
+            return None;
+        };
+        let held = scope.get(local)?;
+        let (record, variants) = self.enum_of(held.ty)?;
+        if held.mutable
+            || !variants.boolean
+            || *name != variants.tag
+            || self.alias_of(input).is_some()
+        {
+            return None;
+        }
+        let value: &[u16] = if is { &TRUE } else { &FALSE };
+        let member = variants
+            .members
+            .iter()
+            .position(|variant| variant.value == value)?;
+        Some(TagTest {
+            local,
+            record,
+            members: vec![member],
+        })
+    }
+
     /// The test of a tag of a local no statement assigns, alone or with others of the local (`||`).
     fn tag_test<'e>(&self, test: &'e Expr, scope: &Scopes) -> Option<TagTest<'e>> {
         match test {
+            // (`r.ok`, `!r.ok` and `r.ok === true`.)
+            Expr::Field { input, name } => self.flag_test(input, name, true, scope),
+            Expr::Unary {
+                op: Unary::Not,
+                value,
+            } if let Expr::Field { input, name } = &**value => {
+                self.flag_test(input, name, false, scope)
+            }
+            Expr::Binary {
+                op: Binary::Eq | Binary::RustEq,
+                left,
+                right,
+            } if let (Expr::Field { input, name }, Expr::Literal { value, .. }) =
+                (&**left, &**right)
+                && matches!(value.as_str(), "true" | "false") =>
+            {
+                self.flag_test(input, name, value == "true", scope)
+            }
             Expr::Binary {
                 op: Binary::Eq | Binary::RustEq,
                 left,
