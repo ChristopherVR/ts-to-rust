@@ -1434,6 +1434,8 @@ impl<'m> Emitter<'m> {
                 crates.push(host::WASM_BINDGEN);
             }
         }
+        // (Before the macros are chosen: the methods use them too.)
+        output = emitter.with_enum_methods(&output)?;
         let header = output.find('\n').map_or(0, |index| index + 1);
         for (used, text) in [
             ("join_text!(", literals::JOIN_MACRO),
@@ -1470,7 +1472,6 @@ impl<'m> Emitter<'m> {
             };
             output.insert_str(header, &line);
         }
-        let output = emitter.with_enum_methods(&output)?;
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
         let output = tidy::tidy(&accessors::with_methods(&output, &handles));
         let output = dict_loops::without_unused_pairs(output);
@@ -13134,7 +13135,11 @@ impl<'m> Emitter<'m> {
                         },
                     ))
                 };
-                if let Some(rust) = self.byte_literal_equality(left, right, *op, scope)? {
+                if let Some(rust) =
+                    self.optional_enum_comparison(left, right, *op == Binary::Ne, scope)?
+                {
+                    (Scalar::Bool, rust)
+                } else if let Some(rust) = self.byte_literal_equality(left, right, *op, scope)? {
                     (Scalar::Bool, wrap(rust))
                 } else if let Some(rust) =
                     self.text_byte_equality(left, right, *op == Binary::Ne, scope)?

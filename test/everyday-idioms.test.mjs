@@ -325,3 +325,53 @@ test('a union of strings that an assertion can give any string stays text', t =>
   assert.match(rust, /fn label\(level: &Vec<u16>\)/u);
   assert.match(rust, /fn own\(level: &Level\) -> bool/u);
 });
+
+test('a union of strings that may be missing, has a default or is assigned again is an enum', t => {
+  const rust = script(t, `
+    type Mode = 'a' | 'b'; type Side = 'left' | 'right' | '';
+    interface Box { side?: Side; mode: Mode | null; tag?: Mode }
+    const boxes: Box[] = [{ mode: 'a' }, { side: '', mode: null, tag: 'b' }, { side: 'left', mode: 'b', tag: 'a' }];
+    const own = (b: Box): boolean => b.mode === 'a';
+    const known = (b: Box): Mode => b.tag ?? b.mode ?? 'a';
+    for (const b of boxes) {
+      console.log(b.side ? 'set' : 'unset', b.side === undefined, b.side === '', b.mode === null, own(b), b.mode ?? 'x', b.tag ? b.tag.length : 0, b.tag !== 'a', 'tag' in b, known(b));
+      const { tag, side } = b; console.log(tag, side, !tag, Object.keys(b).join());
+    }
+    function swap(a: Mode, b: Mode = 'b'): Mode { let x: Mode = a, y: Mode = b; for (let i = 0; i < 3; i++) { const t = x; x = y; y = t; } return x; }
+    console.log(swap('a'), swap('b'), swap('b', 'a'));
+    function opt(a?: Mode, b: Mode = 'b', c?: Mode | null): string { return a + '-' + b + '-' + c + (a === b) + (c === a); }
+    console.log(opt(), opt('a'), opt('b', undefined, null), opt(undefined, 'a', 'a'));
+    function late(n: number): Mode { let m: Mode; if (n > 1) m = 'a'; else m = 'b'; return m; } console.log(late(1), late(2));
+    function checked(n: number): Mode { if (n) throw new Error('x'); return 'a'; } try { checked(0); checked(1); } catch { console.log('c', checked(0)); }
+  `);
+  assert.match(rust, /matches!\(b\.mode, Some\(Mode::A\)\)/u);
+  assert.match(rust, /pub side: Option<Side>,/u);
+  assert.match(rust, /fn swap\(a: &Mode, b: Option<Mode>\) -> Mode/u);
+  assert.match(rust, /fn late\(n: f64\) -> Mode/u);
+});
+
+test('an enum whose strings only its own methods name has the macro they use', t => {
+  const rust = script(t, `
+    type Axis = 'horizontal' | 'vertical'; const size = (axis: Axis): number => axis.length;
+    const axes = process.argv.length > 99 ? 1 : 2; console.log(size(axes > 1 ? 'vertical' : 'horizontal'));
+  `);
+  assert.match(rust, /Self::Vertical => js!\("vertical"\)/u);
+});
+
+test('nothing follows a switch that returns for every case, where the function may return undefined', t => {
+  const rust = script(t, `
+    type Script = 'latin' | 'symbol'; interface Fonts { latin?: string; symbol?: string }
+    function pick(script: Script, fonts: Fonts): string | undefined { switch (script) { case 'latin': return fonts.latin; case 'symbol': return fonts.symbol || fonts.latin; } }
+    function maybe(script: Script, n: number): number | undefined { switch (script) { case 'latin': if (n > 1) return 1; break; case 'symbol': return 2; } }
+    function last(script: Script): number | undefined { try { switch (script) { case 'latin': return 1; case 'symbol': throw new Error('s'); } } catch { return 3; } finally { console.log('f'); } }
+    function wide(text: string): number | undefined { const script = text as Script; switch (script) { case 'latin': return 1; case 'symbol': return 2; } }
+    type Shape = { kind: 'a'; n: number } | { kind: 'b'; s: string };
+    function len(shape: Shape): number | undefined { switch (shape.kind) { case 'a': return shape.n; case 'b': return shape.s.length; } }
+    async function later(script: Script): Promise<number | undefined> { switch (script) { case 'latin': return 1; case 'symbol': return undefined; } }
+    console.log(pick('latin', { latin: 'x' }), pick('symbol', {}), pick('symbol', { symbol: 'q' }), maybe('latin', 1), maybe('latin', 2), maybe('symbol', 0));
+    console.log(last('latin'), last('symbol'), wide('latin'), wide('other'), len({ kind: 'a', n: 2 }), len({ kind: 'b', s: 'abc' }));
+    later('latin').then(async one => console.log(one, await later('symbol')));
+  `);
+  const body = rust.slice(rust.indexOf('fn pick(')).split('\n}')[0];
+  assert.doesNotMatch(body, /\n {4}None/u);
+});

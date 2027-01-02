@@ -28831,6 +28831,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             + ' and the function has no value to return (Node.js returns undefined)' }];
           return finish(groups.reduceRight((no, group) => [{ kind: 'if', test: testIr(group.tests), yes: scoped(group.body), no }], fallback));
         }
+        // Where every case returns or throws and the function may return `undefined`, so does a value
+        // no case matches, and nothing follows the switch. (Not in `finally`, where a return replaces the one under way.)
+        const ends = body => body.length && (ts.isReturnStatement(body.at(-1)) || ts.isThrowStatement(body.at(-1)));
+        if (definedOf(result) && groups.every(group => ends(group.body)) && returnsAtEnd(node)
+            && !ts.findAncestor(node, parent => ts.isFunctionLike(parent) ? 'quit'
+              : ts.isTryStatement(parent.parent) && parent.parent.finallyBlock === parent)) {
+          const none = [{ kind: 'return', value: { kind: 'undefined', type: result } }];
+          return finish(groups.reduceRight((no, group) => [{ kind: 'if', test: testIr(group.tests), yes: scoped(group.body), no }], none));
+        }
       }
     }
     let chain = fallback ? scoped(fallback) : undefined;
@@ -38366,9 +38375,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const title = fn.name.replace(/^__tsr_(?:m\d+_)?/u, '');
     implementation.parameters.forEach((param, index) => {
       const entry = params[index + (fn.thisType ? 1 : 0)];
-      if (entry?.type === 'text' && ts.isIdentifier(param.name)) noteChoice(entry, checker.getTypeAtLocation(param.name), title + param.name.text[0].toUpperCase() + param.name.text.slice(1));
+      if (['text', 'optionaltext'].includes(entry?.type) && ts.isIdentifier(param.name)) noteChoice(entry, checker.getTypeAtLocation(param.name), title + param.name.text[0].toUpperCase() + param.name.text.slice(1));
     });
-    const signature = fn.result === 'text' && ts.isFunctionLike(implementation) && checker.getSignatureFromDeclaration(implementation);
+    const signature = ['text', 'optionaltext'].includes(fn.result) && ts.isFunctionLike(implementation) && checker.getSignatureFromDeclaration(implementation);
     if (signature) noteChoice(emitted.at(-1), checker.getReturnTypeOfSignature(signature), title + 'Result');
   }
   {

@@ -316,6 +316,38 @@ impl<'m> Emitter<'m> {
         )))
     }
 
+    /// `m.dir === 'up'` of a union of strings that may be missing, as
+    /// `matches!(m.dir, Some(Dir::Up))`.
+    pub(super) fn optional_enum_comparison(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        negate: bool,
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        let Expr::TextLiteral { units } = right else {
+            return Ok(None);
+        };
+        let Some(defined) = self.expression_type(left, scope)?.defined() else {
+            return Ok(None);
+        };
+        let Some((record, variants)) = self.enum_of(defined) else {
+            return Ok(None);
+        };
+        let Some(variant) = of_value(variants, units) else {
+            return invalid(format!("enum {record} has no such variant"));
+        };
+        let value = match self.place(left, scope)? {
+            Some((place, _)) => place,
+            None => self.expression(left, scope)?.rust,
+        };
+        Ok(Some(format!(
+            "{}::core::matches!({value}, ::core::option::Option::Some({}))",
+            if negate { "!" } else { "" },
+            Self::bare_pattern(&record, variants, variant)
+        )))
+    }
+
     fn bare_pattern(record: &str, variants: &Variants, variant: &Variant) -> String {
         if Self::held_fields(variants, variant).next().is_none() {
             format!("{record}::{}", variant.name)

@@ -57,7 +57,7 @@ Exported functions get a snake_case Rust name, and a `pub use` re-export under t
 | `number`, `boolean` | `f64`, `bool` |
 | `string` | `Vec<u16>` (UTF-16; build one with `"text".encode_utf16().collect()`, read one with `String::from_utf16_lossy`) |
 | An [enum](language/enums.md) type | `f64`, `Vec<u16>` or a Rust enum (next row), or the union enum of both |
-| A union of strings (`'up' \| 'down'`) or a string enum | a Rust enum, `Dir::Up`, whose `text()` is the string; `Vec<u16>` where the value may be another string, is optional or an element of a collection, or its object is shared, printed or given to `JSON.stringify` |
+| A union of strings (`'up' \| 'down'`) or a string enum | a Rust enum, `Dir::Up`, whose `text()` is the string; `Vec<u16>` where the value may be another string or is an element of a collection, or its object is shared, printed or given to `JSON.stringify` |
 | A union of objects told apart by a string or boolean | a Rust enum, `Shape::Circle { r }`; a struct where it is shared, printed or given to `JSON.stringify` |
 | An exported enum | a `pub static` dictionary of its object: members by name, numbers by value |
 | `readonly T[]` parameter | `&[T]` |

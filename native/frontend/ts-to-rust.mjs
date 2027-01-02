@@ -40928,8 +40928,8 @@ function createHost(ctx) {
       if (prop === "status") return host("cp.resultStatus", [recv], "optionalnumber");
       if (prop === "error") return host("cp.resultError", [recv], "optional<error>");
       if (prop === "stdout" || prop === "stderr") {
-        const isText = Boolean(checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.StringLike);
-        if (isText) return host(prop === "stdout" ? "cp.resultStdoutText" : "cp.resultStderrText", [recv], "text");
+        const isText2 = Boolean(checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.StringLike);
+        if (isText2) return host(prop === "stdout" ? "cp.resultStdoutText" : "cp.resultStderrText", [recv], "text");
         return host(prop === "stdout" ? "cp.resultStdoutBuf" : "cp.resultStderrBuf", [recv], "host<buffer>");
       }
     }
@@ -44765,7 +44765,7 @@ function inferTypes(model, {
     if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K40.MinusToken && typescript_default.isNumericLiteral(strip2(node.operand))) {
       return { kind: "number", number: -Number(strip2(node.operand).text) };
     }
-    if (isText(node)) return { kind: "string" };
+    if (isText2(node)) return { kind: "string" };
     if (node.kind === K40.NullKeyword) return { kind: "null" };
     if (node.kind === K40.TrueKeyword || node.kind === K40.FalseKeyword) return { kind: "boolean" };
     if (typescript_default.isIdentifier(node) && node.text === "undefined") return { kind: "undefined" };
@@ -44775,7 +44775,7 @@ function inferTypes(model, {
         const member = model.classOfIdentifier(strip2(node.expression))?.statics.get(node.name.text);
         if (member?.kind === "data" && !writtenAtRunTime(node.name.text)) {
           if (member.constant) constant = member.constant;
-          else if (member.init && (typescript_default.isNumericLiteral(strip2(member.init)) || isText(member.init))) return argumentValue(member.init);
+          else if (member.init && (typescript_default.isNumericLiteral(strip2(member.init)) || isText2(member.init))) return argumentValue(member.init);
         }
       }
       const value = constant?.value;
@@ -45047,10 +45047,10 @@ function inferTypes(model, {
     }
     return false;
   }
-  function isText(node) {
+  function isText2(node) {
     node = strip2(node);
     if (typescript_default.isStringLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node) || typescript_default.isTemplateExpression(node)) return true;
-    return typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K40.PlusToken && (isText(node.left) || isText(node.right));
+    return typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K40.PlusToken && (isText2(node.left) || isText2(node.right));
   }
   function constructorReceiver(node) {
     if (node.kind !== K40.ThisKeyword) return Boolean(model.classOfIdentifier(node));
@@ -62978,6 +62978,7 @@ var PLAIN2 = /* @__PURE__ */ new Set([
 ]);
 var STATEMENTS = /* @__PURE__ */ new Set(["if", "while", "for", "forof", "forofmap", "labeled", "try", "comment"]);
 var WORDS = /* @__PURE__ */ new Set(["kind", "type", "op", "result", "of", "key", "label"]);
+var isText = (type) => type === "text" || type === "optionaltext";
 var textOf = (units2) => String.fromCharCode(...units2);
 function markStringEnums(ir, choices, reads2, nameFor, tags) {
   const { records, items, classes, regexes, docs, files, ...tables } = ir;
@@ -62991,7 +62992,7 @@ function markStringEnums(ir, choices, reads2, nameFor, tags) {
   for (const record of records) {
     if (named3.includes(`"${record.name}"`) || named3.includes(`record<${record.name}>`)) continue;
     for (const field of record.fields) {
-      if (field.type === "text" && tags.get(record.name)?.tag !== field.name) slotOf(field, choices.get(field));
+      if (isText(field.type) && tags.get(record.name)?.tag !== field.name) slotOf(field, choices.get(field));
     }
   }
   const each = (node, visit, context) => {
@@ -63021,46 +63022,49 @@ function markStringEnums(ir, choices, reads2, nameFor, tags) {
     for (const field of record.fields) if (opaque.has(record.name) || untracked.has(field.name)) slots.delete(field);
   }
   const scopes = /* @__PURE__ */ new Map();
-  const returns2 = (node, found) => {
+  const returns2 = (node, found2) => {
     if (Array.isArray(node)) {
-      node.forEach((child) => returns2(child, found));
+      node.forEach((child) => returns2(child, found2));
       return;
     }
     if (!node || typeof node !== "object") return;
     if (node.kind === "return") {
-      found.push(node);
+      found2.push(node);
       return;
     }
     if (node.kind && !STATEMENTS.has(node.kind)) return;
-    Object.values(node).forEach((child) => returns2(child, found));
+    Object.values(node).forEach((child) => returns2(child, found2));
   };
   for (const item of functions.values()) {
-    const scope = /* @__PURE__ */ new Map(), others = /* @__PURE__ */ new Map(), locals = [];
+    const scope = /* @__PURE__ */ new Map(), others = /* @__PURE__ */ new Map(), locals2 = [], assigned7 = /* @__PURE__ */ new Map();
     scopes.set(item, scope);
     each(item.body, (node) => {
       for (const [key, value] of Object.entries(node)) {
-        if (typeof value !== "string" || WORDS.has(key) || (node.kind === "variable" || node.kind === "move") && key === "name") continue;
-        others.set(value, (others.get(value) ?? 0) + 1);
+        if (typeof value !== "string" || WORDS.has(key) || ["variable", "move", "field", "call"].includes(node.kind) && key === "name") continue;
+        if (node.kind === "assign" && node.op === "=" && key === "name") assigned7.set(value, [...assigned7.get(value) ?? [], node]);
+        else others.set(value, (others.get(value) ?? 0) + 1);
       }
-      if (node.kind === "let" && node.type === "text" && !node.mutable && !node.placeholder || node.kind === "bind") locals.push(node);
+      if ((node.kind === "let" || node.kind === "declare") && isText(node.type) && !node.placeholder || node.kind === "bind" || node.kind === "optionalchain") locals2.push(node);
     });
     const known = !values.has(item.name) && !named3.includes(`"${item.name}"`);
     for (const param of item.params) {
-      if (known && param.type === "text" && !param.default && !param.mutable && !others.has(param.name)) {
+      if (known && isText(param.type) && !param.mutable && !others.has(param.name) && !assigned7.has(param.name)) {
         const slot = slotOf(param, choices.get(param));
         if (slot) scope.set(param.name, slot);
+        if (param.default) slot?.writes.push({ node: param, key: "default", scope });
       }
     }
-    if (known && item.result === "text") {
+    if (known && isText(item.result)) {
       const slot = slotOf(item, choices.get(item));
-      const found = [];
-      returns2(item.body, found);
-      for (const node of found) slot?.writes.push({ node, key: "value", scope });
-      if (slot && !found.length) slots.delete(item);
+      const found2 = [];
+      returns2(item.body, found2);
+      for (const node of found2) slot?.writes.push({ node, key: "value", scope });
+      if (slot && !found2.length) slots.delete(item);
     }
-    for (const node of locals) {
+    for (const node of locals2) {
       if (others.get(node.name) !== 1 || item.params.some((param) => param.name === node.name)) continue;
-      const slot = { local: node, scope, live: true };
+      const slot = { local: node, live: true, writes: (assigned7.get(node.name) ?? []).map((node2) => ({ node: node2, key: "value", scope })) };
+      if (node.kind !== "declare") slot.writes.push({ node, key: node.kind === "optionalchain" ? "input" : "value", scope });
       slots.set(node, slot);
       scope.set(node.name, slot);
     }
@@ -63077,37 +63081,87 @@ function markStringEnums(ir, choices, reads2, nameFor, tags) {
     }
     return inner3;
   }, /* @__PURE__ */ new Map());
-  const source = (value, scope) => {
-    const slot = value.kind === "variable" || value.kind === "move" ? scope.get(value.name) : value.kind === "field" ? slots.get(reads2.get(value)?.field) : value.kind === "call" ? functions.has(value.name) && slots.get(functions.get(value.name)) : void 0;
-    return slot && slot.live && choiceOf(slot) ? slot : void 0;
+  const slotAt = (value, scope) => value.kind === "variable" || value.kind === "move" ? scope.get(value.name) : value.kind === "field" ? slots.get(reads2.get(value)?.field) : value.kind === "call" && functions.has(value.name) ? slots.get(functions.get(value.name)) : void 0;
+  const merged = (...parts3) => {
+    if (parts3.some((part) => !part)) return void 0;
+    const known = [...new Set(parts3.map((part) => part.choice).filter(Boolean))];
+    return known.length > 1 ? void 0 : {
+      strings: [...new Set(parts3.flatMap((part) => part.strings))],
+      choice: known[0],
+      open: [...new Set(parts3.flatMap((part) => part.open))]
+    };
   };
-  const choiceOf = (slot) => {
-    if (!slot.local) return slot.choice;
-    if (slot.asked) return void 0;
-    slot.asked = true;
-    const made3 = slot.local.value && given(slot.local.value, slot.scope);
-    slot.asked = false;
-    return made3?.choice && fits(made3, made3.choice) ? made3.choice : void 0;
-  };
+  const nothing = { strings: [], open: [] };
   const given = (value, scope) => {
     if (!value || typeof value !== "object") return void 0;
-    if (value.kind === "textliteral") return { strings: [textOf(value.units)] };
-    if (value.kind === "conditional") {
-      const yes = given(value.yes, scope), no = given(value.no, scope);
-      if (!yes || !no || yes.choice && no.choice && yes.choice.key !== no.choice.key) return void 0;
-      return { strings: [...yes.strings, ...no.strings], choice: yes.choice ?? no.choice };
+    switch (value.kind) {
+      case "textliteral":
+        return { strings: [textOf(value.units)], open: [] };
+      case "undefined":
+        return isText(value.type) ? nothing : void 0;
+      case "some":
+      case "unwrap":
+        return given(value.value, scope);
+      case "conditional":
+        return merged(given(value.yes, scope), given(value.no, scope));
+      case "bytefallback":
+        return merged(given(value.left, scope), given(value.right, scope));
+      case "bind":
+        return given(value.then, scope);
+      default: {
+        const slot = slotAt(value, scope);
+        return slot?.live ? heldBy(slot) : void 0;
+      }
     }
-    if (value.kind === "bind") return given(value.then, scope);
-    const slot = source(value, scope);
-    return slot && { strings: [], choice: choiceOf(slot) };
   };
-  const fits = (made3, choice) => Boolean(made3) && (!made3.choice || made3.choice.key === choice.key) && made3.strings.every((text2) => choice.values.includes(text2));
+  const found = /* @__PURE__ */ new Map(), asked = [];
+  let circle = Infinity;
+  const heldBy = (slot) => {
+    if (!slot.local) return { strings: [], choice: slot.choice, open: [] };
+    if (slot.adopted) return { strings: [], choice: slot.adopted, open: [] };
+    if (found.has(slot)) return found.get(slot);
+    const at = asked.indexOf(slot);
+    if (at >= 0) {
+      circle = Math.min(circle, at);
+      return nothing;
+    }
+    asked.push(slot);
+    let held = merged(...slot.writes.map(({ node, key, scope }) => given(node[key], scope)));
+    asked.pop();
+    if (held?.choice && !held.strings.every((text2) => held.choice.values.includes(text2))) held = void 0;
+    if (held) held = held.choice ? { strings: [], choice: held.choice, open: held.open } : { ...held, open: [...held.open, slot] };
+    if (circle >= asked.length) {
+      circle = Infinity;
+      found.set(slot, held);
+    }
+    return held;
+  };
+  const choiceOf = (slot) => slot.local ? heldBy(slot)?.choice : slot.choice;
+  const fits = (made3, choice) => {
+    if (!made3 || made3.choice && made3.choice !== choice || !made3.strings.every((text2) => choice.values.includes(text2))) return false;
+    for (const slot of made3.open) {
+      if (slot.adopted) continue;
+      slot.adopted = choice;
+      found.clear();
+    }
+    return true;
+  };
+  const all = [...slots.values()], locals = all.filter((slot) => slot.local);
   for (let changed = true; changed; ) {
     changed = false;
-    for (const slot of slots.values()) {
+    for (const slot of locals) slot.adopted = void 0;
+    found.clear();
+    for (const slot of all) {
       if (!slot.live || slot.local || slot.writes.every(({ node, key, scope }) => fits(given(node[key], scope), slot.choice))) continue;
       slot.live = false;
       changed = true;
+    }
+    for (const slot of changed ? [] : locals) {
+      const choice = choiceOf(slot);
+      if (choice && !slot.writes.every(({ node, key, scope }) => fits(given(node[key], scope), choice))) {
+        slot.live = false;
+        changed = true;
+      }
     }
   }
   const made2 = /* @__PURE__ */ new Map();
@@ -63134,24 +63188,46 @@ function markStringEnums(ir, choices, reads2, nameFor, tags) {
   const settled = /* @__PURE__ */ new Map();
   for (const [object, slot] of slots) {
     const choice = slot.live && choiceOf(slot);
-    if (choice && enumOf(choice)) settled.set(slot, `record<${enumOf(choice).name}>`);
+    if (choice && enumOf(choice)) settled.set(slot, { type: `record<${enumOf(choice).name}>`, choice });
     slot.object = object;
   }
   if (!settled.size) return;
-  const typeAt2 = (value, scope) => {
-    const slot = value.kind === "variable" || value.kind === "move" ? scope.get(value.name) : value.kind === "field" ? slots.get(reads2.get(value)?.field) : value.kind === "call" && functions.has(value.name) ? slots.get(functions.get(value.name)) : void 0;
+  const settledAt = (value, scope) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
+    if (value.kind === "unwrap") return settledAt(value.value, scope);
+    if (value.kind === "bytefallback") {
+      const union2 = settledAt(value.left, scope), right = union2 && given(value.right, scope);
+      return right && (!right.choice || right.choice === union2.choice) && !right.open.some((slot2) => !settled.has(slot2)) && right.strings.every((text2) => union2.choice.values.includes(text2)) ? union2 : void 0;
+    }
+    const slot = slotAt(value, scope);
     return slot && settled.get(slot);
   };
+  const mayMiss = (value, scope) => {
+    if (value.kind === "unwrap") return false;
+    if (value.kind === "bytefallback") return mayMiss(value.right, scope);
+    if (value.kind === "undefined" || value.kind === "some") return true;
+    const object = slotAt(value, scope)?.object;
+    return (object?.kind === "function" ? object.result : object?.kind === "bind" ? void 0 : object?.type) === "optionaltext" || object?.kind === "bind" && mayMiss(object.value, scope);
+  };
   const targets = /* @__PURE__ */ new Map();
-  for (const [slot, type] of settled) {
-    for (const { node, key } of slot.writes ?? []) {
+  for (const [slot, { type }] of settled) {
+    for (const { node, key } of slot.writes) {
       if (!targets.has(node)) targets.set(node, /* @__PURE__ */ new Map());
       targets.get(node).set(key, type);
     }
-    if (slot.local) targets.set(slot.local, /* @__PURE__ */ new Map([["value", type]]));
   }
   const converted = (value, type, scope) => {
     if (value.kind === "textliteral") return { kind: "recordliteral", type, fields: [value] };
+    if (value.kind === "undefined") return { ...value, type: `optional<${type}>` };
+    if (value.kind === "some" || value.kind === "unwrap") {
+      value.value = converted(value.value, type, scope);
+      return value;
+    }
+    if (value.kind === "bytefallback") {
+      value.left = converted(value.left, type, scope);
+      value.right = converted(value.right, type, scope);
+      return value;
+    }
     if (value.kind === "conditional") {
       value.test = rewritten2(value.test, scope);
       value.yes = converted(value.yes, type, scope);
@@ -63169,11 +63245,29 @@ function markStringEnums(ir, choices, reads2, nameFor, tags) {
     inside5(value, scope);
     return value;
   };
+  let chains = 0;
   const rewritten2 = (value, scope) => {
     if (!value || typeof value !== "object") return value;
-    const type = !Array.isArray(value) && typeAt2(value, scope);
-    inside5(value, scope);
-    return type ? { kind: "field", input: value, name: TAG } : value;
+    if (value.kind === "isundefined" || value.kind === "truthy" || value.kind === "bytecompare") {
+      const held = value.kind === "bytecompare" ? value.left : value.value, union3 = settledAt(held, scope);
+      if (union3 && mayMiss(held, scope)) {
+        if (value.kind === "isundefined") return { ...value, value: converted(held, union3.type, scope) };
+        if (value.kind === "truthy" && !union3.choice.values.includes("")) return { kind: "isundefined", value: converted(held, union3.type, scope), negate: true };
+        if (value.kind === "bytecompare" && value.right.kind === "textliteral" && union3.choice.values.includes(textOf(value.right.units))) {
+          return { ...value, left: converted(held, union3.type, scope) };
+        }
+      }
+    }
+    const union2 = settledAt(value, scope);
+    if (!union2) {
+      inside5(value, scope);
+      const tested3 = value.kind === "unary" && value.op === "!" && value.value;
+      return tested3 && tested3.kind === "isundefined" ? { ...tested3, negate: !tested3.negate } : value;
+    }
+    const missing2 = mayMiss(value, scope), input = converted(value, union2.type, scope);
+    if (!missing2) return { kind: "field", input, name: TAG };
+    const name = "__tsr_choice" + chains++;
+    return { kind: "optionalchain", input, name, then: { kind: "field", input: { kind: "variable", name }, name: TAG } };
   };
   const inside5 = (node, scope) => {
     const inner3 = scopeAt(node, scope), at = targets.get(node);
@@ -63181,15 +63275,19 @@ function markStringEnums(ir, choices, reads2, nameFor, tags) {
       const child = node[key];
       if (!child || typeof child !== "object") continue;
       const type = at?.get(Array.isArray(node) ? Number(key) : key);
+      if (node.kind === "expr" && child.kind === "call") {
+        inside5(child, inner3);
+        continue;
+      }
       node[key] = type ? converted(child, type, inner3) : rewritten2(child, inner3);
     }
   };
   roots.forEach((root2) => inside5(root2, /* @__PURE__ */ new Map()));
-  for (const [slot, type] of settled) {
-    if (slot.object.kind === "function") slot.object.result = type;
-    else if (slot.object.kind !== "bind") slot.object.type = type;
+  for (const [{ object }, { type }] of settled) {
+    const key = object.kind === "function" ? "result" : "type";
+    if (object.kind !== "bind" && object.kind !== "optionalchain") object[key] = object[key] === "optionaltext" ? `optional<${type}>` : type;
   }
-  const used3 = new Set(settled.values());
+  const used3 = new Set([...settled.values()].map((union2) => union2.type));
   ir.records.push(...[...made2.values()].filter((record) => record && used3.has(`record<${record.name}>`)));
 }
 
@@ -101386,7 +101484,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const held2 = (value) => ({ name: "__tsr_primitive" + chainCount++, type: value.type, value: value.ir });
       const [one, other] = [held2(x), held2(y)];
       const read4 = (bound) => ({ type: bound.type, ir: { kind: "variable", name: bound.name } });
-      const isText = (bound) => bound.type === "text" ? TRUE : { kind: "union", op: "is", type: "text", value: read4(bound).ir };
+      const isText2 = (bound) => bound.type === "text" ? TRUE : { kind: "union", op: "is", type: "text", value: read4(bound).ir };
       const textOf2 = (bound) => bound.type === "text" ? read4(bound) : { type: "text", ir: { kind: "union", op: "get", type: "text", value: read4(bound).ir } };
       return { kind: "bind", name: one.name, value: one.value, then: {
         kind: "bind",
@@ -101394,7 +101492,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         value: other.value,
         then: {
           kind: "conditional",
-          test: { kind: "binary", op: "&&", left: isText(one), right: isText(other) },
+          test: { kind: "binary", op: "&&", left: isText2(one), right: isText2(other) },
           yes: binary2(textOf2(one), textOf2(other)),
           no: numbers(read4(one), read4(other))
         }
@@ -106298,6 +106396,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (returnsAtEnd(node) && result !== "void" && !definedOf(result) && !nullishOf(result)) {
           fallback = [{ kind: "unreachable", message: "no case of a switch matched: the value is outside its type, and the function has no value to return (Node.js returns undefined)" }];
           return finish(groups.reduceRight((no, group2) => [{ kind: "if", test: testIr(group2.tests), yes: scoped(group2.body), no }], fallback));
+        }
+        const ends = (body) => body.length && (typescript_default.isReturnStatement(body.at(-1)) || typescript_default.isThrowStatement(body.at(-1)));
+        if (definedOf(result) && groups.every((group2) => ends(group2.body)) && returnsAtEnd(node) && !typescript_default.findAncestor(node, (parent) => typescript_default.isFunctionLike(parent) ? "quit" : typescript_default.isTryStatement(parent.parent) && parent.parent.finallyBlock === parent)) {
+          const none = [{ kind: "return", value: { kind: "undefined", type: result } }];
+          return finish(groups.reduceRight((no, group2) => [{ kind: "if", test: testIr(group2.tests), yes: scoped(group2.body), no }], none));
         }
       }
     }
@@ -114720,9 +114823,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const title = fn.name.replace(/^__tsr_(?:m\d+_)?/u, "");
     implementation.parameters.forEach((param, index) => {
       const entry = params[index + (fn.thisType ? 1 : 0)];
-      if (entry?.type === "text" && typescript_default.isIdentifier(param.name)) noteChoice(entry, checker.getTypeAtLocation(param.name), title + param.name.text[0].toUpperCase() + param.name.text.slice(1));
+      if (["text", "optionaltext"].includes(entry?.type) && typescript_default.isIdentifier(param.name)) noteChoice(entry, checker.getTypeAtLocation(param.name), title + param.name.text[0].toUpperCase() + param.name.text.slice(1));
     });
-    const signature2 = fn.result === "text" && typescript_default.isFunctionLike(implementation) && checker.getSignatureFromDeclaration(implementation);
+    const signature2 = ["text", "optionaltext"].includes(fn.result) && typescript_default.isFunctionLike(implementation) && checker.getSignatureFromDeclaration(implementation);
     if (signature2) noteChoice(emitted.at(-1), checker.getReturnTypeOfSignature(signature2), title + "Result");
   }
   {
