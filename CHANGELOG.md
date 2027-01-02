@@ -163,6 +163,11 @@ release workflow uses it as the GitHub release notes.
   `filter` or `find` that proves more of a record or a pair (`items.filter((e): e is Noted => e.note !== undefined)`),
   `hooks[name] ?? (hooks[name] = [])` and `seen.set(key, list = [])`, and tables with a handler for each type of event
   (`{ [K in Event['type']]: (e: Extract<Event, { type: K }>) => void }`).
+- A program's own `pick(user, ['id', 'name'])` and `omit(user, 'password')` convert where the call writes the keys: the first is the
+  object it makes, the second a small function named after what it leaves out. Functions nothing calls any more are left out.
+- `if (isNoted(item)) { const noted: Noted = item; ... }` converts the record to the narrower type. Such a program had its records
+  held as dynamic values before.
+- `const key = 'name' as const` converts in a module that runs code when it loads.
 - Memory: an object that was only reached through another, such as in `yield this.child(0).label`, was kept for as long as
   the function waited, also where nothing else used it any more.
 - Code that an `import()` loads is no longer refused for what a method of another class with the same name does,

@@ -5354,6 +5354,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     const widened = widenedArray(value, target, node) ?? tupleItems(value, target, node);
     if (widened) return widened;
+    // `const named: Named = item;`, where a type guard proved it of `item`.
+    const proven = node && recordOf(value.type) && recordOf(target) && ts.isIdentifier(node) && provenType(node) && safeValueType(checker.getTypeAtLocation(node)) === target
+      && narrowedRecord(value, target, node);
+    if (proven) return proven;
     // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
     if (nullishOf(definedOf(target) ?? '')) return { kind: 'some', value: toNullish(value, definedOf(target), node) };
     if (promisedOf(value.type) && promisedOf(definedOf(target) ?? '') && node) {
@@ -5533,6 +5537,20 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       made = recordLiteral(target, reads, key => ownField(value.type, present.get(key), held), { names: [], symbols: [], source: { type: value.type, ir: held } });
     }
     return held === value.ir ? made : { kind: 'bind', name, value: value.ir, then: made };
+  }
+
+  // Whether the code of its function (or module) uses the variable `name` declares.
+  function isUsedName(name) {
+    const symbol = checker.getSymbolAtLocation(name);
+    const scope = ts.findAncestor(name, at => ts.isFunctionLike(at) || ts.isSourceFile(at));
+    const uses = at => ts.isIdentifier(at) ? at !== name && at.text === name.text && (checker.getSymbolAtLocation(at) === symbol
+      || ts.isShorthandPropertyAssignment(at.parent) || ts.isExportSpecifier(at.parent)) : Boolean(ts.forEachChild(at, child => uses(child) || undefined));
+    return uses(scope);
+  }
+  // Whether a name has another type here than it was declared with.
+  function provenType(name) {
+    const symbol = checker.getSymbolAtLocation(name);
+    return Boolean(symbol?.valueDeclaration) && checker.getTypeOfSymbol(symbol) !== checker.getTypeAtLocation(name);
   }
 
   // A property's value as the hidden field that carries it.
@@ -8843,6 +8861,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (binding.type !== undefined) return binding;
     const owner = binding.declaration;
     function read(node) {
+      // (`'pw' as const`, and another assertion that keeps the kind of value.)
+      while (ts.isParenthesizedExpression(node) || (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node))
+        && checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node)) === checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node.expression))) node = node.expression;
       if (ts.isParenthesizedExpression(node)) return read(node.expression);
       const constant = numericConstant(node);
       if (constant !== undefined) return { type: 'f64', value: constant };
@@ -26420,6 +26441,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (keyText === undefined) fail(item, 'record destructuring needs a plain property name');
       let field = fields.find(candidate => candidate.name === keyText);
       if (!field) fail(item, 'unknown record field ' + keyText);
+      // (`{ password: _, ...rest }`: a name nothing reads, there to leave the property out.)
+      if (ts.isIdentifier(item.name) && !item.initializer && pattern.elements.at(-1).dotDotDotToken && !isUsedName(item.name)) continue;
       let read = recordRead(field, source);
       // A field only some members of a union have, of an object narrowed to one of them: it is there, as in `piece.u`.
       if (ts.isIdentifier(item.name) && !item.initializer && definedOf(field.type)

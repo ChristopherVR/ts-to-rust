@@ -155,3 +155,36 @@ test('what is missing is made where it is first asked for', t => {
     const h = new Hooks(); h.on('t', s => s + '!'); h.on('t', s => s.toUpperCase()); console.log(h.run('t', 'x'), h.run('q', 'y'));
   `);
 });
+
+test('pick and omit with written keys make plain objects', t => {
+  const rust = script(t, `
+    const pick = <T extends object, K extends keyof T>(o: T, ks: readonly K[]): Pick<T, K> => ks.reduce((r, k) => { r[k] = o[k]; return r; }, {} as Pick<T, K>);
+    function some<T extends object, K extends keyof T>(o: T, ...ks: K[]): Pick<T, K> { return Object.fromEntries(ks.map(k => [k, o[k]])) as Pick<T, K>; }
+    function omit<T extends object, K extends keyof T>(o: T, ks: readonly K[]): Omit<T, K> { const r = { ...o }; for (const k of ks) delete r[k]; return r; }
+    function without<T extends object, K extends keyof T>(o: T, k: K): Omit<T, K> { const { [k]: _, ...rest } = o; return rest; }
+    interface User { id: number; name: string; pw?: string; tags: string[] }
+    const users: User[] = [{ id: 1, name: 'n', pw: 's', tags: ['a'] }, { id: 2, name: 'm', tags: [] }];
+    for (const u of users) console.log(pick(u, ['name', 'pw']), omit(u, ['pw', 'tags']), JSON.stringify(pick(u, ['pw'])), some(u, 'tags', 'id'));
+    console.log(omit(users[1]!, ['pw', 'tags']), omit(users[0]!, ['id']), without(users[0]!, 'pw'));
+    const key = 'name' as const; const { [key]: gone, ...rest } = users[0]!; console.log(gone, rest);
+  `);
+  assert.match(rust, /fn omit_pw_tags\(from: &User\)/u);
+  assert.doesNotMatch(rust, /this code does not run/u);
+});
+
+test('a record a type guard proves of a narrower type is converted to it', t => {
+  const rust = script(t, `
+    interface Item { id: number; note?: string } interface Noted extends Item { note: string }
+    const isNoted = (a: Item): a is Noted => a.note !== undefined;
+    function f(a: Item): string { if (isNoted(a)) { const b: Noted = a; return b.note.toUpperCase() + b.id; } return 'none' + a.id; }
+    console.log(f({ id: 1, note: 'x' }), f({ id: 2 }));
+  `);
+  assert.match(rust, /fn f\(a: &Item\)/u);
+});
+
+test('module constants with an assertion keep their value', t => {
+  script(t, `
+    const a = ('pw') as const; const b = <const>'x'; const c = 3 as const; const d = 'q' satisfies string; const e = -2 as number; const f = true as boolean;
+    console.log(a, b, c, d, e, f);
+  `);
+});

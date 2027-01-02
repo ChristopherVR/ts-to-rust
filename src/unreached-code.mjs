@@ -140,6 +140,14 @@ const withoutBody = node => {
 function emptied(node) {
   const named = nameOf(node);
   if (!named?.name || node.asteriskToken) return undefined;
+  const source = node.getSourceFile(), statement = named === node ? node : named.parent.parent;
+  // (One that no export names is left out.)
+  if (ts.isSourceFile(statement.parent) && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)
+      && (named === node || named.parent.declarations.length === 1)
+      && !source.statements.some(other => ts.isExportDeclaration(other) && !other.moduleSpecifier && other.exportClause && ts.isNamedExports(other.exportClause)
+        && other.exportClause.elements.some(item => (item.propertyName ?? item.name).text === named.name.text))) {
+    return { start: statement.getStart(source, true), end: statement.end, text: '' };
+  }
   const async = Boolean(node.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword));
   const signature = `(): ${async ? 'Promise<void>' : 'void'} `;
   if (named === node) return { start: node.name.end, end: node.end, text: signature + NEVER };

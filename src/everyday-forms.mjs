@@ -54,6 +54,7 @@ import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { copiedInstances } from './instance-copies.mjs';
+import { constantBindings, writtenKeyCalls } from './key-forms.mjs';
 import { assignedArguments, chainedAssignments, constantKeys, dictionarySources, filledEntries, givenWhereMissing, mixedOrder, namedEntries, possibleMembers } from './assignment-forms.mjs';
 
 const K = ts.SyntaxKind;
@@ -70,12 +71,12 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, intlTests, intlShapes];
+const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
 
 // Those for a program refused because of an object the console shows.
 export const SHOWN_FORMS = [shownArguments];
 // Those that types written in place of a type parameter can call for (src/specialize.mjs).
-export const SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
+export const SPECIALIZED_FORMS = [constantBindings, mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
