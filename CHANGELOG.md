@@ -12,6 +12,8 @@ release workflow uses it as the GitHub release notes.
 - `Object.entries` and `Object.values` give `null` for a `T | null` property holding it where another property is optional; they gave `undefined`.
 - Object types with keys that are no identifiers (`{ 'started-time': string; n: number }`) convert; their Rust field is `started_time`.
   `JSON.stringify` takes objects such as `Record<'up' | 'down', string[]>`.
+- An index signature with named properties of the same type (`{ [key: string]: number; total: number }`, also as an intersection) is a
+  dictionary, and patterns take dictionaries apart: `const { [item.id]: gone, ...rest } = state.items`.
 - The generated Rust is easier to read and to go on working in:
   - The comments of the TypeScript are kept. `/** */` documentation of functions, types and fields becomes `///`
     documentation, with its tags as a list; other comments stand before the statement they stood at. Comments for

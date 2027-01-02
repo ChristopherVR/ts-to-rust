@@ -4341,7 +4341,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const [only] = values;
         return values.size === 1 && only ? only : undefined;
       }
-      if (type.types.every(part => part.flags & F.Object)) return recordType(type);
+      if (type.types.every(part => part.flags & F.Object)) return namedEntries(type) ?? recordType(type);
       return undefined;
     }
     if (type.flags & (F.Number | F.NumberLiteral)) return 'f64';
@@ -4605,6 +4605,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
     }
+    const named = namedEntries(type, indexes);
+    if (named) return named;
     if (['RegExpExecArray', 'RegExpMatchArray'].includes(type.symbol?.name ?? type.aliasSymbol?.name)
         && (type.symbol ?? type.aliasSymbol).declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       return 'match';
@@ -4645,6 +4647,20 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return functionType(type);
     }
     return recordType(type) ?? literalKeyedRecord(type);
+  }
+
+  // The dictionary that `{ [key: string]: number; total: number }` is, also written as an intersection: the
+  // properties it names are entries too, where they have the type of the others.
+  function namedEntries(type, indexes = checker.getIndexInfosOfType(type)) {
+    if (!(type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) || indexes.length !== 1 || !(indexes[0].keyType.flags & ts.TypeFlags.String)
+        || type.symbol?.name === 'ProcessEnv' || type.getCallSignatures().length || type.getConstructSignatures().length || checker.isArrayLikeType(type)) return undefined;
+    const properties = checker.getPropertiesOfType(type), value = properties.length && dictValue(indexes[0].type);
+    if (!value || value === 'bytes' || value === 'dataview' || hasFn(value) || funcOf(value)) return undefined;
+    return properties.every(property => {
+      if (property.name.startsWith('__@') || property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) return false;
+      const own = ownedType(checker.getTypeOfSymbol(property));
+      return own === value || own === definedOf(value) || property.flags & ts.SymbolFlags.Optional && definedOf(own) === value;
+    }) ? `dict<${value}>` : undefined;
   }
 
   // `Record<K, V>` (also `Readonly<...>`) keyed by a union of string literals whose names or

@@ -861,22 +861,41 @@ function dictionaryMembers(file, list, { checker }) {
 function dictPatternParts(pattern, type, sourceName, checker, node) {
   const shapes = (type.isUnion() ? type.types : [type]).filter(part => checker.getPropertiesOfType(part).length
     || checker.getIndexInfosOfType(part).length);
-  const [dictionary, ...others] = new Set(shapes.map(part => isDictionary(checker, part) ? part : dictionaryOf(checker, part)));
+  // (`{ [key: string]: number; total: number }` too: what it leaves over has the index alone.)
+  const withNames = part => checker.getIndexInfosOfType(part).length === 1 && !part.getCallSignatures().length && !part.getConstructSignatures().length
+    && !checker.isArrayLikeType(part) && checker.getIndexTypeOfType(part, ts.IndexKind.String)
+    && checker.getPropertiesOfType(part).every(property => !property.name.startsWith('__@') && !(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)));
+  const [dictionary, ...others] = new Set(shapes.map(part => isDictionary(checker, part) ? part : dictionaryOf(checker, part) ?? (withNames(part) ? part : undefined)));
   if (!dictionary || others.length) return undefined;
   const text = printed(checker, dictionary, node);
+  const left = isDictionary(checker, dictionary) ? text : `{ [key: string]: ${printed(checker, checker.getIndexTypeOfType(dictionary, ts.IndexKind.String), node)} }`;
   const reads = [], keys = [];
   let rest = '';
+  const isPath = key => ts.isIdentifier(key) || ts.isPropertyAccessExpression(key) && !key.questionDotToken && isPath(key.expression);
   for (const element of pattern.elements) {
-    if (!ts.isIdentifier(element.name) || element.initializer || element.propertyName && !ts.isIdentifier(element.propertyName) && !ts.isStringLiteral(element.propertyName)) return undefined;
+    const computed = element.propertyName && ts.isComputedPropertyName(element.propertyName) && element.propertyName.expression;
+    if (!ts.isIdentifier(element.name) || element.propertyName && !computed && !ts.isIdentifier(element.propertyName) && !ts.isStringLiteral(element.propertyName)) return undefined;
+    if (computed) {
+      // `{ [item.id]: gone, ...rest }`: the key is read once, before the entry is.
+      const type = checker.getTypeAtLocation(computed);
+      if (!isPath(computed) || element.initializer || !(type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.StringLike)) return undefined;
+      const key = `${sourceName}_key${keys.length}`;
+      reads.push(`${key} = ${computed.getText()}`, `${element.name.text} = ${sourceName}[${key}]`);
+      keys.push(key);
+      continue;
+    }
     if (element.dotDotDotToken) {
-      reads.push(`${element.name.text}: ${text} = { ...${sourceName} }`);
+      reads.push(`${element.name.text}: ${left} = { ...${sourceName} }`);
       rest = element.name.text;
       continue;
     }
     const key = JSON.stringify((element.propertyName ?? element.name).text);
     const read = checker.getTypeAtLocation(element.name);
     const named = shapes.some(part => checker.getPropertyOfType(part, JSON.parse(key)));
-    reads.push(`${element.name.text} = ${sourceName}[${key}]${named ? ` as ${printed(checker, read, node)}` : ''}`);
+    if (element.initializer) {
+      if (named) return undefined;
+      reads.push(`${element.name.text} = ${sourceName}[${key}] === undefined ? (${element.initializer.getText()}) : ${sourceName}[${key}]`);
+    } else reads.push(`${element.name.text} = ${sourceName}[${key}]${named ? ` as ${printed(checker, read, node)}` : ''}`);
     keys.push(key);
   }
   const deletes = rest ? keys.map(key => ` delete ${rest}[${key}];`).join('') : '';
@@ -1021,13 +1040,11 @@ function dottedDeletes(node, list, { checker }) {
 // A dictionary's other entries: a copy of it without the keys the pattern names,
 // in variable declarations, function parameters and `for...of` heads.
 function dictionaryRests(node, list, { checker }) {
-  if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && !node.type
-      && node.name.elements.at(-1)?.dotDotDotToken) {
+  if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && !node.type && node.name.elements.length) {
     list.push(...restParts(node, checker) ?? []);
     return;
   }
-  if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) && !node.initializer
-      && node.name.elements.at(-1)?.dotDotDotToken) {
+  if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) && !node.initializer && node.name.elements.length) {
     const fn = node.parent;
     if (!ts.isFunctionLike(fn) || !fn.body) return;
     const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
@@ -1048,7 +1065,7 @@ function dictionaryRests(node, list, { checker }) {
   if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)
       && node.initializer.declarations.length === 1) {
     const [decl] = node.initializer.declarations;
-    if (!ts.isObjectBindingPattern(decl.name) || !decl.name.elements.at(-1)?.dotDotDotToken) return;
+    if (!ts.isObjectBindingPattern(decl.name) || !decl.name.elements.length) return;
     const type = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
     const name = `__tsr_dict${decl.getStart()}`;
     const parts = dictPatternParts(decl.name, type, name, checker, decl);

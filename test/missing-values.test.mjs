@@ -366,6 +366,32 @@ test('Object.entries and Object.values give null and not undefined for a propert
 test('objects with keys that are no identifiers', t => compareStrings(t, ODD_KEYS, ['f', 'g']));
 test('JSON.stringify of dictionaries with declared keys', t => compareStrings(t, DECLARED_KEYS, ['f']));
 
+const NAMED_ENTRIES = `
+interface Totals { [key: string]: number; total: number }
+type Counts = { c: number } & { [key in string]: number };
+const totals: Totals = { total: 0, a: 1 };
+const counts: Counts = { c: 1, extra: 2 };
+export function f(): string {
+  totals.b = 2; for (const key of Object.keys(totals)) if (key !== 'total') totals.total += totals[key]!;
+  const { total, ...rest } = totals; counts['more'] = 4;
+  return total + JSON.stringify(rest) + JSON.stringify(totals) + ('a' in totals) + counts.c + Object.keys(counts).join();
+}
+`;
+const DICTIONARY_PATTERNS = `
+interface State { items: Record<string, number>; n: number }
+function without(state: State, item: { id: string }): State { const { [item.id]: gone, ...items } = state.items; return { ...state, items, n: state.n + (gone ?? 0) }; }
+const words: Record<string, string> = { x: '1', y: '2' };
+const both = ({ x, q }: Record<string, string>): string => x + '/' + q;
+export function f(): string {
+  const state: State = { items: { a: 1, b: 2, c: 3 }, n: 0 }; const next = without(state, { id: 'b' });
+  const { x, w = 'none' } = words; let out = x + w + both(words);
+  for (const { y } of [words, {} as Record<string, string>]) out += y ?? 'no';
+  return JSON.stringify([state, next, without(next, { id: 'zz' })]) + out;
+}
+`;
+test('an index signature with named properties of its type is a dictionary', t => compareStrings(t, NAMED_ENTRIES, ['f']));
+test('patterns take dictionaries apart, with computed keys, defaults and the rest', t => compareStrings(t, DICTIONARY_PATTERNS, ['f']));
+
 test('forms whose missing values could not be told are refused', async t => {
   const REFUSED = [
     ['a slice of a match whose groups may be missing', "export function f(s: string): string { const m = /(a)?(b)?/.exec(s)!; return m.slice(1).map(x => String(x)).join(); }", /expected a string and supported numeric arguments/u],

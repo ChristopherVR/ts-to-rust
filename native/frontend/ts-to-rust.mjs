@@ -32790,22 +32790,37 @@ function dictionaryMembers(file, list, { checker }) {
 }
 function dictPatternParts(pattern, type, sourceName, checker, node) {
   const shapes2 = (type.isUnion() ? type.types : [type]).filter((part) => checker.getPropertiesOfType(part).length || checker.getIndexInfosOfType(part).length);
-  const [dictionary, ...others] = new Set(shapes2.map((part) => isDictionary(checker, part) ? part : dictionaryOf(checker, part)));
+  const withNames = (part) => checker.getIndexInfosOfType(part).length === 1 && !part.getCallSignatures().length && !part.getConstructSignatures().length && !checker.isArrayLikeType(part) && checker.getIndexTypeOfType(part, typescript_default.IndexKind.String) && checker.getPropertiesOfType(part).every((property2) => !property2.name.startsWith("__@") && !(property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor)));
+  const [dictionary, ...others] = new Set(shapes2.map((part) => isDictionary(checker, part) ? part : dictionaryOf(checker, part) ?? (withNames(part) ? part : void 0)));
   if (!dictionary || others.length) return void 0;
   const text2 = printed(checker, dictionary, node);
+  const left = isDictionary(checker, dictionary) ? text2 : `{ [key: string]: ${printed(checker, checker.getIndexTypeOfType(dictionary, typescript_default.IndexKind.String), node)} }`;
   const reads2 = [], keys = [];
   let rest = "";
+  const isPath2 = (key) => typescript_default.isIdentifier(key) || typescript_default.isPropertyAccessExpression(key) && !key.questionDotToken && isPath2(key.expression);
   for (const element of pattern.elements) {
-    if (!typescript_default.isIdentifier(element.name) || element.initializer || element.propertyName && !typescript_default.isIdentifier(element.propertyName) && !typescript_default.isStringLiteral(element.propertyName)) return void 0;
+    const computed = element.propertyName && typescript_default.isComputedPropertyName(element.propertyName) && element.propertyName.expression;
+    if (!typescript_default.isIdentifier(element.name) || element.propertyName && !computed && !typescript_default.isIdentifier(element.propertyName) && !typescript_default.isStringLiteral(element.propertyName)) return void 0;
+    if (computed) {
+      const type2 = checker.getTypeAtLocation(computed);
+      if (!isPath2(computed) || element.initializer || !(type2.isUnion() ? type2.types : [type2]).every((part) => part.flags & typescript_default.TypeFlags.StringLike)) return void 0;
+      const key2 = `${sourceName}_key${keys.length}`;
+      reads2.push(`${key2} = ${computed.getText()}`, `${element.name.text} = ${sourceName}[${key2}]`);
+      keys.push(key2);
+      continue;
+    }
     if (element.dotDotDotToken) {
-      reads2.push(`${element.name.text}: ${text2} = { ...${sourceName} }`);
+      reads2.push(`${element.name.text}: ${left} = { ...${sourceName} }`);
       rest = element.name.text;
       continue;
     }
     const key = JSON.stringify((element.propertyName ?? element.name).text);
     const read4 = checker.getTypeAtLocation(element.name);
     const named3 = shapes2.some((part) => checker.getPropertyOfType(part, JSON.parse(key)));
-    reads2.push(`${element.name.text} = ${sourceName}[${key}]${named3 ? ` as ${printed(checker, read4, node)}` : ""}`);
+    if (element.initializer) {
+      if (named3) return void 0;
+      reads2.push(`${element.name.text} = ${sourceName}[${key}] === undefined ? (${element.initializer.getText()}) : ${sourceName}[${key}]`);
+    } else reads2.push(`${element.name.text} = ${sourceName}[${key}]${named3 ? ` as ${printed(checker, read4, node)}` : ""}`);
     keys.push(key);
   }
   const deletes = rest ? keys.map((key) => ` delete ${rest}[${key}];`).join("") : "";
@@ -32925,11 +32940,11 @@ function dottedDeletes(node, list, { checker }) {
   list.push({ start: target.expression.end, end: target.name.end, text: `[${JSON.stringify(target.name.text)}]` });
 }
 function dictionaryRests(node, list, { checker }) {
-  if (typescript_default.isVariableDeclaration(node) && typescript_default.isObjectBindingPattern(node.name) && node.initializer && !node.type && node.name.elements.at(-1)?.dotDotDotToken) {
+  if (typescript_default.isVariableDeclaration(node) && typescript_default.isObjectBindingPattern(node.name) && node.initializer && !node.type && node.name.elements.length) {
     list.push(...restParts(node, checker) ?? []);
     return;
   }
-  if (typescript_default.isParameter(node) && typescript_default.isObjectBindingPattern(node.name) && !node.initializer && node.name.elements.at(-1)?.dotDotDotToken) {
+  if (typescript_default.isParameter(node) && typescript_default.isObjectBindingPattern(node.name) && !node.initializer && node.name.elements.length) {
     const fn = node.parent;
     if (!typescript_default.isFunctionLike(fn) || !fn.body) return;
     const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
@@ -32953,7 +32968,7 @@ function dictionaryRests(node, list, { checker }) {
   }
   if (typescript_default.isForOfStatement(node) && typescript_default.isVariableDeclarationList(node.initializer) && node.initializer.declarations.length === 1) {
     const [decl] = node.initializer.declarations;
-    if (!typescript_default.isObjectBindingPattern(decl.name) || !decl.name.elements.at(-1)?.dotDotDotToken) return;
+    if (!typescript_default.isObjectBindingPattern(decl.name) || !decl.name.elements.length) return;
     const type = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
     const name = `__tsr_dict${decl.getStart()}`;
     const parts3 = dictPatternParts(decl.name, type, name, checker, decl);
@@ -84735,7 +84750,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const [only2] = values;
         return values.size === 1 && only2 ? only2 : void 0;
       }
-      if (type.types.every((part) => part.flags & F12.Object)) return recordType(type);
+      if (type.types.every((part) => part.flags & F12.Object)) return namedEntries2(type) ?? recordType(type);
       return void 0;
     }
     if (type.flags & (F12.Number | F12.NumberLiteral)) return "f64";
@@ -84937,6 +84952,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       return value && value !== "bytes" && value !== "dataview" ? `dict<${value}>` : void 0;
     }
+    const named4 = namedEntries2(type, indexes2);
+    if (named4) return named4;
     if (["RegExpExecArray", "RegExpMatchArray"].includes(type.symbol?.name ?? type.aliasSymbol?.name) && (type.symbol ?? type.aliasSymbol).declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) {
       return "match";
     }
@@ -84964,6 +84981,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return functionType(type);
     }
     return recordType(type) ?? literalKeyedRecord(type);
+  }
+  function namedEntries2(type, indexes2 = checker.getIndexInfosOfType(type)) {
+    if (!(type.flags & (typescript_default.TypeFlags.Object | typescript_default.TypeFlags.Intersection)) || indexes2.length !== 1 || !(indexes2[0].keyType.flags & typescript_default.TypeFlags.String) || type.symbol?.name === "ProcessEnv" || type.getCallSignatures().length || type.getConstructSignatures().length || checker.isArrayLikeType(type)) return void 0;
+    const properties2 = checker.getPropertiesOfType(type), value = properties2.length && dictValue(indexes2[0].type);
+    if (!value || value === "bytes" || value === "dataview" || hasFn(value) || funcOf(value)) return void 0;
+    return properties2.every((property2) => {
+      if (property2.name.startsWith("__@") || property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor)) return false;
+      const own = ownedType(checker.getTypeOfSymbol(property2));
+      return own === value || own === definedOf(value) || property2.flags & typescript_default.SymbolFlags.Optional && definedOf(own) === value;
+    }) ? `dict<${value}>` : void 0;
   }
   const pendingLiteralRecords = /* @__PURE__ */ new Set();
   function literalKeyedRecord(type) {
