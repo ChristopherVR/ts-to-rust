@@ -456,9 +456,11 @@ pub enum NodeTsrObject {
         tsr_data: Option<Option<Vec<u16>>>,
         // set later
         value: Option<Option<Vec<u16>>>,
+        // set later
         node_type: Option<f64>,
         // set later
         attributes: Option<Option<NamedNodeMap>>,
+        // set later
         node_name: Option<Vec<u16>>,
         inc: Option<f64>,
         ns_map: Option<SharedDict2>,
@@ -466,13 +468,19 @@ pub enum NodeTsrObject {
         name: Option<Vec<u16>>,
         // set later
         field_type: Option<Vec<u16>>,
+        // set later
         document_element: Option<Option<Node>>,
+        // set later
         tag_name: Option<Vec<u16>>,
+        // set later
         public_id: Option<Vec<u16>>,
+        // set later
         system_id: Option<Vec<u16>>,
+        // set later
         internal_subset: Option<Vec<u16>>,
         // set later
         target: Option<Vec<u16>>,
+        // set later
         owner_element: Option<Option<Node>>,
         first_child: Option<Node>,
         last_child: Option<Node>,

@@ -107,6 +107,7 @@ macro_rules! join_text {
 // Write the package again and read it back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
+    // Write the package again and read it back.
     pub type_: Vec<u16>,
     // Write the package again and read it back.
     pub compression: Vec<u16>,

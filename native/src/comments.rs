@@ -129,10 +129,25 @@ impl Comments {
             return code;
         }
         let mut items: HashMap<&str, &Docs> = HashMap::new();
-        let mut fields: HashMap<(&str, &str), &Docs> = HashMap::new();
+        let mut fields: HashMap<(&str, String), &Docs> = HashMap::new();
         for doc in docs {
             match &doc.field {
-                Some(field) => fields.insert((doc.name.as_str(), field.as_str()), doc),
+                // (By the name the field has in Rust: `displayName` is `display_name`.)
+                Some(field) => {
+                    let named = match field.split_once('.') {
+                        Some((variant, field)) => {
+                            format!(
+                                "{variant}.{}",
+                                crate::emitter::standardized_name(field, false)
+                            )
+                        }
+                        None if field.starts_with(|char: char| char.is_ascii_uppercase()) => {
+                            field.clone()
+                        }
+                        None => crate::emitter::standardized_name(field, false),
+                    };
+                    fields.insert((doc.name.as_str(), named), doc)
+                }
                 None => items.insert(named(doc.name.as_str()), doc),
             };
         }
@@ -142,6 +157,8 @@ impl Comments {
         let mut header = items.remove("").map(|doc| doc.text("", false));
         // The declaration whose fields the lines are, and where the attributes of the next one start.
         let mut owner: Option<&str> = None;
+        // The variant of an enum they are, as a field is named in `docs` (`Circle.r`).
+        let mut variant: Option<&str> = None;
         let mut head = None;
         for (index, line) in code.split_inclusive('\n').enumerate() {
             if index > 0
@@ -161,6 +178,7 @@ impl Comments {
             }
             let start = head.take().unwrap_or(output.len());
             if let Some((kind, name)) = declaration(line) {
+                variant = None;
                 owner = matches!(kind, "struct" | "enum")
                     .then(|| name.strip_suffix("TsrObject").unwrap_or(name));
                 if let Some(doc) = items.remove(name) {
@@ -168,8 +186,26 @@ impl Comments {
                     output.insert_str(start, &doc.text("", generated));
                 }
             } else if let Some(name) = owner
+                && let Some((indent, member)) = opened_variant(line)
+            {
+                variant = line.trim_end().ends_with('{').then_some(member);
+                if let Some(doc) = fields.remove(&(name, member.to_owned())) {
+                    output.push_str(&doc.text(indent, false));
+                }
+            } else if let Some(name) = owner
+                && let Some(variant) = variant
                 && let Some((indent, field)) = field(line)
-                && let Some(doc) = fields.remove(&(name, field))
+            {
+                // (A class has its fields in the one variant of its object.)
+                let doc = fields
+                    .remove(&(name, format!("{variant}.{field}")))
+                    .or_else(|| fields.remove(&(name, field.to_owned())));
+                if let Some(doc) = doc {
+                    output.push_str(&doc.text(indent, false));
+                }
+            } else if let Some(name) = owner
+                && let Some((indent, field)) = field(line)
+                && let Some(doc) = fields.remove(&(name, field.to_owned()))
             {
                 output.push_str(&doc.text(indent, false));
             } else if line.starts_with('}') {
@@ -422,6 +458,18 @@ fn declaration(line: &str) -> Option<(&str, &str)> {
         .find(|char: char| !char.is_alphanumeric() && char != '_')
         .unwrap_or(rest.len());
     (end > 0).then(|| (kind, &rest[..end]))
+}
+
+/// The indentation and name of an enum's variant that the line opens or is.
+fn opened_variant(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("    ")?;
+    let name = rest
+        .trim_end()
+        .strip_suffix(" {")
+        .or_else(|| rest.trim_end().strip_suffix(','))?;
+    (name.starts_with(|char: char| char.is_ascii_uppercase())
+        && name.chars().all(char::is_alphanumeric))
+    .then_some(("    ", name))
 }
 
 /// The indentation and name of a field's line.

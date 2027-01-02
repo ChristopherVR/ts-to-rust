@@ -55,6 +55,7 @@ import { liftsIndexRefusal, refusesHoles, rewriteIndexWrites } from './index-wri
 import { rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
+import { markEnums, memberSources } from './union-enums.mjs';
 import { rewriteAssertedForms, rewriteLateLocals, rewriteSelfReferences } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { createMemberTests } from './member-tests.mjs';
@@ -3663,16 +3664,27 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return genericUnionRecords.get(shapeKey);
     }
     const name = pending.name ?? unionRecordName(union);
-    recordList.push({ name, fields: list });
+    const made = { name, fields: list };
+    recordList.push(made);
+    // (Its comments, and those of its fields where a member declares them first.)
+    const declared = symbol => symbol?.declarations?.find(decl => !isDefaultLibrary(decl.getSourceFile()));
+    const property = (member, field) => declared(checker.getPropertyOfType(member, field));
+    markSource(made, declared(union.aliasSymbol));
+    for (const field of list) markSource(field, members.map(member => property(member, field.name)).find(Boolean));
     unionRecordNames.add(name);
     unionMembersOf.set(name, members);
-    // The string or boolean that each member has one value of its own of, which tells them apart.
+    // A string every member has one value of names the variants of a Rust enum (src/union-enums.mjs).
     const values = discriminant && members.map(member => checker.getTypeOfSymbol(checker.getPropertyOfType(member, discriminant.name)));
-    const kinds = values?.map(type => type.flags & ts.TypeFlags.StringLiteral ? type.value : type.flags & ts.TypeFlags.BooleanLiteral ? checker.typeToString(type) : undefined);
-    const boolean = values?.every(type => type.flags & ts.TypeFlags.BooleanLiteral);
-    if (kinds && new Set(kinds).size === members.length && (boolean || values.every(type => type.flags & ts.TypeFlags.StringLiteral))) {
-      unionTags.set(name, { tag: discriminant.name, boolean, members: members.map((member, index) => ({
-        value: kinds[index], fields: checker.getPropertiesOfType(member).map(property => property.name) })) });
+    if (values?.every(type => type.flags & ts.TypeFlags.StringLiteral)) {
+      unionTags.set(name, { tag: discriminant.name, members: members.map((member, index) => ({
+        sources: memberSources(anonymousMember(member) ? undefined : declared(member.aliasSymbol ?? member.symbol),
+          checker.getPropertiesOfType(member).map(own => ({ name: own.name, decl: declared(own) }))),
+        value: values[index].value, fields: checker.getPropertiesOfType(member).map(property => property.name),
+        // (Those it always has, whether or not the others do.)
+        required: checker.getPropertiesOfType(member).filter(property => {
+          const type = ownedType(checker.getTypeOfSymbol(property));
+          return !(property.flags & ts.SymbolFlags.Optional) && type && !definedOf(type) && !nullishOf(type);
+        }).map(property => property.name) })) });
     }
     if (!discriminant && !relativePart) looseUnionRecords.add(name);
     if (recursiveRecords.has(name)) shareRecord(name, undefined, { mutated: false });
@@ -3752,8 +3764,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (index >= 0) fields()[index] = { kind: 'liveproperty', read: fields()[index] };
     }
   }
+  // The field each read is of, and the string its checked type says it is (src/union-enums.mjs).
+  const readFields = new WeakMap();
   function recordRead(field, input) {
     const read = { kind: 'field', input, name: field.name };
+    readFields.set(read, { field });
     if (!propertyReads.has(field)) propertyReads.set(field, []);
     propertyReads.get(field).push(read);
     return read;
@@ -5575,6 +5590,51 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   // A record a type guard proved to be of a narrower type (`(e): e is Named => e.note !== undefined`):
   // the same properties, those that are there read as defined. A pair of one type is an array of
   // it. Undefined where the two are no such types.
+  // A value of a union of object types as one of fewer of them (`shapes.filter(s => s.kind !== 'circle')`):
+  // an object made of each member's own fields, by what tells them apart.
+  function narrowedUnion(value, target, node) {
+    const from = recordOf(value.type), to = recordOf(target), tags = unionTags.get(from);
+    if (!tags || !to || from === to || sharedRecords.has(from) || sharedRecords.has(to) || tupleRecords.has(to) || indexedRecords.has(to)) return undefined;
+    const into = unionTags.get(to);
+    const own = unionMembersOf.get(from).findIndex(member => recordOf(recordsByType.get(member) ?? '') === to);
+    const members = into ? into.tag === tags.tag && tags.members.filter(member => into.members.some(other => other.value === member.value))
+      : own >= 0 && [tags.members[own]];
+    if (!members || !members.length || into && members.length !== into.members.length) return undefined;
+    const srcFields = recordFields(value.type), dstFields = recordFields(target);
+    const held = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name: '__tsr_rec' + chainCount++ };
+    const units = text => Array.from({ length: text.length }, (_, index) => text.charCodeAt(index));
+    const makers = [];
+    for (const member of members) {
+      const present = new Map();
+      const fields = dstFields.map(field => {
+        if (field.name === tags.tag) return { kind: 'textliteral', units: units(member.value) };
+        const match = member.fields.includes(field.name) && srcFields.find(candidate => candidate.name === field.name);
+        if (!match) return mayBeUndefined(field.type) ? { kind: 'undefined', type: field.type } : undefined;
+        if (match.hidden || field.hidden) return undefined;
+        present.set(field.name, match);
+        const ir = recordRead(match, held);
+        return match.type === field.type ? ir : definedOf(match.type) === field.type ? { kind: 'unwrap', value: ir }
+          : definedOf(field.type) === match.type ? { kind: 'some', value: ir } : undefined;
+      });
+      if (fields.some(field => !field) || member.fields.some(name => !dstFields.some(field => field.name === name))) return undefined;
+      makers.push({ member, fields, present });
+    }
+    if (srcFields.some(field => field.hidden)) return undefined;
+    orderFacts(to).includes.add(from);
+    for (const { present } of makers) {
+      for (const field of dstFields) {
+        if (mayBeUndefined(field.type)) notePresence(presenceKey(target, field.name), present.has(field.name) ? copiedPresence(value.type, present.get(field.name)) : { facts: ['missing'], edges: [] });
+      }
+    }
+    // (The fields of the other members: the object has none of them.)
+    noteFlow(value.type, target, node, srcFields.map(field => field.name).filter(name => !members.some(member => member.fields.includes(name))));
+    const made = makers.map(({ fields, present }) => recordLiteral(target, fields, key => key === tags.tag ? TRUE
+      : present.has(key) ? ownField(value.type, present.get(key), held) : FALSE, { names: [], symbols: [], source: { type: value.type, ir: held } }));
+    const tag = srcFields.find(field => field.name === tags.tag);
+    const chosen = made.reduceRight((no, yes, index) => no === undefined ? yes : { kind: 'conditional', yes, no,
+      test: { kind: 'binary', op: '===', left: recordRead(tag, held), right: { kind: 'textliteral', units: units(makers[index].member.value) } } }, undefined);
+    return held === value.ir ? chosen : { kind: 'bind', name: held.name, value: value.ir, then: chosen };
+  }
   function narrowedRecord(value, target, node) {
     const ofUnion = narrowedUnion(value, target, node);
     if (ofUnion) return ofUnion;
@@ -11954,6 +12014,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             // A required property is always present: the spread copies it, `undefined` or not.
             // (A literal spread here has the type expected of the whole object, which may list more.)
             const checked = recordProperty(sourceType, sourceField.name);
+            const exact = checked && unionTags.has(recordOf(input.type)) && checker.getTypeOfSymbol(checked);
+            if (exact && exact.flags & ts.TypeFlags.StringLiteral && readFields.has(read.ir)) readFields.get(read.ir).text = exact.value;
             const optional = sourceField.hidden || !checked || canLack(checked, sourceField);
             const own = () => optional ? ownField(input.type, sourceField, input.ir) : TRUE;
             // An absent field leaves the earlier value: a missing `T | null | undefined` one, not one holding `null`.
@@ -39011,6 +39073,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
   }
   optimizeNumericLoops(ir);
+  markEnums(ir, new Map([...unionTags].filter(([name]) => !sharedRecords.has(name) && !recursiveRecords.has(name))), readFields);
   attachFiles(ir, source);
   if (sourceFiles) ir.sourcefiles = true;
   attachComments(ir, source);

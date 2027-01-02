@@ -217,7 +217,7 @@ test('a switch compares a property where it is, and a known power is written as 
     switch (s.k) { case 'a': s = { k: 'b', n: 2 }; console.log(s.k); break; case 'b': console.log('no'); }
     switch (s.n) { case 1: console.log(1); case 2: s = { k: 'z', n: 4 }; console.log('two'); case 4: console.log('four'); break; default: console.log('d'); }
   `);
-  assert.match(rust, /if s\.kind\.as_slice\(\) == js!\("circle"\)/u);
+  assert.match(rust, /match s \{\s*Shape::Circle \{ r \} => \{\s*PI \* \{?[^;]*\*r \* \*r/u);
 });
 
 test('sections of a dictionary are made where they are first assigned', t => {
@@ -233,4 +233,32 @@ test('sections of a dictionary are made where they are first assigned', t => {
     }
     console.log(parse('a=1\\n[x]\\nb = 2=3\\n; c\\n[y]\\n'), JSON.stringify(parse('[q]\\nz=1')));
   `);
+});
+
+test('a union a string tells apart is an enum, with its comments', t => {
+  const rust = script(t, `
+    /** A shape on the page. */
+    type Shape = Circle | Rect | { kind: 'DOT_MARK'; id: string };
+    /** A round one. */
+    interface Circle {
+      kind: 'circle'; id: string;
+      /** Its radius, in points. */
+      outerRadius: number;
+    }
+    interface Rect { kind: 'rect'; id: string; w: number; h: number; label?: string }
+    const area = (s: Shape): number => { switch (s.kind) { case 'circle': return 3 * s.outerRadius; case 'rect': return s.w * s.h; case 'DOT_MARK': return 0; } };
+    const wide = (s: Shape): boolean => s.kind === 'rect' && s.w > s.h || s.kind === 'circle' && s.outerRadius > 10;
+    function label(s: Shape): string { if (s.kind === 'rect') return s.label ?? s.id; return s.kind + ':' + s.id; }
+    function grow(s: Shape, by: number): Shape { if (s.kind === 'rect') return { ...s, w: s.w + by }; return s; }
+    const round: Circle = { kind: 'circle', id: 'c', outerRadius: 11 };
+    const all: Shape[] = [round, { kind: 'rect', id: 'r', w: 3, h: 2, label: 'big' }, { kind: 'rect', id: 'q', w: 1, h: 2 }, { kind: 'DOT_MARK', id: 'd' }];
+    console.log(all.map(area).join(), all.map(wide).join(), all.map(label).join(), all.map(s => grow(s, 2)).map(area).join());
+    const rest = all.filter(s => s.kind !== 'circle'), rects = all.filter(s => s.kind === 'rect');
+    console.log(rest.length, rest.map(s => s.kind + s.id).join(), rects.map(r => r.w + (r.label ?? '-')).join(), all.find(s => s.kind === 'rect')?.w);
+    let held: Shape = all[0]!; for (const s of all) if (s.kind === held.kind) held = s; console.log(held.id, held.kind === 'circle' ? held.outerRadius : 'none');
+  `);
+  assert.match(rust, /\/\/\/ A shape on the page\.\s*#\[derive\(Clone, Debug, PartialEq\)\]\s*pub enum Shape/u);
+  assert.match(rust, /\/\/\/ A round one\.\s*Circle \{[^}]*\/\/\/ Its radius, in points\.\s*outer_radius: f64/u);
+  assert.match(rust, /Shape::DotMark \{ \.\. \} => /u);
+  assert.match(rust, /matches!\(s, Shape::Rect \{ w, h, \.\. \} if \*w > \*h\)/u);
 });

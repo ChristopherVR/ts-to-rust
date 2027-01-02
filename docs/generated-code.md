@@ -152,6 +152,45 @@ assert_eq!(generated::pick(0.0), Namespace::Lib);
 
 :::
 
+## Sharing types with a TypeScript front end
+
+When only the back end of an application moves to Rust, the front end can keep the TypeScript types it has: the generated
+structs hold the same fields. Converted calls of `JSON.stringify` also write the text Node.js writes, so what goes over the
+wire does not change.
+
+Once the Rust is the version you maintain, the types can come from it instead. Give what crosses the wire a type of its own,
+with [`serde`](https://crates.io/crates/serde) and [`ts-rs`](https://crates.io/crates/ts-rs) deriving the JSON and the
+TypeScript from it:
+
+```rust
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UserJson {
+    pub id: f64,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub email: Option<String>,
+}
+
+impl From<&User> for UserJson {
+    fn from(user: &User) -> Self {
+        let text = |units: &Vec<u16>| String::from_utf16_lossy(units);
+        Self {
+            id: user.id,
+            display_name: text(&user.display_name),
+            email: user.email.as_ref().map(text),
+        }
+    }
+}
+```
+
+Do not derive them on the generated structs themselves. Their strings are `Vec<u16>`, which `serde` writes as a list of
+numbers and `ts-rs` types as `Array<number>`, and their field names are in snake case. Two differences from
+`JSON.stringify` remain: `serde_json` writes the `f64` 3 as `3.0`, which parses to the same number, and half of a surrogate
+pair becomes the replacement character.
+
 ## Threading
 
 Generated values are `Send + Sync`:

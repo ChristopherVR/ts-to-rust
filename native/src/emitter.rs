@@ -36,6 +36,7 @@ mod regexp;
 mod spills;
 mod strings;
 mod tidy;
+mod variants;
 mod views;
 mod weak;
 
@@ -210,6 +211,10 @@ pub(crate) struct Emitter<'m> {
     shows_added: std::cell::Cell<bool>,
     /// Record name -> fields with their emitted Rust names.
     records: HashMap<&'m str, Vec<(&'m Field, String)>>,
+    /// The records written as enums, the methods they need, and the bound fields read (see `variants`).
+    enums: std::collections::BTreeMap<&'m str, &'m crate::ir::Variants>,
+    enum_methods: RefCell<HashSet<(String, String)>>,
+    bound_used: RefCell<HashSet<String>>,
     globals: HashMap<&'m str, Global<'m>>,
     emitted_globals: HashMap<&'m str, String>,
     /// Leaf functions which read one DataView field and cannot re-enter user code.
@@ -613,6 +618,13 @@ impl<'m> Emitter<'m> {
             .collect();
         let mut emitter = Self {
             records,
+            enums: module
+                .records
+                .iter()
+                .filter_map(|record| Some((record.name.as_str(), record.variants.as_ref()?)))
+                .collect(),
+            enum_methods: RefCell::default(),
+            bound_used: RefCell::default(),
             output: RefCell::new("// Converted from TypeScript by ts-to-rust.\n".into()),
             json_shapes: &module.json,
             json_functions: RefCell::default(),
@@ -1302,7 +1314,7 @@ impl<'m> Emitter<'m> {
         let uncaught_conflict = emitter.uses_global_name("__tsr_uncaught");
         let dict_helper = emitter.dict_helper;
         let handles = emitter.handle_fields();
-        let enabled = emitter.helper_fragments.into_inner();
+        let enabled = emitter.helper_fragments.take();
         if dict_helper {
             emit_helper(
                 &mut emitter.output.borrow_mut(),
@@ -1359,7 +1371,7 @@ impl<'m> Emitter<'m> {
                 );
             }
         }
-        let mut output = emitter.output.into_inner();
+        let mut output = emitter.output.take();
         // Built-in errors no `catch` can observe end the program as uncaught errors.
         if output.contains("__tsr_uncaught::") {
             if uncaught_conflict {
@@ -1447,6 +1459,7 @@ impl<'m> Emitter<'m> {
             };
             output.insert_str(header, &line);
         }
+        let output = emitter.with_enum_methods(&output)?;
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
         let output = tidy::tidy(&accessors::with_methods(&output, &handles));
         let output = dict_loops::without_unused_pairs(output);
@@ -1638,6 +1651,9 @@ impl<'m> Emitter<'m> {
     /// fields they do not set (`Path { kind, ..Default::default() }`): it has several, and every
     /// other field has a default too.
     fn has_default(&self, name: &str) -> bool {
+        if self.enums.contains_key(name) {
+            return false;
+        }
         let Some(fields) = self.records.get(name) else {
             return false;
         };
@@ -1661,6 +1677,11 @@ impl<'m> Emitter<'m> {
 
     fn record(&mut self, name: &str, containing: &mut Vec<String>) -> Result<()> {
         self.check_type(Scalar::record(name), containing)?;
+        if let Some(variants) = self.enums.get(name) {
+            let text = self.enum_definition(name, variants)?;
+            self.output.borrow_mut().push_str(&text);
+            return Ok(());
+        }
         let default = if self.has_default(name) {
             "Default, "
         } else {
@@ -2627,6 +2648,11 @@ impl<'m> Emitter<'m> {
                 yes,
                 no: Some(no),
             } => {
+                if self.enum_if(test, yes, Some(no), scope, depth, &|body, scope, depth| {
+                    self.tail(body, scope, result, depth + 1)
+                })? {
+                    return Ok(());
+                }
                 let condition = self
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "if condition")?;
@@ -3396,6 +3422,15 @@ impl<'m> Emitter<'m> {
                 self.block(yes, scope, result, depth, in_loop)?;
                 self.line(depth, "}");
             }
+            Stmt::If { test, yes, no }
+                if self.enum_if(
+                    test,
+                    yes,
+                    no.as_deref(),
+                    scope,
+                    depth,
+                    &|body, scope, depth| self.block(body, scope, result, depth, in_loop),
+                )? => {}
             Stmt::If { test, yes, no } => {
                 let mut condition = self
                     .expression(test, scope)?
@@ -8030,11 +8065,17 @@ impl<'m> Emitter<'m> {
                 if ty.is_class() {
                     return Ok(None);
                 }
+                if self.enum_of(ty).is_some() {
+                    return self.enum_place(input, name, scope);
+                }
                 let (field, emitted) = self.field(ty, name)?;
                 Ok(Some((format!("{place}.{emitted}"), field)))
             }
             // A narrowed optional read in place: borrow the value instead of copying it out.
             Expr::Unwrap { value } => {
+                if let Some(place) = self.enum_unwrapped(value, scope)? {
+                    return Ok(Some(place));
+                }
                 let Some((place, ty)) = self.place(value, scope)? else {
                     return Ok(None);
                 };
@@ -8645,6 +8686,12 @@ impl<'m> Emitter<'m> {
         }
         if let Some((place, Scalar::Text)) = self.place(expression, scope)? {
             return Ok(format!("{place}.as_slice()"));
+        }
+        if let Expr::Field { input, name } = expression
+            && !self.enums.is_empty()
+            && let Some(tag) = self.enum_tag(input, name, scope)?
+        {
+            return Ok(tag);
         }
         // A capture of a regex match read in place.
         if let Expr::Unwrap { value } = expression
@@ -11648,6 +11695,12 @@ impl<'m> Emitter<'m> {
                 if declared.len() != fields.len() {
                     return invalid(format!("record {name} literal must set every field"));
                 }
+                if let Some(variants) = self.enums.get(name.as_str()) {
+                    return Ok(Rendered {
+                        ty: *ty,
+                        rust: self.enum_literal(&name, variants, fields, scope)?,
+                    });
+                }
                 let values = declared
                     .iter()
                     .zip(fields)
@@ -11699,6 +11752,8 @@ impl<'m> Emitter<'m> {
                         place
                     };
                     (ty, value)
+                } else if let Some(value) = self.enum_value(input, name, scope)? {
+                    (value.ty, value.rust)
                 } else {
                     let record = self.render_expression(input, scope, true)?;
                     if let Some(root) = record.ty.class_name() {
@@ -11953,6 +12008,16 @@ impl<'m> Emitter<'m> {
                 let method = if *negate { "is_some" } else { "is_none" };
                 (Scalar::Bool, format!("{}.{method}()", value.rust))
             }
+            Expr::Unwrap { value }
+                if let Some((place, ty)) = self.enum_unwrapped(value, scope)? =>
+            {
+                let value = if ty.is_owned() {
+                    format!("{place}.clone()")
+                } else {
+                    place
+                };
+                (ty, value)
+            }
             Expr::Unwrap { value } => {
                 let value_ir = &**value;
                 let value = self.render_expression(value, scope, true)?;
@@ -12177,6 +12242,19 @@ impl<'m> Emitter<'m> {
                     Binary::Eq | Binary::Ne | Binary::RustEq | Binary::RustNe
                 ) && self.expression_type(left, scope)? == Scalar::Text =>
             {
+                if !self.enums.is_empty()
+                    && let Some(rust) = self.enum_comparison(
+                        left,
+                        right,
+                        matches!(op, Binary::Ne | Binary::RustNe),
+                        scope,
+                    )?
+                {
+                    return Ok(Rendered {
+                        ty: Scalar::Bool,
+                        rust,
+                    });
+                }
                 // Strings compare by contents: borrow both sides instead of copying them.
                 let left = self.text_view(left, scope)?;
                 if self.expression_type(right, scope)? != Scalar::Text {
@@ -12218,6 +12296,14 @@ impl<'m> Emitter<'m> {
             Expr::Binary { op, left, right } => {
                 if *op == Binary::And && decided_comparisons(left, right, &self.number_constants) {
                     self.redundant_comparisons.set(true);
+                }
+                if *op == Binary::And
+                    && let Some(rust) = self.enum_guard(left, right, scope)?
+                {
+                    return Ok(Rendered {
+                        ty: Scalar::Bool,
+                        rust,
+                    });
                 }
                 let left = self.render_expression(left, scope, true)?;
                 if left.ty == Scalar::error() && matches!(op, Binary::Eq | Binary::Ne) {
@@ -12266,6 +12352,16 @@ impl<'m> Emitter<'m> {
                     .render_expression(right, scope, true)?
                     .expect(operand, "right operand")?;
                 (result, binary_source(left, *op, right))
+            }
+            Expr::Conditional { test, yes, no }
+                if let Some(value) = self.enum_conditional(test, yes, no, scope)? =>
+            {
+                let rust = if parenthesize {
+                    format!("({})", value.rust)
+                } else {
+                    value.rust
+                };
+                (value.ty, rust)
             }
             Expr::Conditional { test, yes, no } => {
                 let test = self
@@ -13200,7 +13296,9 @@ impl<'m> Emitter<'m> {
                 let named = base
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_.".contains(&byte))
-                    && !base.starts_with(|first: char| first.is_ascii_digit());
+                    && !base.starts_with(|first: char| first.is_ascii_digit())
+                    // (A field a pattern bound: `*r * *r`.)
+                    || variants::is_bound(&base);
                 // (`x ** 2` and `x ** 3`: the exponent is known.)
                 if let Expr::Literal { .. } = &**right
                     && let Ok(power) = exponent.trim_end_matches("_f64").parse::<f64>()
@@ -15278,7 +15376,7 @@ fn returns_in_tail(body: &[Stmt]) -> bool {
     }
 }
 
-fn standardized_name(name: &str, is_const: bool) -> String {
+pub(crate) fn standardized_name(name: &str, is_const: bool) -> String {
     let mut output = String::new();
     let chars: Vec<_> = name.bytes().collect();
     for (index, character) in chars.iter().copied().enumerate() {

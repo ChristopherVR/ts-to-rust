@@ -1459,6 +1459,27 @@ pub(crate) use crate::types::Scalar;
 pub(crate) struct Record {
     pub name: String,
     pub fields: Vec<Field>,
+    /// Of a union of object types a string tells apart: it is a Rust enum.
+    #[serde(default)]
+    pub variants: Option<Variants>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Variants {
+    /// The field holding the string.
+    pub tag: String,
+    pub members: Vec<Variant>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Variant {
+    pub name: String,
+    pub value: Vec<u16>,
+    pub fields: Vec<String>,
+    /// The fields of them it always has, which the record holds as optional ones.
+    pub required: Vec<String>,
 }
 
 /// How `util.inspect` shows an object of a concrete class: its name and own fields in order.

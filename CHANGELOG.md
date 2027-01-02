@@ -175,6 +175,12 @@ release workflow uses it as the GitHub release notes.
 - A sort with a comparator is one call, `sorted_by(items, |a, b| b.age - a.age)`, where the whole sort was written out at each place.
   The callback of a `forEach` is left with `continue` rather than by breaking out of a labelled block.
 - `new Float64Array(values).sort()` converts where its result is used.
+- A union of object types told apart by a string is a Rust enum: `type Shape = { kind: 'circle'; r: number } | { kind: 'rect'; w: number; h: number }`
+  is `enum Shape { Circle { r: f64 }, Rect { w: f64, h: f64 } }`, and tests of `s.kind` are `match`, `if let` and `matches!`. Code that
+  used the struct such a union was has to change: fields are read by `match` or through methods (`s.r()` is an `Option`). A union that is
+  printed, given to `JSON.stringify` or holds objects that are shared stays a struct.
+- `shapes.filter(s => s.kind !== 'circle')`, and `find`, convert where TypeScript gives what they keep a narrower union.
+- The comments of a field whose Rust name differs (`displayName`, `display_name`) are kept, and those of unions, their members and fields.
 - A `switch` over a property compares it where it is instead of copying it first, and `x ** 2` is `x * x`. `(out[section] ??= {})[key] = value`
   converts.
 - Memory: an object that was only reached through another, such as in `yield this.child(0).label`, was kept for as long as

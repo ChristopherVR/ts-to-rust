@@ -15,6 +15,9 @@ export function markSource(ir, node) {
   ir[SOURCE] = ir[SOURCE]?.includes(node) ? ir[SOURCE] : [node, ...ir[SOURCE] ?? []];
 }
 
+// What the fields of a variant of an enum are made of: a list of marked objects with their names.
+export const FIELDS = Symbol('fields');
+
 // `ir`, marked as what `object` is marked as.
 export function sameSource(ir, object) {
   if (object?.[SOURCE]) ir[SOURCE] = object[SOURCE];
@@ -200,6 +203,10 @@ export function attachComments(ir, entry) {
   for (const item of named) {
     note(item);
     for (const field of item.fields ?? []) note(field);
+    for (const member of item.variants?.members ?? []) {
+      note(member);
+      member[FIELDS]?.forEach(note);
+    }
   }
   for (const item of ir.items) {
     visit(item.body);
@@ -235,7 +242,11 @@ export function attachComments(ir, entry) {
   };
   for (const item of named) {
     add(item, item.name);
-    for (const field of item.fields ?? []) add(field, item.name, field.name);
+    for (const field of item.fields ?? []) if (!item.variants) add(field, item.name, field.name);
+    for (const member of item.variants?.members ?? []) {
+      add(member, item.name, member.name);
+      for (const field of member[FIELDS] ?? []) add(field, item.name, `${member.name}.${field.name}`);
+    }
   }
   if (docs.length) ir.docs = docs;
 }
