@@ -388,3 +388,25 @@ test('the console shows objects without a prototype, null fields and absent prop
     const two: Noted = { ...it, id: 2 }; two.note = 'n'; two.tags.push('b'); const all: Item[] = [it, two]; console.log(all, it);
   `);
 });
+
+test('number keys, always-empty types and empty arrays beside filled ones match Node.js', t => {
+  const rust = script(t, `
+    const byId: Record<number, string> = { 2: 'two', 1: 'one' }; byId[10] = 'ten'; console.log(byId[2], byId[7], 10 in byId, 11 in byId, Object.keys(byId), byId);
+    class Rows { cells: Record<number, string> = {}; put(n: number, s: string): void { this.cells[n] = s; } }
+    const rows = new Rows(); rows.put(3, 'c'); rows.put(1, 'a'); console.log(Object.keys(rows.cells), rows.cells[3]);
+    const none: never[] = []; const empty: Record<string, never> = {}; console.log(none, none.length, empty, JSON.stringify({ none, empty }));
+    type Outcome = { ok: true; items: number[] } | { ok: false; items: never[] };
+    const all: Outcome[] = [{ ok: true, items: [1] }, { ok: false, items: [] }]; console.log(all.map(one => one.items.length), all, all.flatMap(one => one.items));
+    const graph = [{ id: 1, next: [2] }, { id: 2, next: [] }]; console.log(graph.map(node => node.next.length), graph);
+    const tree = { children: [{ name: 'a', meta: { tags: ['x'] } }, { name: 'c', meta: { tags: [] } }] }; console.log(tree.children.map(one => one.meta.tags.length), JSON.stringify(tree));
+  `);
+  assert.doesNotMatch(rust, /mod __tsr_dyn/u);
+});
+
+test('an array read later under another name is not moved into an object', t => {
+  script(t, `
+    const xs = [1]; const two = (): number => 2; console.log(xs, two(), JSON.stringify({ xs }));
+    function count(list: number[]): string { const ys = list.map(x => x + 1); const again = ys; const text = JSON.stringify({ ys }); return again.length + text; }
+    console.log(count([1, 2]));
+  `);
+});

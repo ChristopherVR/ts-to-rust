@@ -16,6 +16,9 @@ release workflow uses it as the GitHub release notes.
   `match.groups`), and no longer shows `note: undefined` for a property an object does not have and its type does not declare.
 - `Object.groupBy` by a union of strings converts, and the groups of it and of `Map.groupBy` can be changed. So do `const { type, ...rest } = event` and
   `for (const key in event)` of a union of objects, and the console output of values that are always `null`.
+- Number keys work wherever dictionaries do (`byId[10] = name` of a module constant or a field, `10 in byId`), and `never[]` and `Record<string, never>`
+  are types. In `[{ next: [2] }, { next: [] }]` the empty array gets the type of the one beside it.
+- An array put in an object while another name for it is still read (`console.log(list, size(), JSON.stringify({ list }))`) no longer gives Rust that does not compile.
 - Object types with keys that are no identifiers (`{ 'started-time': string; n: number }`) convert; their Rust field is `started_time`.
   `JSON.stringify` takes objects such as `Record<'up' | 'down', string[]>`.
 - An index signature with named properties of the same type (`{ [key: string]: number; total: number }`, also as an intersection) is a

@@ -52,7 +52,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, refusesHoles, rewriteIndexWrites } from './index-writes.mjs';
-import { rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS } from './everyday-forms.mjs';
+import { FIRST_FORMS, rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { markEnums, memberSources } from './union-enums.mjs';
@@ -965,6 +965,8 @@ function analyzeProgram(input, project, options, types) {
   rewrite(rewriteMethodValues(program, source, host, errorsOf, fail, classNames));
   // Objects whose own closures mention them (src/late-forms.mjs).
   rewrite(rewriteSelfReferences(program, source, host, errorsOf));
+  // Empty arrays whose type only the objects beside theirs tell (src/everyday-forms.mjs).
+  rewrite(rewriteEverydayForms(program, source, host, errorsOf, FIRST_FORMS));
 
   // Whether the program has an element write not shown to land inside its array or at its end.
   let unproven = false;
@@ -4206,6 +4208,16 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const bound = !(type.flags & F.TypeParameter) && typeSubst.size && typeSubst.get(type);
     if (bound) return bound;
     if (isErrorOptions(type)) return 'optional<error>';
+    // `number[] | never[]` (the `items` of a union one of whose members has none): the other array.
+    if (type.isUnion()) {
+      const [listed, others] = [[], []];
+      for (const part of type.types) (checker.isArrayType(part) && checker.getTypeArguments(part)[0]?.flags & F.Never ? listed : others).push(part);
+      const lists = others.filter(part => checker.isArrayType(part));
+      if (listed.length && lists.length === 1 && others.every(part => part === lists[0] || part.flags & F.Undefined)) {
+        const held = valueType(lists[0]);
+        return held && (others.length > 1 ? optionalOf(held) : held);
+      }
+    }
     if (isTimerType(type)) return 'f64';
     const heldTuple = tupleArrays.compiled(type);
     if (heldTuple !== undefined) return heldTuple ?? undefined;
@@ -4382,7 +4394,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       decl => isDefaultLibrary(decl.getSourceFile()))) {
       const argument = checker.getTypeArguments(type)[0];
       // `void[]` (what `Promise.all` of promises of nothing fulfills with): `undefined`s.
-      const element = argument && argument.flags === F.Void ? 'unit' : toFunc(ownedType(argument));
+      // `never[]`, which is always empty, is one too.
+      const element = argument && (argument.flags === F.Void || argument.flags & F.Never) ? 'unit' : toFunc(ownedType(argument));
       return element && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(
@@ -4597,7 +4610,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length) {
       // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary. A numeric key
       // (`Record<number, T>`) is the property name JavaScript converts it to (ToString).
-      const value = dictValue(indexes[0].type);
+      // (`Record<string, never>` is always empty.)
+      const value = indexes[0].type.flags & F.Never ? 'unit' : dictValue(indexes[0].type);
       // A match's `groups`: a group that did not take part is `undefined` (the declared
       // `string` notwithstanding).
       const declaration = type.symbol?.declarations?.[0];
@@ -5069,6 +5083,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return value.ir;
     }
     if (target === HELD) return widening.conceal(value, node).ir;
+    // A `never[]` read as another array: both are empty. (One the program may change is refused, as
+    // the `never[]` would change with it.)
+    if (value.type === 'array<unit>' && ['field', 'variable', 'load'].includes(value.ir.kind) && elementOf(target) && !definedOf(elementOf(target))
+        && !nullishOf(elementOf(target)) && ![DYN, HELD].includes(elementOf(target))) return { kind: 'arrayliteral', type: target, items: [] };
     // A slot of an array that stores holes and `undefined` (src/holes.mjs): any value, `undefined`
     // too, is a present element (a hole is made only by the hole code itself).
     if (isHoleSlot(target)) return { kind: 'some', value: coerce(value, definedOf(target), node) };
@@ -6494,12 +6512,20 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       failShared(node, shareableKind(value.type), 'an array captured by a closure cannot be moved into a value while the closure can still be called');
     }
     let later = false;
-    const used = ts.isParameter(declaration) && ts.isIdentifier(declaration.name) ? parameterSymbol(checker, declaration) : symbol;
+    // (Also under another name: `const shown = list`.)
+    const used = new Set([ts.isParameter(declaration) && ts.isIdentifier(declaration.name) ? parameterSymbol(checker, declaration) : symbol]);
+    (function named(child) {
+      if (ts.isVariableDeclaration(child) && child.initializer && ts.isIdentifier(child.name)) {
+        const source = stripParens(stripAssertions(child.initializer));
+        if (ts.isIdentifier(source) && used.has(checker.getSymbolAtLocation(source))) used.add(checker.getSymbolAtLocation(child.name));
+      }
+      ts.forEachChild(child, named);
+    })(currentFunction);
     (function scan(child) {
       if (later) return;
       const referenced = ts.isShorthandPropertyAssignment(child.parent) && child.parent.name === child
         ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);
-      if (ts.isIdentifier(child) && child.pos > node.pos && referenced === used) later = true;
+      if (ts.isIdentifier(child) && child.pos > node.pos && used.has(referenced) && !(ts.isVariableDeclaration(child.parent) && child.parent.name === child)) later = true;
       else ts.forEachChild(child, scan);
     })(currentFunction);
     // Typed arrays whose bytes nothing writes (src/aliases.mjs) are stored as a copy where
@@ -6810,9 +6836,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const key = ts.isPropertyAccessExpression(left)
         ? { type: 'text', ir: { kind: 'textliteral', units: Array.from(left.name.text, char => char.charCodeAt(0)) } }
         : expression(left.argumentExpression, locals);
-      if (key.type !== 'text') fail(left, 'dictionary keys must be strings');
+      if (key.type !== 'text' && key.type !== 'f64') fail(left, 'dictionary keys must be strings or numbers');
+      const name = key.type === 'f64' ? { kind: 'numbertext', value: key.ir } : key.ir;
       const value = coerce(owned(expression(update.right, locals), update.right), dictOf(binding.type), update.right);
-      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: binding.irName }, op: 'dictset', args: [key.ir, value] } }];
+      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: binding.irName }, op: 'dictset', args: [name, value] } }];
     }
     if (ts.isElementAccessExpression(left) && !q(left)) {
       const binding = stateOf(left.expression);
@@ -13386,6 +13413,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (indexed) {
         return { type: 'bool', ir: { kind: 'dicthas', input: { kind: 'load', target: { kind: 'field', object: right.ir, field: indexed.ir } },
           key: { kind: 'numbertext', value: left.ir }, inherited: false } };
+      }
+      // (`10 in byId`: the key's text, as JavaScript converts it.)
+      if (operator === K.InKeyword && left.type === 'f64' && dictOf(unshared(right.type))) {
+        left.ir = { kind: 'numbertext', value: left.ir };
+        left.type = 'text';
       }
       if (operator === K.InKeyword && left.type === 'text' && dictOf(unshared(right.type))) {
         // `in` also finds the names every object inherits from Object.prototype.
@@ -35274,11 +35306,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const key = ts.isPropertyAccessExpression(left)
           ? { type: 'text', ir: { kind: 'textliteral', units: Array.from({ length: left.name.text.length }, (_, i) => left.name.text.charCodeAt(i)) } }
           : expression(left.argumentExpression, locals);
-        if (key.type !== 'text') fail(left, 'dictionary keys must be strings');
+        if (key.type !== 'text' && key.type !== 'f64') fail(left, 'dictionary keys must be strings or numbers');
+        const name = key.type === 'f64' ? { kind: 'numbertext', value: key.ir } : key.ir;
         const value = coerce(owned(expression(update.right, locals), update.right), dictOf(member.type), update.right);
         const local = ctorFieldLocal(inner.expression, member);
-        if (local) return [{ kind: 'dictset', name: local, key: key.ir, value }];
-        return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'dictset', args: [key.ir, value] } }];
+        if (local) return [{ kind: 'dictset', name: local, key: name, value }];
+        return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'dictset', args: [name, value] } }];
       }
     }
     if (namedAccess(left) && !q(left)) {
