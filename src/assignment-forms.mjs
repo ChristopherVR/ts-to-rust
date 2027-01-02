@@ -4,6 +4,7 @@
 //   const t = a[0] = b[2] = f();            const t = f(); b[2] = t; a[0] = t;
 //   Object.assign(d, a, b);                 for (const [k, v] of Object.entries(a)) d[k] = v; ..., of dictionaries
 //   (groups[k] ||= []).push(v);             groups[k] ||= []; groups[k]!.push(v);
+//   (out[s] ??= {})[k] = v;                 out[s] ??= {}; out[s]![k] = v;
 //   a.key < b.key  (string | number)        typeof a.key === 'string' && typeof b.key === 'string'
 //                                             ? a.key < b.key : Number(a.key) < Number(b.key)
 //   ok<T>(v: T): Result<T, never>           ok<T>(v: T): { ok: true; value: T }, the members an object can have
@@ -152,6 +153,29 @@ export function filledEntries(node, list, { checker }) {
   const place = target.node.getText();
   const text = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}!.${call.expression.name.text}`
     + `${node.getSourceFile().text.slice(call.expression.end, call.end)};`;
+  list.push({ start: node.getStart(), end: node.end, text: statementPlace(node) ? text : `{ ${text} }` });
+}
+
+// `(out[section] ??= {})[key] = value;`: the same, where neither the key nor the value runs code (they are read after the entry is there).
+export function filledMembers(node, list, { checker }) {
+  const set = ts.isExpressionStatement(node) && strip(node.expression);
+  if (!set || !ts.isBinaryExpression(set) || set.operatorToken.kind !== K.EqualsToken || !ts.isElementAccessExpression(strip(set.left))) return;
+  const entry = strip(set.left), given = strip(entry.expression);
+  if (entry.questionDotToken || !ts.isBinaryExpression(given) || ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken].includes(given.operatorToken.kind)) return;
+  const target = targetOf(given.left, checker);
+  if (!target || ts.isIdentifier(target.node) || !isEmptyCollection(given.right)) return;
+  const place = target.node.getText();
+  // (JavaScript takes the entry once, before the key and the value are read: they must leave it there.)
+  let root = target.node;
+  while (!ts.isIdentifier(root) && root.expression) root = root.expression;
+  const holder = root.text;
+  const names = at => ts.isIdentifier(at) && at.text === holder || ts.isFunctionLike(at) || at.kind === K.ThisKeyword || Boolean(ts.forEachChild(at, child => names(child) || undefined));
+  const calls = at => ts.isNewExpression(at) || ts.isAwaitExpression(at) || ts.isYieldExpression(at)
+    || ts.isCallExpression(at) && !(ts.isPropertyAccessExpression(at.expression) && checker.getTypeAtLocation(at.expression.expression).flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike))
+      && !(ts.isPropertyAccessExpression(at.expression) && checker.isArrayType(checker.getTypeAtLocation(at.expression.expression)) && ['slice', 'join'].includes(at.expression.name.text))
+    || Boolean(ts.forEachChild(at, child => calls(child) || undefined));
+  if ([entry.argumentExpression, set.right].some(at => names(at) || calls(at))) return;
+  const text = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}![${entry.argumentExpression.getText()}] = ${set.right.getText()};`;
   list.push({ start: node.getStart(), end: node.end, text: statementPlace(node) ? text : `{ ${text} }` });
 }
 

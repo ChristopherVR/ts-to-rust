@@ -28596,6 +28596,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return false;
   }
 
+  // Whether the variable a path of properties starts at is never assigned.
+  function unchangedRoot(path) {
+    while (ts.isPropertyAccessExpression(path) || ts.isParenthesizedExpression(path) || ts.isNonNullExpression(path)) path = path.expression;
+    const symbol = ts.isIdentifier(path) && checker.getSymbolAtLocation(path), declaration = symbol && symbol.valueDeclaration;
+    return Boolean(declaration) && (ts.isParameter(declaration) || ts.isVariableDeclaration(declaration)) && !assignedIn(symbol, ts.findAncestor(declaration, at => ts.isFunctionLike(at) || ts.isSourceFile(at)));
+  }
+
   // Straight cases form an if/else chain. When a clause falls through, first
   // select its starting index, then execute the remaining clauses in order.
   function switchIr(node, locals, result, inLoop) {
@@ -28613,6 +28620,17 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (!['f64', 'text', 'bool'].includes(definedOf(value.type) ?? value.type)
           && !unionAt(value.type)?.members.every(member => ['f64', 'text', 'bool'].includes(member))) {
         fail(node.expression, 'switch cases compare numbers, strings or booleans');
+      }
+      // (A property of a record that never changes is read where it is compared.)
+      const settled = ir => ir.kind === 'variable' || ir.kind === 'field' && settled(ir.input);
+      if (value.ir.kind === 'field' && settled(value.ir) && ['f64', 'text', 'bool'].includes(value.type) && unchangedRoot(subject)
+          && clauses.every(clause => !clause.expression || isPure(clause.expression))) {
+        chainValues.set(subject, value);
+        try {
+          return switchIr(node, locals, result, inLoop);
+        } finally {
+          chainValues.delete(subject);
+        }
       }
       const temp = '__tsr_switch' + chainCount++;
       chainValues.set(subject, { type: value.type, ir: { kind: 'variable', name: temp } });

@@ -32017,6 +32017,23 @@ function filledEntries(node, list, { checker }) {
   const text2 = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}!.${call.expression.name.text}${node.getSourceFile().text.slice(call.expression.end, call.end)};`;
   list.push({ start: node.getStart(), end: node.end, text: statementPlace2(node) ? text2 : `{ ${text2} }` });
 }
+function filledMembers(node, list, { checker }) {
+  const set = typescript_default.isExpressionStatement(node) && strip6(node.expression);
+  if (!set || !typescript_default.isBinaryExpression(set) || set.operatorToken.kind !== K34.EqualsToken || !typescript_default.isElementAccessExpression(strip6(set.left))) return;
+  const entry = strip6(set.left), given = strip6(entry.expression);
+  if (entry.questionDotToken || !typescript_default.isBinaryExpression(given) || ![K34.BarBarEqualsToken, K34.QuestionQuestionEqualsToken].includes(given.operatorToken.kind)) return;
+  const target = targetOf(given.left, checker);
+  if (!target || typescript_default.isIdentifier(target.node) || !isEmptyCollection(given.right)) return;
+  const place = target.node.getText();
+  let root2 = target.node;
+  while (!typescript_default.isIdentifier(root2) && root2.expression) root2 = root2.expression;
+  const holder = root2.text;
+  const names2 = (at) => typescript_default.isIdentifier(at) && at.text === holder || typescript_default.isFunctionLike(at) || at.kind === K34.ThisKeyword || Boolean(typescript_default.forEachChild(at, (child) => names2(child) || void 0));
+  const calls = (at) => typescript_default.isNewExpression(at) || typescript_default.isAwaitExpression(at) || typescript_default.isYieldExpression(at) || typescript_default.isCallExpression(at) && !(typescript_default.isPropertyAccessExpression(at.expression) && checker.getTypeAtLocation(at.expression.expression).flags & (typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike)) && !(typescript_default.isPropertyAccessExpression(at.expression) && checker.isArrayType(checker.getTypeAtLocation(at.expression.expression)) && ["slice", "join"].includes(at.expression.name.text)) || Boolean(typescript_default.forEachChild(at, (child) => calls(child) || void 0));
+  if ([entry.argumentExpression, set.right].some((at) => names2(at) || calls(at))) return;
+  const text2 = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}![${entry.argumentExpression.getText()}] = ${set.right.getText()};`;
+  list.push({ start: node.getStart(), end: node.end, text: statementPlace2(node) ? text2 : `{ ${text2} }` });
+}
 function constantKeys(node, list, { checker }) {
   if (!typescript_default.isComputedPropertyName(node) || !typescript_default.isObjectLiteralExpression(node.parent.parent)) return;
   const name = strip6(node.expression);
@@ -32106,7 +32123,7 @@ var outermost2 = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
-var FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
+var FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
 var SHOWN_FORMS = [shownArguments];
 var SPECIALIZED_FORMS = [constantBindings, mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
@@ -105648,6 +105665,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     return false;
   }
+  function unchangedRoot(path) {
+    while (typescript_default.isPropertyAccessExpression(path) || typescript_default.isParenthesizedExpression(path) || typescript_default.isNonNullExpression(path)) path = path.expression;
+    const symbol = typescript_default.isIdentifier(path) && checker.getSymbolAtLocation(path), declaration = symbol && symbol.valueDeclaration;
+    return Boolean(declaration) && (typescript_default.isParameter(declaration) || typescript_default.isVariableDeclaration(declaration)) && !assignedIn(symbol, typescript_default.findAncestor(declaration, (at) => typescript_default.isFunctionLike(at) || typescript_default.isSourceFile(at)));
+  }
   function switchIr(node, locals, result, inLoop) {
     let subject = node.expression;
     while (typescript_default.isParenthesizedExpression(subject)) subject = subject.expression;
@@ -105658,6 +105680,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const value = expression(subject, locals);
       if (!["f64", "text", "bool"].includes(definedOf(value.type) ?? value.type) && !unionAt(value.type)?.members.every((member) => ["f64", "text", "bool"].includes(member))) {
         fail2(node.expression, "switch cases compare numbers, strings or booleans");
+      }
+      const settled = (ir2) => ir2.kind === "variable" || ir2.kind === "field" && settled(ir2.input);
+      if (value.ir.kind === "field" && settled(value.ir) && ["f64", "text", "bool"].includes(value.type) && unchangedRoot(subject) && clauses.every((clause) => !clause.expression || isPure(clause.expression))) {
+        chainValues.set(subject, value);
+        try {
+          return switchIr(node, locals, result, inLoop);
+        } finally {
+          chainValues.delete(subject);
+        }
       }
       const temp = "__tsr_switch" + chainCount++;
       chainValues.set(subject, { type: value.type, ir: { kind: "variable", name: temp } });

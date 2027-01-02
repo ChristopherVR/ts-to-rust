@@ -206,3 +206,31 @@ test('sorting is one call, and callbacks of forEach are left with continue', t =
   assert.match(rust, /sorted_by\(vec!\[3\.0, 1\.0, 2\.0\], \|&a, &b\| b - a\)/u);
   assert.match(rust, /if p\.age == 1\.0 \{\s*continue;/u);
 });
+
+test('a switch compares a property where it is, and a known power is written as one', t => {
+  const rust = script(t, `
+    type Shape = { kind: 'circle'; r: number } | { kind: 'rect'; w: number; h: number };
+    const area = (s: Shape): number => { switch (s.kind) { case 'circle': return Math.PI * s.r ** 2; case 'rect': return s.w * s.h; } };
+    console.log(([{ kind: 'circle', r: 1 }, { kind: 'rect', w: 2, h: 3 }] as Shape[]).map(area));
+    for (const x of [3, -0, 0.25, Infinity, NaN, -2]) console.log(x ** 2, (x + 1) ** 3, x ** 0.5, x ** -1, 2 ** x, x ** 0, Math.pow(x, 2));
+    let s = { k: 'a', n: 1 };
+    switch (s.k) { case 'a': s = { k: 'b', n: 2 }; console.log(s.k); break; case 'b': console.log('no'); }
+    switch (s.n) { case 1: console.log(1); case 2: s = { k: 'z', n: 4 }; console.log('two'); case 4: console.log('four'); break; default: console.log('d'); }
+  `);
+  assert.match(rust, /if s\.kind\.as_slice\(\) == js!\("circle"\)/u);
+});
+
+test('sections of a dictionary are made where they are first assigned', t => {
+  script(t, `
+    function parse(src: string): Record<string, Record<string, string>> {
+      const out: Record<string, Record<string, string>> = {}; let section = 'default';
+      for (const raw of src.split(/\\r?\\n/)) {
+        const line = raw.trim(); if (!line || line.startsWith(';')) continue;
+        const head = /^\\[(.+)\\]$/.exec(line); if (head) { section = head[1]!; out[section] ??= {}; continue; }
+        const [k, ...v] = line.split('='); (out[section] ??= {})[k!.trim()] = v.join('=').trim();
+      }
+      return out;
+    }
+    console.log(parse('a=1\\n[x]\\nb = 2=3\\n; c\\n[y]\\n'), JSON.stringify(parse('[q]\\nz=1')));
+  `);
+});

@@ -13197,6 +13197,36 @@ impl<'m> Emitter<'m> {
                 let exponent = self
                     .expression(right, scope)?
                     .expect(Scalar::F64, "exponent")?;
+                let named = base
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.".contains(&byte))
+                    && !base.starts_with(|first: char| first.is_ascii_digit());
+                // (`x ** 2` and `x ** 3`: the exponent is known.)
+                if let Expr::Literal { .. } = &**right
+                    && let Ok(power) = exponent.trim_end_matches("_f64").parse::<f64>()
+                    && power.is_finite()
+                    && power != 0.5
+                {
+                    let b = if named {
+                        base.clone()
+                    } else {
+                        self.fresh_pattern_name("__tsr_pow_base")
+                    };
+                    let power = if power == 2.0 {
+                        format!("{b} * {b}")
+                    } else {
+                        format!("{b}.powf({exponent})")
+                    };
+                    let text = if named {
+                        format!("({power})")
+                    } else {
+                        format!("{{ let {b}: f64 = {base}; {power} }}")
+                    };
+                    return Ok(Rendered {
+                        ty: Scalar::F64,
+                        rust: text,
+                    });
+                }
                 let b = self.fresh_pattern_name("__tsr_pow_base");
                 let e = self.fresh_pattern_name("__tsr_pow_exponent");
                 // ECMAScript Number::exponentiate is IEEE pow except that a NaN exponent, and
