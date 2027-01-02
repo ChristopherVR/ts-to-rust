@@ -56,6 +56,7 @@ import { rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS } from './everyday
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { markEnums, memberSources } from './union-enums.mjs';
+import { markStringEnums } from './string-enums.mjs';
 import { rewriteAssertedForms, rewriteLateLocals, rewriteSelfReferences } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { createMemberTests } from './member-tests.mjs';
@@ -3206,7 +3207,47 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   function markDeclared(record, type) {
     const own = symbol => symbol?.declarations?.find(decl => !isDefaultLibrary(decl.getSourceFile()));
     markSource(record, own(type.aliasSymbol) ?? own(type.symbol));
-    for (const field of record.fields) markSource(field, own(checker.getPropertyOfType(type, field.name)));
+    for (const field of record.fields) {
+      const property = checker.getPropertyOfType(type, field.name);
+      markSource(field, own(property));
+      if (property) noteChoice(field, checker.getTypeOfSymbol(property), record.name + field.name[0].toUpperCase() + field.name.slice(1));
+    }
+  }
+  // The union of strings the declared type of a field, parameter or result is (src/string-enums.mjs).
+  const stringChoices = new WeakMap(), choiceNames = new Map(), choiceTypes = new Map();
+  function choiceOf(type) {
+    if (!type?.isUnion()) return undefined;
+    const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
+    if (parts.length < 2 || parts.length > 64 || !parts.every(part => part.flags & ts.TypeFlags.StringLiteral)) return undefined;
+    const members = parts.every(part => part.flags & ts.TypeFlags.EnumLiteral) ? parts.map(part => part.symbol.name) : undefined;
+    const order = parts.map((_, index) => index).sort((left, right) => parts[left].value < parts[right].value ? -1 : 1);
+    const key = JSON.stringify([members ? type.symbol?.name ?? parts[0].symbol.parent?.name : '', ...order.map(index => parts[index].value)]);
+    return { key, values: parts.map(part => part.value), names: members, symbol: type.aliasSymbol ?? (members ? type.symbol : undefined) };
+  }
+  function noteChoice(object, type, place) {
+    const choice = type && choiceOf(type);
+    if (!choice || stringChoices.has(object)) return;
+    if (!choiceTypes.has(choice.key)) choiceTypes.set(choice.key, choice);
+    const known = choiceTypes.get(choice.key);
+    known.symbol ??= choice.symbol;
+    known.place ??= place;
+    stringChoices.set(object, known);
+  }
+  // The name of its enum: of the type declared for it, or of the first place it was seen at.
+  function choiceName(choice) {
+    if (!choiceNames.size) {
+      choiceNames.set('', undefined);
+      for (const file of program.getSourceFiles()) {
+        if (file.isDeclarationFile || isDefaultLibrary(file)) continue;
+        for (const statement of file.statements) {
+          const own = ts.isTypeAliasDeclaration(statement) && !statement.typeParameters && choiceOf(checker.getTypeAtLocation(statement.name));
+          if (own && !choiceNames.has(own.key)) choiceNames.set(own.key, checker.getSymbolAtLocation(statement.name));
+        }
+      }
+    }
+    const symbol = choice.symbol ?? choiceNames.get(choice.key);
+    const name = recordName({ aliasSymbol: symbol ?? { name: choice.place ?? 'Choice' } });
+    return { name, decl: symbol?.declarations?.[0] };
   }
   function buildRecord(type, pending, properties, index) {
     const fields = [];
@@ -3670,7 +3711,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const declared = symbol => symbol?.declarations?.find(decl => !isDefaultLibrary(decl.getSourceFile()));
     const property = (member, field) => declared(checker.getPropertyOfType(member, field));
     markSource(made, declared(union.aliasSymbol));
-    for (const field of list) markSource(field, members.map(member => property(member, field.name)).find(Boolean));
+    for (const field of list) {
+      markSource(field, members.map(member => property(member, field.name)).find(Boolean));
+      const symbol = members.map(member => checker.getPropertyOfType(member, field.name)).find(Boolean);
+      if (symbol) noteChoice(field, checker.getTypeOfSymbol(symbol), name + field.name[0].toUpperCase() + field.name.slice(1));
+    }
     unionRecordNames.add(name);
     unionMembersOf.set(name, members);
     // A string or boolean every member has one value of its own of names the variants of a Rust enum (src/union-enums.mjs).
@@ -38282,6 +38327,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const value = coerce(returned(expression(body, locals), body), fn.result, body);
       emitFunction(fn.name, params, fn.result, [...rebound, ...settled, { kind: 'return', value }], fn.exported);
     }
+    const title = fn.name.replace(/^__tsr_(?:m\d+_)?/u, '');
+    implementation.parameters.forEach((param, index) => {
+      const entry = params[index + (fn.thisType ? 1 : 0)];
+      if (entry?.type === 'text' && ts.isIdentifier(param.name)) noteChoice(entry, checker.getTypeAtLocation(param.name), title + param.name.text[0].toUpperCase() + param.name.text.slice(1));
+    });
+    const signature = fn.result === 'text' && ts.isFunctionLike(implementation) && checker.getSignatureFromDeclaration(implementation);
+    if (signature) noteChoice(emitted.at(-1), checker.getReturnTypeOfSignature(signature), title + 'Result');
   }
   {
     const entry = checker.getSymbolAtLocation(source);
@@ -39033,6 +39085,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
   optimizeNumericLoops(ir);
   markEnums(ir, new Map([...unionTags].filter(([name]) => !sharedRecords.has(name) && !recursiveRecords.has(name))), readFields);
+  markStringEnums(ir, stringChoices, readFields, choiceName, unionTags);
   attachFiles(ir, source);
   if (sourceFiles) ir.sourcefiles = true;
   attachComments(ir, source);

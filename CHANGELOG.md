@@ -181,6 +181,9 @@ release workflow uses it as the GitHub release notes.
   printed, given to `JSON.stringify` or holds objects that are shared stays a struct.
   One a boolean tells apart is an enum as well: `{ ok: true; value: T } | { ok: false; error: string }` has the variants `Ok` and `Err`, and a
   `done` `Done` and `NotDone`.
+- A union of strings (`type Dir = 'up' | 'down'`) and a string `enum` are Rust enums in parameters, results, locals and fields:
+  `fn flip(d: &Dir) -> Dir`, with the string as `d.text()`. A value that an assertion, a cast or `JSON.parse` could make any other string stays
+  text, as does a field of an object that is printed or given to `JSON.stringify`.
 - `shapes.filter(s => s.kind !== 'circle')`, and `find`, convert where TypeScript gives what they keep a narrower union.
 - The comments of a field whose Rust name differs (`displayName`, `display_name`) are kept, and those of unions, their members and fields.
 - A `switch` over a property compares it where it is instead of copying it first, and `x ** 2` is `x * x`. `(out[section] ??= {})[key] = value`

@@ -285,3 +285,43 @@ test('a union a boolean tells apart is an enum', t => {
   assert.match(rust, /pub enum Step \{\s*NotDone \{\s*next: f64,?\s*\},\s*Done,\s*\}/u);
   assert.match(rust, /if let Result::Err \{ error, \.\. \} = &y/u);
 });
+
+test('a union of strings is an enum where nothing else can reach it', t => {
+  const rust = script(t, `
+    enum Color { Red = 'red', Blue = 'blue' }
+    /** Which way. */
+    type Dir = 'up' | 'down' | 'left-side';
+    type Level = 'low' | 'high' | '2x' | '';
+    interface Move { dir: Dir; color: Color; by: number }
+    const flip = (d: Dir): Dir => d === 'up' ? 'down' : d === 'down' ? 'up' : d;
+    const next = (c: Color): Color => c === Color.Red ? Color.Blue : Color.Red;
+    const strict = (n: number): Level => n > 2 ? 'high' : n > 1 ? '2x' : n > 0 ? 'low' : '';
+    const moves: Move[] = [{ dir: 'up', color: Color.Red, by: 1 }, { dir: 'left-side', color: next(Color.Red), by: 2 }];
+    for (const m of moves) {
+      switch (m.dir) { case 'up': console.log('U', m.by); break; case 'down': console.log('D'); break; default: console.log('other', m.dir, m.color); }
+    }
+    const count: Record<Dir, number> = { up: 0, down: 0, 'left-side': 0 }; for (const m of moves) count[m.dir] += m.by;
+    console.log(moves.map(m => flip(m.dir)).join(), flip('down').length, count.up, count['left-side']);
+    console.log(strict(2) === strict(2), strict(1) < strict(3), strict(0) === '', strict(3).toUpperCase(), [strict(1)].includes('low'));
+    type Edge = 'border-left' | 'border-right' | 'border-top';
+    const edge = (n: number): Edge => n > 1 ? 'border-left' : n > 0 ? 'border-top' : 'border-right'; console.log([0, 1, 2].map(n => edge(n)).join());
+  `);
+  assert.match(rust, /\/\/\/ Which way\.\n(?:#\[[^\n]*\]\n)*pub enum Dir \{\s*Up,\s*Down,\s*LeftSide,\s*\}/u);
+  assert.match(rust, /fn flip\(d: &Dir\) -> Dir/u);
+  assert.match(rust, /pub dir: Dir,/u);
+  assert.match(rust, /pub enum Color \{\s*Red,\s*Blue,\s*\}/u);
+});
+
+test('a union of strings that an assertion can give any string stays text', t => {
+  const rust = script(t, `
+    type Level = 'low' | 'high';
+    const loose = (s: string): Level => s as Level;
+    const label = (level: Level): string => { const same = level; const up = [1, 2].map(level => level + 1).join(); return same + up; };
+    const own = (level: Level): boolean => level === 'low';
+    console.log(loose('zzz'), label(loose('q')), label('low'), own('low'), own('high'));
+    interface Saved { level: Level; w: number } const saved: Saved = { level: 'low', w: 1 }; console.log(JSON.stringify(saved), saved);
+    const pick = (level: Level): Level => level; const all: Level[] = ['low', 'high']; console.log(all.map(pick).join(), all.map(x => pick(x)).join());
+  `);
+  assert.match(rust, /fn label\(level: &Vec<u16>\)/u);
+  assert.match(rust, /fn own\(level: &Level\) -> bool/u);
+});

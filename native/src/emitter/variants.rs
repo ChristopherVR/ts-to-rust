@@ -26,6 +26,28 @@ fn of_value<'v>(variants: &'v Variants, value: &[u16]) -> Option<&'v Variant> {
         .find(|variant| variant.value == value)
 }
 
+/// Whether Clippy finds the variants' names repetitive: one has the enum's own, or all begin or end
+/// with the same word (`BorderLeft`, `BorderRight`, `BorderTop`). They are the program's strings.
+fn repeats_a_word(name: &str, variants: &Variants) -> bool {
+    let first = |name: &str| {
+        let end = name[1..]
+            .find(|letter: char| letter.is_ascii_uppercase())
+            .map_or(name.len(), |at| at + 1);
+        name[..end].to_owned()
+    };
+    let last = |name: &str| {
+        let start = name
+            .rfind(|letter: char| letter.is_ascii_uppercase())
+            .unwrap_or(0);
+        name[start..].to_owned()
+    };
+    let names = || variants.members.iter().map(|variant| variant.name.as_str());
+    let same = |words: Vec<String>| words.windows(2).all(|pair| pair[0] == pair[1]);
+    names().any(|variant| variant.starts_with(name) || variant.ends_with(name))
+        || same(names().map(first).collect())
+        || same(names().map(last).collect())
+}
+
 /// A test of an enum's tag: the local, its enum and the variants (by index) it holds for.
 struct TagTest<'e> {
     local: &'e str,
@@ -63,7 +85,13 @@ impl<'m> Emitter<'m> {
     }
 
     pub(super) fn enum_definition(&self, name: &str, variants: &Variants) -> Result<String> {
-        let mut text = format!("\n#[derive(Clone, Debug, PartialEq)]\npub enum {name} {{\n");
+        let allowed = if repeats_a_word(name, variants) {
+            "#[allow(clippy::enum_variant_names)]\n"
+        } else {
+            ""
+        };
+        let mut text =
+            format!("\n{allowed}#[derive(Clone, Debug, PartialEq)]\npub enum {name} {{\n");
         for variant in &variants.members {
             let mut fields = Vec::new();
             for field in Self::held_fields(variants, variant) {
