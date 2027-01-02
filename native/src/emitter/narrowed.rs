@@ -194,7 +194,7 @@ fn word_end(text: &str, at: usize) -> usize {
 }
 
 /// Where the bracket that `open` opens is closed.
-fn closing(text: &str, open: usize) -> Option<usize> {
+pub(super) fn closing(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut at = open;
     while at < text.len() {
@@ -1235,5 +1235,46 @@ mod tests {
         stays(
             "fn f(x: ::core::option::Option<f64>) {\n    if x.is_none() {\n        g();\n    }\n    h(x.expect(\"value is not undefined\"));\n}\n",
         );
+    }
+
+    #[test]
+    fn reads_elements_by_index() {
+        const AT: &str = "self::__tsr_array_ops::at(";
+        let read = |rust: &str| super::super::element_read(&rust.replace("AT(", AT), false);
+        for (given, wanted) in [
+            ("AT(xs.as_slice(), 3_f64)", "xs[3]"),
+            ("AT(xs, ::core::primitive::f64::from(i))", "xs[i as usize]"),
+            (
+                "AT(xs, f64::from(g(a) & 3_i32))",
+                "xs[(g(a) & 3_i32) as usize]",
+            ),
+            (
+                "AT(xs, (i64::from(i) - 1) as f64)",
+                "xs[(i64::from(i) - 1) as usize]",
+            ),
+            ("h.iter().as_slice().get(4_usize).copied()", "h[4]"),
+            ("h.as_slice().first().copied()", "h[0]"),
+            (
+                "h.as_slice().get((a & 7_i32) as usize).copied()",
+                "h[(a & 7_i32) as usize]",
+            ),
+            (
+                "W.with(|v| AT(v.as_slice(), 2_f64).map(::core::primitive::f64::from))",
+                "W.with(|v| ::core::primitive::f64::from(v[2]))",
+            ),
+        ] {
+            assert_eq!(read(given).as_deref(), Some(wanted), "{given}");
+        }
+        // Numbers that may be no whole ones, elements made on the way, and keys.
+        for given in [
+            "AT(xs, x)",
+            "AT(xs, x + 1.0)",
+            "AT(xs, f64::from(f(x)))",
+            "AT(xs, f64::from(a) + f64::from(b & 1_i32))",
+            "AT(make(a).as_slice(), 1_f64)",
+            "d.get(key).copied()",
+        ] {
+            assert_eq!(read(given), None, "{given}");
+        }
     }
 }

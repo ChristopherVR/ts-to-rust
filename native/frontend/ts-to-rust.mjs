@@ -32132,8 +32132,8 @@ var outermost2 = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
-var FORMS = [copiedInstances, groupedKeys, unionRests, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
-var FIRST_FORMS = [siblingLists];
+var FORMS = [copiedInstances, groupedKeys, siblingLists, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, filledMembers, constantKeys, possibleMembers, mixedOrder, givenWhereMissing, namedEntries, assignedArguments, writtenKeyCalls, constantBindings, intlTests, intlShapes];
+var UNION_FORMS = [unionRests];
 var SHOWN_FORMS = [shownArguments];
 var SPECIALIZED_FORMS = [constantBindings, mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
@@ -81672,7 +81672,6 @@ function analyzeProgram(input, project, options, types) {
   rewrite2(rewriteConsoleAliases(program, source, host, errorsOf));
   rewrite2(rewriteMethodValues(program, source, host, errorsOf, fail2, classNames));
   rewrite2(rewriteSelfReferences(program, source, host, errorsOf));
-  rewrite2(rewriteEverydayForms(program, source, host, errorsOf, FIRST_FORMS));
   let unproven = false;
   let claims = false, stops = false;
   let narrowed = false;
@@ -81842,6 +81841,15 @@ function analyzeProgram(input, project, options, types) {
         }
         program = single;
         source = program.getSourceFile(input);
+      }
+      const joined = rewriteEverydayForms(program, source, host, errorsOf, UNION_FORMS);
+      if (joined) {
+        unproven = false;
+        try {
+          return convert2(joined.getSourceFile(input), joined);
+        } catch (failure) {
+          if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("joined unions: " + failure.message);
+        }
       }
       for (const keys of [false, true]) {
         let specialized2 = specializeGenerics(program, source, host, errorsOf, keys, classNames);

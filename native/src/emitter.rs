@@ -16385,32 +16385,105 @@ fn succeeded(value: &str) -> String {
 /// The value an optional expression holds: `items[i as usize]` for the element of an array at a
 /// whole number, which stops the program too where there is none.
 fn defined_value(rust: &str, ty: Scalar) -> String {
-    let element = rust
-        .strip_prefix("self::__tsr_array_ops::at(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .and_then(|rest| rest.split_once(", "))
-        .map(|(items, index)| (items.strip_suffix(".as_slice()").unwrap_or(items), index))
-        .filter(|(items, _)| is_path(items) && !items.contains(':'))
-        .and_then(|(items, index)| {
-            let digits = index.strip_suffix("_f64");
-            if let Some(digits) = digits.filter(|digits| {
-                digits.len() < 10 && digits.bytes().all(|byte| byte.is_ascii_digit())
-            }) {
-                return Some(format!("{items}[{digits}]"));
-            }
-            // (No array has an element at what a negative number is as a `usize`.)
-            let whole = index
-                .strip_prefix("::core::primitive::f64::from(")
-                .and_then(|rest| rest.strip_suffix(')'))
-                .or_else(|| index.strip_suffix(" as f64"))?;
-            let whole = without_parens(whole);
-            is_path(whole).then(|| format!("{items}[{whole} as usize]"))
-        });
-    match element {
-        Some(element) if ty.is_owned() => format!("{element}.clone()"),
-        Some(element) => element,
-        None => format!("{rust}.expect({UNWRAP_MESSAGE})"),
+    element_read(rust, ty.is_owned()).unwrap_or_else(|| format!("{rust}.expect({UNWRAP_MESSAGE})"))
+}
+
+/// The element of an array an optional read is of, read by indexing.
+pub(crate) fn element_read(rust: &str, owned: bool) -> Option<String> {
+    const NUMBER: &str = ".map(::core::primitive::f64::from)";
+    if let Some(read) = rust.strip_suffix(NUMBER) {
+        return Some(format!(
+            "::core::primitive::f64::from({})",
+            element_read(read, false)?
+        ));
     }
+    // (What another handle or the state of the module holds: `LINES.with(|v| …)`.)
+    if let Some((holder, body)) = rust
+        .strip_suffix(')')
+        .and_then(|rest| rest.split_once(".with(|"))
+        && is_path(holder)
+        && let Some((name, read)) = body.split_once("| ")
+        && is_path(name)
+    {
+        return Some(format!(
+            "{holder}.with(|{name}| {})",
+            element_read(read, owned)?
+        ));
+    }
+    let (items, index) = if let Some(rest) = rust.strip_prefix("self::__tsr_array_ops::at(") {
+        let (items, index) = rest.strip_suffix(')')?.split_once(", ")?;
+        let digits = index
+            .strip_suffix("_f64")
+            .filter(|digits| digits.len() < 10 && digits.bytes().all(|byte| byte.is_ascii_digit()));
+        let index = match digits {
+            Some(digits) => digits.to_owned(),
+            // (No array has an element at what a negative number is as a `usize`.)
+            None => format!("{} as usize", whole_number(index)?),
+        };
+        (items, index)
+    } else {
+        let read = rust.strip_suffix(".copied()")?;
+        if let Some(items) = read.strip_suffix(".as_slice().first()") {
+            (items, "0".to_owned())
+        } else {
+            let (items, index) =
+                read.match_indices(".as_slice().get(")
+                    .find_map(|(at, call)| {
+                        let open = at + call.len() - 1;
+                        (narrowed::closing(read, open)? == read.len() - 1)
+                            .then(|| (&read[..at], &read[open + 1..read.len() - 1]))
+                    })?;
+            (
+                items,
+                index.strip_suffix("_usize").unwrap_or(index).to_owned(),
+            )
+        }
+    };
+    let items = items.strip_suffix(".as_slice()").unwrap_or(items);
+    // (A `[u32; 5]`.)
+    let items = items.strip_suffix(".iter()").unwrap_or(items);
+    // (`o.ref_items()`.)
+    let plain = items.strip_suffix("()").filter(|call| {
+        call.rsplit('.')
+            .next()
+            .is_some_and(|name| name.starts_with("ref_"))
+    });
+    is_path(plain.unwrap_or(items)).then(|| {
+        let clone = if owned { ".clone()" } else { "" };
+        format!("{items}[{index}]{clone}")
+    })
+}
+
+/// The whole number that is converted to the number `rust`.
+fn whole_number(rust: &str) -> Option<&str> {
+    if let Some(whole) = rust.strip_suffix(" as f64") {
+        return is_path(without_parens(whole))
+            .then(|| without_parens(whole))
+            .or_else(|| (strip_outer_parens(whole) != whole).then_some(whole));
+    }
+    let given = rust
+        .strip_prefix("::core::primitive::")
+        .unwrap_or(rust)
+        .strip_prefix("f64::from")?;
+    let whole = given.strip_prefix('(')?.strip_suffix(')')?;
+    let inner = without_parens(whole);
+    if is_path(inner) {
+        return Some(inner);
+    }
+    // (Not an `f32`, which converts so too: an operand says it is an integer.)
+    let mut depth = 0_i32;
+    let top: String = inner
+        .chars()
+        .filter(|&letter| {
+            depth += i32::from(letter == '(') - i32::from(letter == ')');
+            depth == 0
+        })
+        .collect();
+    (narrowed::closing(given, 0)? == given.len() - 1
+        && ["_i32", "_u32", " as i32", " as u32"]
+            .iter()
+            .any(|kind| top.contains(kind)))
+    .then_some(given)
 }
 
 /// The length `value` is, converted to the numbers of JavaScript: `items.len()` for

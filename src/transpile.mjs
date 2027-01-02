@@ -52,7 +52,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, refusesHoles, rewriteIndexWrites } from './index-writes.mjs';
-import { FIRST_FORMS, rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS } from './everyday-forms.mjs';
+import { rewriteEverydayForms, SHOWN_FORMS, SPECIALIZED_FORMS, UNION_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { markEnums, memberSources } from './union-enums.mjs';
@@ -965,8 +965,6 @@ function analyzeProgram(input, project, options, types) {
   rewrite(rewriteMethodValues(program, source, host, errorsOf, fail, classNames));
   // Objects whose own closures mention them (src/late-forms.mjs).
   rewrite(rewriteSelfReferences(program, source, host, errorsOf));
-  // Empty arrays whose type only the objects beside theirs tell (src/everyday-forms.mjs).
-  rewrite(rewriteEverydayForms(program, source, host, errorsOf, FIRST_FORMS));
 
   // Whether the program has an element write not shown to land inside its array or at its end.
   let unproven = false;
@@ -1150,6 +1148,16 @@ function analyzeProgram(input, project, options, types) {
         }
         program = single;
         source = program.getSourceFile(input);
+      }
+      // What object rest and `for...in` take of a union of objects, as one object type (src/everyday-forms.mjs).
+      const joined = rewriteEverydayForms(program, source, host, errorsOf, UNION_FORMS);
+      if (joined) {
+        unproven = false;
+        try {
+          return convert(joined.getSourceFile(input), joined);
+        } catch (failure) {
+          if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('joined unions: ' + failure.message);
+        }
       }
       // Generic functions and classes written out for the types they are used with (src/specialize.mjs).
       for (const keys of [false, true]) {

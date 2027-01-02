@@ -1703,7 +1703,8 @@ impl Emitter<'_> {
             format!("{items}[{} as usize]", index.operand())
         } else {
             let read = self.element_at(&items, index, ".copied()", scope)?;
-            format!("{read}.expect({UNWRAP_MESSAGE})")
+            super::element_read(&read, false)
+                .unwrap_or_else(|| format!("{read}.expect({UNWRAP_MESSAGE})"))
         };
         let ty = if range.within(INT32) {
             IntTy::I32
