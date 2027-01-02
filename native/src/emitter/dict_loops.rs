@@ -1,5 +1,6 @@
 //! `for (key, value) in d.entries() {` for a loop over the entries of a dictionary.
 
+use super::paths::part_of_name;
 use crate::ir::{Expr, Stmt};
 use crate::types::Scalar;
 
@@ -72,5 +73,62 @@ fn part_of(value: &Expr, entry: &str) -> Option<usize> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// `source` without the structs of pairs that nothing makes or names: a loop over the entries of a
+/// dictionary takes each key and value themselves.
+pub(super) fn without_unused_pairs(mut source: String) -> String {
+    const START: &str = "\npub struct Tuple";
+    loop {
+        let mut named = std::collections::HashMap::<&str, usize>::new();
+        for (at, _) in source.match_indices("Tuple") {
+            let end = at
+                + source[at..]
+                    .bytes()
+                    .take_while(|byte| part_of_name(*byte))
+                    .count();
+            if !source[..at].bytes().last().is_some_and(part_of_name) {
+                *named.entry(&source[at..end]).or_default() += 1;
+            }
+        }
+        let unused = source.match_indices(START).find_map(|(at, _)| {
+            let name = at + "\npub struct ".len();
+            let end = source[name..].find(' ')? + name;
+            let numbered =
+                source[name + "Tuple".len()..end].starts_with(|c: char| c.is_ascii_digit());
+            if !numbered || named.get(&source[name..end]) != Some(&1) {
+                return None;
+            }
+            // (With its attributes, and the blank line before them.)
+            let mut from = at;
+            while let Some(line) = source[..from].rfind('\n')
+                && source[line + 1..].starts_with("#[")
+            {
+                from = line;
+            }
+            let close = source[end..].find("\n}\n")? + end + "\n}".len();
+            Some(from..close)
+        });
+        match unused {
+            Some(range) => source.replace_range(range, ""),
+            None => return source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_unused_pairs;
+
+    #[test]
+    fn pairs_nothing_names_are_left_out() {
+        const PAIR: &str = "#[derive(Clone)]\npub struct Tuple2 {\n    pub _0: A,\n}\n";
+        assert_eq!(
+            without_unused_pairs(format!("// a\n\n{PAIR}\nfn f() {{}}\n")),
+            "// a\n\n\nfn f() {}\n"
+        );
+        let used = format!("// a\n\n{PAIR}\nfn f() -> Tuple2 {{}}\n");
+        assert_eq!(without_unused_pairs(used.clone()), used);
     }
 }

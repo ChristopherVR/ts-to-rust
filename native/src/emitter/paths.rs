@@ -214,7 +214,7 @@ fn walk(source: &str, mut visit: impl FnMut(usize, usize) -> usize) {
 /// The names the program's own code gives to something.
 fn defined(source: &str) -> HashSet<&str> {
     let mut names = HashSet::new();
-    let mut before = "";
+    let (mut before, mut ended) = ("", 0);
     walk(source, |at, end| {
         let name = &source[at..end];
         let next = source[end..].trim_start();
@@ -225,10 +225,15 @@ fn defined(source: &str) -> HashSet<&str> {
             || previous == Some(b'|') && (next.starts_with('|') || next.starts_with(','));
         // (`x as u16` is a cast, `use a as Vec` a name.)
         let renamed = before == "as" && name.starts_with(|first: char| first.is_ascii_uppercase());
-        if DEFINES.contains(&before) || bound || renamed {
+        // (`'static, [u16]` says nothing of `u16`.)
+        let defines = DEFINES.contains(&before)
+            && source[ended..at]
+                .bytes()
+                .all(|byte| byte == b'!' || byte.is_ascii_whitespace());
+        if defines || bound || renamed {
             names.insert(name);
         }
-        before = name;
+        (before, ended) = (name, end);
         end
     });
     names

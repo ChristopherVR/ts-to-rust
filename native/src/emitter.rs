@@ -1449,6 +1449,7 @@ impl<'m> Emitter<'m> {
         }
         let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
         let output = tidy::tidy(&accessors::with_methods(&output, &handles));
+        let output = dict_loops::without_unused_pairs(output);
         // (By the names as emitted.)
         let stems: HashMap<&str, String> = emitter
             .files
@@ -13237,6 +13238,13 @@ fn pairs(values: &str, entry: &str) -> String {
             .split_once(", pair.")?;
         let fields = fields.strip_prefix(first)?.strip_prefix(": ")?;
         let (key, value) = fields.split_once(&format!(", {second}: "))?;
+        // (Pairs as they are: `d.entries()`.)
+        if pattern == format!("({key}, {value})") {
+            return Some(match source.strip_suffix(".into_iter()") {
+                Some(list) => list.to_owned(),
+                None => format!("{source}.collect()"),
+            });
+        }
         let whole = |text: &str| !text.contains(['{', '}', ';', '|']);
         (is_path(name) && whole(pattern) && whole(key) && whole(value))
             .then(|| format!("{source}.map(|{pattern}| ({key}, {value})).collect()"))
