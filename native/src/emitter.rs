@@ -4475,6 +4475,7 @@ impl<'m> Emitter<'m> {
                     self.callbacks.borrow_mut().pop();
                     let text = self.output.replace(saved);
                     outcome?;
+                    let text = skipping(text, label);
                     if text.contains(&format!("'__tsr_cb_{label}")) {
                         self.line(depth + 1, &format!("'__tsr_cb_{label}: {{"));
                         self.output.borrow_mut().push_str(&text);
@@ -4598,6 +4599,7 @@ impl<'m> Emitter<'m> {
                     self.callbacks.borrow_mut().pop();
                     let text = self.output.replace(saved);
                     outcome?;
+                    let text = skipping(text, label);
                     if text.contains(&format!("'__tsr_cb_{label}")) {
                         self.line(depth + 1, &format!("'__tsr_cb_{label}: {{"));
                         self.output.borrow_mut().push_str(&text);
@@ -5131,15 +5133,11 @@ impl<'m> Emitter<'m> {
         let used = crate::effects::used_names(&callback.body);
         let mut inner = scope.clone();
         inner.enter();
-        let items = format!("__tsr_items_{label}");
-        let order = format!("__tsr_order_{label}");
-        let left = format!("__tsr_left_{label}");
-        let right = format!("__tsr_right_{label}");
-        let reference = if element.is_owned() { "&" } else { "" };
-        // V8 calls the comparator as `compare(x, y)` on two element positions.
-        let mut prologue = Vec::new();
-        for (name, position) in [(&callback.element, &left), (&callback.other, &right)] {
+        // V8 calls the comparator as `compare(x, y)` on two elements.
+        let mut names = Vec::new();
+        for name in [&callback.element, &callback.other] {
             let Some(name) = name.as_ref().filter(|name| used.contains(name.as_str())) else {
+                names.push("_".to_owned());
                 continue;
             };
             self.bind_local(
@@ -5152,7 +5150,11 @@ impl<'m> Emitter<'m> {
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);
-            prologue.push(format!("let {emitted} = {reference}{items}[{position}];"));
+            names.push(if element.is_owned() {
+                emitted.to_owned()
+            } else {
+                format!("&{emitted}")
+            });
         }
         // TimSort calls a Rust closure. Its errors must leave the closure
         // before they can reach a catch or finally around the sort call.
@@ -5178,38 +5180,61 @@ impl<'m> Emitter<'m> {
         if !tail && !self.leaves(&callback.body) {
             return invalid("every path through a callback must end in a return");
         }
-        let labeled = if body.contains(&format!("'__tsr_cb_{label}")) {
-            format!("'__tsr_cb_{label}: ")
+        let leave = format!("break '__tsr_cb_{label} ");
+        let module = self.array_module();
+        let names = names.join(", ");
+        let (sort, helpers): (_, &[&'static str]) = if typed {
+            (
+                "merge_sorted_by",
+                &["array_merge_sort", "array_try_merge_sorted_by"],
+            )
         } else {
-            String::new()
+            ("sorted_by", &["array_timsort", "array_try_sorted_by"])
         };
         // A comparator that may throw stops the sort with its error; the array is unchanged.
-        let error = if fails {
-            self.error_type()
+        // (One expression stands by itself.)
+        let single = Some(body.trim()).filter(|only| {
+            !only.is_empty()
+                && !["\n", ";", "//", "/*", "'__tsr"]
+                    .iter()
+                    .any(|part| only.contains(part))
+        });
+        let text = if fails {
+            self.require_helpers(helpers);
+            let labeled = if body.contains(leave.trim_end()) {
+                format!("'__tsr_cb_{label}: ")
+            } else {
+                String::new()
+            };
+            let error = self.error_type();
+            let body = match single {
+                Some(call) if call.ends_with(")?") && call.matches('?').count() == 1 => {
+                    format!(" {} ", &call[..call.len() - 1])
+                }
+                Some(value) => format!(" ::core::result::Result::Ok({value}) "),
+                None => format!("\n    ::core::result::Result::Ok({labeled}{{\n{body}    }})\n"),
+            };
+            self.must_propagate(&format!(
+                "self::{module}::try_{sort}({values}, |{names}| -> ::core::result::Result<f64, {error}> {{{body}}})"
+            ))?
         } else {
-            "::core::convert::Infallible".to_owned()
+            self.require_helpers(helpers);
+            self.require_helpers(&[if typed {
+                "array_merge_sorted_by"
+            } else {
+                "array_sorted_by"
+            }]);
+            // (The closure is left with its value, other than one in parentheses.)
+            let body = if body.contains(&format!("{leave}(")) {
+                format!("'__tsr_cb_{label}: {{\n{body}}}\n")
+            } else {
+                body.replace(&leave, "return ")
+            };
+            match single {
+                Some(value) => format!("self::{module}::{sort}({values}, |{names}| {value})"),
+                None => format!("self::{module}::{sort}({values}, |{names}| {{\n{body}}})"),
+            }
         };
-        let sorted = if fails {
-            self.must_propagate(&order)?
-        } else {
-            format!(
-                "match {order} {{ ::core::result::Result::Ok(order) => order, ::core::result::Result::Err(never) => match never {{}} }}"
-            )
-        };
-        let (helper, sort) = if typed {
-            ("array_merge_sort", "merge_sort")
-        } else {
-            ("array_timsort", "timsort")
-        };
-        self.require_helpers(&[helper]);
-        let module = self.array_module();
-        let prologue: String = prologue
-            .iter()
-            .map(|line| format!("        {line}\n"))
-            .collect();
-        let text = format!(
-            "{{\n    let {items}: {ty} = {values};\n    let {order} = self::{module}::{sort}({items}.len(), &mut |{left}: usize, {right}: usize| -> ::core::result::Result<f64, {error}> {{\n{prologue}        ::core::result::Result::Ok({labeled}{{\n{body}        }})\n    }});\n    let {order} = {sorted};\n    let mut {items}: ::std::vec::Vec<::core::option::Option<{element}>> = {items}.into_iter().map(::core::option::Option::Some).collect();\n    {order}.iter().map(|&position| {items}[position].take().expect(\"each position appears once\")).collect::<{ty}>()\n}}"
-        );
         Ok((ty, text))
     }
 
@@ -6774,13 +6799,20 @@ impl<'m> Emitter<'m> {
             (pattern, iterator)
         };
         let value = format!("__tsr_value_{label}");
+        let body = if void { skipping(body, label) } else { body };
         // The label is only written when an early `return` leaves the block through it.
         let labeled = if body.contains(&format!("'__tsr_cb_{label}")) {
             format!("'__tsr_cb_{label}: ")
         } else {
             String::new()
         };
-        let block = if void {
+        let block = if void && labeled.is_empty() && !body.trim().is_empty() {
+            let lines: Vec<&str> = body
+                .lines()
+                .map(|line| line.strip_prefix("    ").unwrap_or(line))
+                .collect();
+            lines.join("\n").trim_start().to_owned()
+        } else if void {
             format!("{labeled}{{\n{body}{pad2}}}")
         } else if tail || self.leaves(statements) {
             // (A comment of its own goes before the `let`.)
@@ -13223,6 +13255,18 @@ impl<'m> Emitter<'m> {
 }
 
 /// The entries `entry` makes of each `pair` of `values`, as a vector.
+/// The body of a callback a loop runs, with `continue` where it leaves the callback; unchanged where
+/// it has loops or labels of its own.
+fn skipping(body: String, label: usize) -> String {
+    let leave = format!("break '__tsr_cb_{label};");
+    let rest = body.replace(&leave, "continue;");
+    let own = ["for ", "while ", "loop ", "'__tsr_"];
+    if own.iter().any(|shape| rest.contains(shape)) {
+        return body;
+    }
+    rest
+}
+
 fn pairs(values: &str, entry: &str) -> String {
     let Some(mapped) = values.strip_suffix(".collect::<::std::vec::Vec<_>>()") else {
         return format!("{values}.into_iter().map(|pair| {entry}).collect()");

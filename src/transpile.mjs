@@ -20263,8 +20263,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       return { type: input.type, ir };
     }
-    if ((readType === 'bytes' || numericTyped(readType) || bigTyped(readType)) && (name === 'toReversed' || name === 'toSorted')) {
-      const reverse = name === 'toReversed';
+    // (`new Float64Array(values).sort()`: nothing else holds the array it sorts.)
+    if ((readType === 'bytes' || numericTyped(readType) || bigTyped(readType)) && (name === 'toReversed' || name === 'toSorted'
+        || ['sort', 'reverse'].includes(name) && ts.isNewExpression(stripParens(target.expression)))) {
+      const reverse = name === 'toReversed' || name === 'reverse';
       if (reverse && node.arguments.length) fail(node, 'toReversed takes no arguments');
       if (!reverse && node.arguments.length > 1) fail(node, 'toSorted takes at most a comparator');
       const input = expression(target.expression, locals);
@@ -27749,7 +27751,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const sorted = sortCall(update, locals, true);
       if (sorted?.statements) return sorted.statements;
       if (sorted) {
-        if (sorted.ir.input.kind !== 'variable') fail(update, 'reordering a fresh array as a statement has no effect');
+        // (A new array, of which only what the comparator does is left.)
+        if (sorted.ir.input.kind !== 'variable') return [{ kind: 'let', name: '__tsr_unused' + chainCount++, type: sorted.type, mutable: false, value: sorted.ir }];
         return [{ kind: 'expr', value: sorted.ir }];
       }
     }

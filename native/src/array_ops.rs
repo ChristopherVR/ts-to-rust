@@ -219,6 +219,52 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_try_sorted_by
+    /// `sort` with a comparator that may throw, which stops the sort with its error.
+    pub(super) fn try_sorted_by<T, E>(
+        items: ::std::vec::Vec<T>,
+        mut compare: impl FnMut(&T, &T) -> ::core::result::Result<f64, E>,
+    ) -> ::core::result::Result<::std::vec::Vec<T>, E> {
+        let order = timsort(items.len(), &mut |left: usize, right: usize| compare(&items[left], &items[right]))?;
+        let mut items: ::std::vec::Vec<::core::option::Option<T>> = items.into_iter().map(::core::option::Option::Some).collect();
+        ::core::result::Result::Ok(order.iter().map(|&position| items[position].take().expect("each position appears once")).collect())
+    }
+
+    // @end-helper
+    // @helper array_sorted_by
+    /// `sort` with a comparator: `items` in the order JavaScript puts them, also for a comparator that gives
+    /// no consistent order.
+    pub(super) fn sorted_by<T>(items: ::std::vec::Vec<T>, mut compare: impl FnMut(&T, &T) -> f64) -> ::std::vec::Vec<T> {
+        match try_sorted_by(items, |left, right| ::core::result::Result::Ok::<f64, ::core::convert::Infallible>(compare(left, right))) {
+            ::core::result::Result::Ok(sorted) => sorted,
+            ::core::result::Result::Err(never) => match never {},
+        }
+    }
+
+    // @end-helper
+    // @helper array_try_merge_sorted_by
+    /// `sort` of a typed array with a comparator that may throw, which stops the sort with its error.
+    pub(super) fn try_merge_sorted_by<T, E>(
+        items: ::std::vec::Vec<T>,
+        mut compare: impl FnMut(&T, &T) -> ::core::result::Result<f64, E>,
+    ) -> ::core::result::Result<::std::vec::Vec<T>, E> {
+        let order = merge_sort(items.len(), &mut |left: usize, right: usize| compare(&items[left], &items[right]))?;
+        let mut items: ::std::vec::Vec<::core::option::Option<T>> = items.into_iter().map(::core::option::Option::Some).collect();
+        ::core::result::Result::Ok(order.iter().map(|&position| items[position].take().expect("each position appears once")).collect())
+    }
+
+    // @end-helper
+    // @helper array_merge_sorted_by
+    /// `sort` of a typed array with a comparator: `items` in the order JavaScript puts them, also for a comparator that gives
+    /// no consistent order.
+    pub(super) fn merge_sorted_by<T>(items: ::std::vec::Vec<T>, mut compare: impl FnMut(&T, &T) -> f64) -> ::std::vec::Vec<T> {
+        match try_merge_sorted_by(items, |left, right| ::core::result::Result::Ok::<f64, ::core::convert::Infallible>(compare(left, right))) {
+            ::core::result::Result::Ok(sorted) => sorted,
+            ::core::result::Result::Err(never) => match never {},
+        }
+    }
+
+    // @end-helper
     // @helper array_timsort
     /// V8's `Array.prototype.sort` (third_party/v8/builtins/array-sort.tq): a TimSort over the
     /// positions `0..length`, calling `compare(x, y)` (two element positions) in exactly the

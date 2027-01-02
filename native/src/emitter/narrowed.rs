@@ -80,7 +80,69 @@ fn in_item(item: &str) -> String {
         }
         at = end;
     }
-    eager(&text)
+    shorthand(&looped(&eager(&text)))
+}
+
+/// `text` with `while let Some(x) = y { … }` for `loop { let Some(x) = y else { break; }; … }`, where
+/// `y` holds nothing for the time of the body.
+fn looped(text: &str) -> String {
+    const LOOP: &str = "loop {";
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(LOOP) {
+        let (before, after) = rest.split_at(at + LOOP.len());
+        let pattern = after.trim_start();
+        let found = pattern
+            .starts_with("let ::core::option::Option::Some(")
+            .then(|| pattern.split_once(" else {"))
+            .flatten()
+            .filter(|(head, _)| {
+                !["{", ";", "lock", "borrow", "read(", "write(", "with("]
+                    .iter()
+                    .any(|part| head.contains(part))
+            })
+            .and_then(|(head, left)| {
+                let left = left.trim_start().strip_prefix("break;")?;
+                Some((head, left.trim_start().strip_prefix("};")?))
+            });
+        if let Some((head, left)) = found {
+            output.push_str(&before[..at]);
+            output.push_str(&format!("while {head} {{"));
+            rest = left;
+        } else {
+            output.push_str(before);
+            rest = after;
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// `text` with `R { cost }` for `R { cost: cost }`, which a name in place of a value can leave.
+fn shorthand(text: &str) -> String {
+    let mut output = text.to_owned();
+    let mut at = 0;
+    while at < output.len() {
+        if let Some(end) = skipped(&output, at) {
+            at = end;
+            continue;
+        }
+        if !part_of_name(output.as_bytes()[at]) {
+            at += 1;
+            continue;
+        }
+        let end = word_end(&output, at);
+        let name = &output[at..end];
+        let same = output[end..]
+            .strip_prefix(": ")
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| rest.starts_with(',') || rest.starts_with(" }"));
+        if same && (output[..at].ends_with("{ ") || output[..at].ends_with(", ")) {
+            output.replace_range(end..end + 2 + name.len(), "");
+        }
+        at = end;
+    }
+    output
 }
 
 /// `text` with `a.unwrap_or(b)` for `a.unwrap_or_else(|| b)`, now that `b` is only a variable.
@@ -750,7 +812,12 @@ fn in_operand(text: &str, at: usize, end: usize) -> Option<(usize, usize, String
     } else {
         tested
     };
-    Some((from, stop, format!("{value}.{method}(|{name}| {tested})")))
+    // (`|x| f(x)` is `f`.)
+    let function = tested
+        .strip_suffix(&format!("({name})"))
+        .filter(|path| path.bytes().all(|byte| part_of_name(byte) || byte == b':'));
+    let test = function.map_or_else(|| format!("|{name}| {tested}"), str::to_owned);
+    Some((from, stop, format!("{value}.{method}({test})")))
 }
 
 fn grouped(test: &str) -> String {
@@ -797,6 +864,21 @@ fn without_value(text: &str, at: usize) -> Option<(usize, usize, String)> {
     let after = &text[close + 1..end];
     let found = uses(after, name)?;
     let borrowed = borrows(after, &found)?;
+    // The variable made for this is the pattern's.
+    let declared = text[..line].trim_end();
+    let start = declared.rfind('\n').map_or(0, |found| found + 1);
+    let declaration = declared[start..].trim_start();
+    let made = declaration
+        .strip_prefix("let ")
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix(": ::core::option::Option<"))
+        .and_then(|rest| rest.split_once("> = "))
+        .and_then(|(_, value)| value.strip_suffix(';'))
+        .filter(|value| {
+            !value.ends_with('}') && !value.contains("None") && !value.contains(DEFINED_NOTHING)
+        });
+    // (Of its own option a filter gets a reference, of a borrowed one a reference to that.)
+    let lent = borrowed && made.is_none();
     if !rest.is_empty() {
         // `if x.is_none() || x.a == 0.0 { return }` leaves with a value that is no good, too.
         let rest = match rest {
@@ -823,28 +905,15 @@ fn without_value(text: &str, at: usize) -> Option<(usize, usize, String)> {
         let tested = negated(&named(&rest, name, &tested, true));
         filter = Some(Filter::Other(match filter {
             Some(_) => format!("|{name}| !{name}.is_empty() && {tested}"),
-            None if copied && borrowed => format!("|&&{name}| {tested}"),
+            None if copied && lent => format!("|&&{name}| {tested}"),
             None if copied => format!("|&{name}| {tested}"),
             // (The filter of a borrowed option gets a reference to one, whose copy is no value.)
-            None if borrowed && clones => format!("|&{name}| {tested}"),
+            None if lent && clones => format!("|&{name}| {tested}"),
             None => format!("|{name}| {tested}"),
         }));
     }
     // (`?` says the same.)
     let gives_none = block[1..block.len() - 1].trim() == "return ::core::option::Option::None;";
-    // The variable made for this is the pattern's.
-    let declared = text[..line].trim_end();
-    let start = declared.rfind('\n').map_or(0, |found| found + 1);
-    let declaration = declared[start..].trim_start();
-    let made = declaration
-        .strip_prefix("let ")
-        .and_then(|rest| rest.strip_prefix(name))
-        .and_then(|rest| rest.strip_prefix(": ::core::option::Option<"))
-        .and_then(|rest| rest.split_once("> = "))
-        .and_then(|(_, value)| value.strip_suffix(';'))
-        .filter(|value| {
-            !value.ends_with('}') && !value.contains("None") && !value.contains(DEFINED_NOTHING)
-        });
     if let Some(value) = made {
         let from = start + (declared[start..].len() - declaration.len());
         let value = match filter {
@@ -955,6 +1024,23 @@ mod tests {
 
     fn stays(source: &str) {
         becomes(source, source);
+    }
+
+    #[test]
+    fn what_the_patterns_leave_is_written_short() {
+        assert_eq!(
+            super::looped(
+                "'a: loop {\n    let ::core::option::Option::Some(m) = next(x) else {\n        break;\n    };\n    f(m);\n}"
+            ),
+            "'a: while let ::core::option::Option::Some(m) = next(x) {\n    f(m);\n}"
+        );
+        // (A lock the value takes would be held for the whole body.)
+        let held = "loop {\n    let ::core::option::Option::Some(m) = x.lock().pop() else {\n        break;\n    };\n}";
+        assert_eq!(super::looped(held), held);
+        assert_eq!(
+            super::shorthand("R { cost: cost, path: path, a: a.b }"),
+            "R { cost, path, a: a.b }"
+        );
     }
 
     #[test]

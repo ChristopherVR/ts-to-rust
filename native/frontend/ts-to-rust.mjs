@@ -97972,8 +97972,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       return { type: input.type, ir: ir2 };
     }
-    if ((readType === "bytes" || numericTyped(readType) || bigTyped(readType)) && (name === "toReversed" || name === "toSorted")) {
-      const reverse = name === "toReversed";
+    if ((readType === "bytes" || numericTyped(readType) || bigTyped(readType)) && (name === "toReversed" || name === "toSorted" || ["sort", "reverse"].includes(name) && typescript_default.isNewExpression(stripParens3(target.expression)))) {
+      const reverse = name === "toReversed" || name === "reverse";
       if (reverse && node.arguments.length) fail2(node, "toReversed takes no arguments");
       if (!reverse && node.arguments.length > 1) fail2(node, "toSorted takes at most a comparator");
       const input = expression(target.expression, locals);
@@ -104932,7 +104932,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const sorted = sortCall(update, locals, true);
       if (sorted?.statements) return sorted.statements;
       if (sorted) {
-        if (sorted.ir.input.kind !== "variable") fail2(update, "reordering a fresh array as a statement has no effect");
+        if (sorted.ir.input.kind !== "variable") return [{ kind: "let", name: "__tsr_unused" + chainCount++, type: sorted.type, mutable: false, value: sorted.ir }];
         return [{ kind: "expr", value: sorted.ir }];
       }
     }

@@ -5,12 +5,9 @@
 // Shapes the TypeScript had, which Rust's tools would remark on.
 #![allow(
     clippy::duplicated_attributes,
-    clippy::match_single_binding,
     clippy::no_effect,
     clippy::only_used_in_recursion,
     clippy::ptr_arg,
-    clippy::redundant_closure,
-    clippy::redundant_closure_call,
     clippy::unnecessary_operation,
     clippy::unnecessary_to_owned,
     clippy::useless_vec,
@@ -113,6 +110,7 @@ pub enum TextStatsTsrObject {
     },
 }
 
+#[allow(clippy::match_single_binding)]
 impl TextStatsTsrObject {
     pub fn ref_counts(&self) -> &Map<Vec<u16>, f64> {
         match self {
@@ -221,7 +219,11 @@ pub fn text_stats_new() -> TextStats {
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::never_loop)]
+#[allow(
+    clippy::redundant_closure,
+    clippy::redundant_closure_call,
+    clippy::never_loop
+)]
 pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     this.with_mut(|o| {
         *o.mut_lines() += 1.0;
@@ -266,15 +268,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
     clippy::almost_swapped,
     clippy::manual_clamp,
     clippy::branches_sharing_code,
-    clippy::useless_let_if_seq,
-    unreachable_patterns,
-    clippy::single_match,
-    clippy::single_match_else,
-    clippy::match_same_arms,
-    clippy::match_bool,
-    clippy::match_like_matches_macro,
-    clippy::collapsible_match,
-    clippy::redundant_pattern_matching
+    clippy::useless_let_if_seq
 )]
 pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
     let mut entries: Vec<WordCount> = Vec::new();
@@ -284,43 +278,16 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
             count,
         });
     }
-    entries = {
-        let items_0: Vec<WordCount> = ::core::mem::take(&mut entries);
-        let order_0 = __tsr_array_ops::timsort(items_0.len(), &mut |left_0: usize,
-                                                                    right_0: usize|
-         -> Result<
-            f64,
-            ::core::convert::Infallible,
-        > {
-            let a = &items_0[left_0];
-            let b = &items_0[right_0];
-            Ok({
-                {
-                    let choice = b.count - a.count;
-                    if choice != 0.0 && !choice.is_nan() {
-                        choice
-                    } else if a.word.as_slice() < b.word.as_slice() {
-                        -1_f64
-                    } else {
-                        1_f64
-                    }
-                }
-            })
-        });
-        let order_0 = match order_0 {
-            Ok(order) => order,
-            Err(never) => match never {},
-        };
-        let mut items_0: Vec<Option<WordCount>> = items_0.into_iter().map(Some).collect();
-        order_0
-            .iter()
-            .map(|&position| {
-                items_0[position]
-                    .take()
-                    .expect("each position appears once")
-            })
-            .collect::<Vec<WordCount>>()
-    };
+    entries = __tsr_array_ops::sorted_by(::core::mem::take(&mut entries), |a, b| {
+        let choice = b.count - a.count;
+        if choice != 0.0 && !choice.is_nan() {
+            choice
+        } else if a.word.as_slice() < b.word.as_slice() {
+            -1.0
+        } else {
+            1.0
+        }
+    });
     __tsr_array_ops::slice(entries.as_slice(), 0.0, limit)
 }
 

@@ -320,27 +320,25 @@ pub fn package_relationships(main_part: Vec<u16>, title: Vec<u16>) -> Result<Vec
     ];
     for (index_0, entry) in targets.iter().enumerate() {
         let index: f64 = index_0 as f64;
-        {
-            let type_: Vec<u16> = entry[0].clone();
-            let target: Vec<u16> = entry[1].clone();
-            let relationship: Node = document_create_element_ns(
-                &doc,
-                &Some(RELATIONSHIPS_NS.to_vec()),
-                &js!("Relationship").to_vec(),
-            )?;
-            element_set_attribute(
-                &relationship,
-                js!("Id").to_vec(),
-                &join_text!(js!("rId"), __tsr_int_ops::number_text(index + 1.0)),
-            )?;
-            element_set_attribute(&relationship, js!("Type").to_vec(), &type_)?;
-            element_set_attribute(
-                &relationship,
-                js!("Target").to_vec(),
-                &__tsr_text_ops::slice(target.as_slice(), 1.0, ::core::primitive::f64::INFINITY),
-            )?;
-            node_append_child(&root, &relationship)?;
-        }
+        let type_: Vec<u16> = entry[0].clone();
+        let target: Vec<u16> = entry[1].clone();
+        let relationship: Node = document_create_element_ns(
+            &doc,
+            &Some(RELATIONSHIPS_NS.to_vec()),
+            &js!("Relationship").to_vec(),
+        )?;
+        element_set_attribute(
+            &relationship,
+            js!("Id").to_vec(),
+            &join_text!(js!("rId"), __tsr_int_ops::number_text(index + 1.0)),
+        )?;
+        element_set_attribute(&relationship, js!("Type").to_vec(), &type_)?;
+        element_set_attribute(
+            &relationship,
+            js!("Target").to_vec(),
+            &__tsr_text_ops::slice(target.as_slice(), 1.0, ::core::primitive::f64::INFINITY),
+        )?;
+        node_append_child(&root, &relationship)?;
     }
     Ok(join_text!(
         DECLARATION.to_vec(),

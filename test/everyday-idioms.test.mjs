@@ -188,3 +188,21 @@ test('module constants with an assertion keep their value', t => {
     console.log(a, b, c, d, e, f);
   `);
 });
+
+test('sorting is one call, and callbacks of forEach are left with continue', t => {
+  const rust = script(t, `
+    interface P { name: string; age: number; tags: string[] }
+    const people: P[] = [{ name: 'b', age: 3, tags: [] }, { name: 'a', age: 3, tags: ['x'] }, { name: 'c', age: 1, tags: [] }];
+    const byAge = (x: P, y: P): number => x.age - y.age || (x.name < y.name ? -1 : 1);
+    console.log([...people].sort(byAge).map(p => p.name), [3, 1, 2].sort((a, b) => b - a), [3, NaN, 1].sort((a, b) => a - b), [1, 2, 3].sort(() => 0));
+    people.sort((x, y) => { if (x.age !== y.age) return y.age - x.age; for (const t of x.tags) if (t === 'x') return -1; return 1; });
+    console.log(people.map(p => p.name).join(), new Float64Array([3, 1, 2]).sort((a, b) => b - a), new Uint8Array([3, 1, 2]).sort());
+    try { [2, 1].sort((a, b) => { if (a < 5) throw new RangeError('no ' + a + b); return 0; }); } catch (e) { console.log((e as Error).message); }
+    const log: string[] = []; [5, 2, 9, 1].sort((a, b) => { log.push(a + ':' + b); return a - b; }); console.log(log.join(' '));
+    people.forEach(p => { for (const t of p.tags) { if (t === 'x') return; } log.push(p.name); }); console.log(log.length);
+    people.forEach((p, i) => { if (p.age === 1) return; log.push(p.name + i); }); new Map([['a', 1], ['b', 2]]).forEach((v, k) => { if (v === 1) return; log.push(k); });
+    console.log(log.slice(-3));
+  `);
+  assert.match(rust, /sorted_by\(vec!\[3\.0, 1\.0, 2\.0\], \|&a, &b\| b - a\)/u);
+  assert.match(rust, /if p\.age == 1\.0 \{\s*continue;/u);
+});

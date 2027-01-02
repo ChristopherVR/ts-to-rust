@@ -276,6 +276,16 @@ fn shapes(item: &str) -> Vec<&'static str> {
             "clippy::redundant_pattern_matching",
         ]);
     }
+    if item.split("loop {").skip(1).any(|body| {
+        body.trim_start()
+            .starts_with("let ::core::option::Option::Some(")
+    }) {
+        lints.push("clippy::while_let_loop");
+    }
+    // (A constant made when the modules load is `&*NAME` for a parameter of any type.)
+    if item.contains("(&*") {
+        lints.push("clippy::explicit_auto_deref");
+    }
     if item.contains("move |") || item.contains("|__") || calls_alone(item) {
         lints.extend([
             "clippy::redundant_closure",

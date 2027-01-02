@@ -168,6 +168,9 @@ release workflow uses it as the GitHub release notes.
 - `if (isNoted(item)) { const noted: Noted = item; ... }` converts the record to the narrower type. Such a program had its records
   held as dynamic values before.
 - `const key = 'name' as const` converts in a module that runs code when it loads.
+- A sort with a comparator is one call, `sorted_by(items, |a, b| b.age - a.age)`, where the whole sort was written out at each place.
+  The callback of a `forEach` is left with `continue` rather than by breaking out of a labelled block.
+- `new Float64Array(values).sort()` converts where its result is used.
 - Memory: an object that was only reached through another, such as in `yield this.child(0).label`, was kept for as long as
   the function waited, also where nothing else used it any more.
 - Code that an `import()` loads is no longer refused for what a method of another class with the same name does,
