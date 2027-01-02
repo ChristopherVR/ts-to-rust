@@ -39,7 +39,7 @@ pub(super) fn with_patterns(source: &str) -> String {
         {
             output.push_str(&in_item(item));
         } else {
-            output.push_str(item);
+            output.push_str(&eager(item, false));
         }
         rest = after;
     }
@@ -80,7 +80,7 @@ fn in_item(item: &str) -> String {
         }
         at = end;
     }
-    shorthand(&looped(&eager(&text)))
+    shorthand(&looped(&eager(&text, true)))
 }
 
 /// `text` with `while let Some(x) = y { … }` for `loop { let Some(x) = y else { break; }; … }`, where
@@ -145,18 +145,45 @@ fn shorthand(text: &str) -> String {
     output
 }
 
-/// `text` with `a.unwrap_or(b)` for `a.unwrap_or_else(|| b)`, now that `b` is only a variable.
-fn eager(text: &str) -> String {
+/// `text` with `a.unwrap_or(b)` for `a.unwrap_or_else(|| b)`, now that `b` is only a variable, or a
+/// constant in a variant (`NumberOrString::Number(9.0)`).
+/// (`names` is whether variables are given at once too.)
+fn eager(text: &str, names: bool) -> String {
     const LAZY: &str = ".unwrap_or_else(|| ";
     let mut parts = text.split(LAZY);
     let mut output = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         let end = word_end(part, 0);
-        let plain = end > 0 && part[end..].starts_with(')') && !part.as_bytes()[0].is_ascii_digit();
+        let plain = names
+            && end > 0
+            && part[end..].starts_with(')')
+            && !part.as_bytes()[0].is_ascii_digit()
+            || holds_constant(part);
         output.push_str(if plain { ".unwrap_or(" } else { LAZY });
         output.push_str(part);
     }
     output
+}
+
+/// Whether `text` starts with a number in an enum's variant, and the bracket after it.
+fn holds_constant(text: &str) -> bool {
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let path = &text[..open];
+    let variant = path.rsplit("::").next().unwrap_or_default();
+    path.contains("::")
+        && path.bytes().all(|byte| part_of_name(byte) || byte == b':')
+        && variant.starts_with(|first: char| first.is_ascii_uppercase())
+        && text[open + 1..]
+            .split_once(')')
+            .is_some_and(|(value, rest)| {
+                rest.starts_with(')')
+                    && value.starts_with(|first: char| first.is_ascii_digit() || first == '-')
+                    && value
+                        .bytes()
+                        .all(|byte| part_of_name(byte) || byte == b'.' || byte == b'-')
+            })
 }
 
 fn word_end(text: &str, at: usize) -> usize {
@@ -1073,6 +1100,35 @@ mod tests {
             "fn f() {\n    let x: ::core::option::Option<T> = g();\n    if x.is_none() {\n        return;\n    }\n    h(x.as_ref().expect(\"value is not undefined\"), x.clone().expect(\"value is not undefined\"));\n}\n",
             "fn f() {\n    let ::core::option::Option::Some(x) = g() else {\n        return;\n    };\n    h(&x, x.clone());\n}\n",
         );
+    }
+
+    #[test]
+    fn gives_constants_in_variants_at_once() {
+        for (text, expected) in [
+            ("a.unwrap_or_else(|| b)", "a.unwrap_or(b)"),
+            (
+                "a.unwrap_or_else(|| self::__tsr_union::U::Number(9.0))",
+                "a.unwrap_or(self::__tsr_union::U::Number(9.0))",
+            ),
+            (
+                "a.unwrap_or_else(|| U::Number(-1_f64)).b()",
+                "a.unwrap_or(U::Number(-1_f64)).b()",
+            ),
+            (
+                "a.unwrap_or_else(|| U::Number(f(9.0)))",
+                "a.unwrap_or_else(|| U::Number(f(9.0)))",
+            ),
+            (
+                "a.unwrap_or_else(|| ops::number(9.0))",
+                "a.unwrap_or_else(|| ops::number(9.0))",
+            ),
+            (
+                "a.unwrap_or_else(|| U::Number(9.0).text())",
+                "a.unwrap_or_else(|| U::Number(9.0).text())",
+            ),
+        ] {
+            assert_eq!(super::eager(text, true), expected);
+        }
     }
 
     #[test]
