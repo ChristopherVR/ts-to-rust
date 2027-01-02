@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.178
+
+- Read and write fields by methods, and write callbacks as iterator chains and counting loops as ranges (8e0d29d4)
+
+Built from main commit 8e0d29d44f41d8df262fcff5be5f597110bf56bc.
+
 ## Unreleased
 
 - The generated Rust is easier to read and to go on working in:
