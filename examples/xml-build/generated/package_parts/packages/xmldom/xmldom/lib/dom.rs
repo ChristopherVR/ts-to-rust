@@ -3623,9 +3623,9 @@ pub(super) fn node_lookup_prefix(
         let map: Option<SharedDict2> = el.as_ref().expect("value is not undefined").ns_map();
         // console.dir(map)
         if let Some(map) = &map {
-            for n in map.with(|o| o.ref_entries().keys()).as_slice().iter() {
+            for n in map.with(|o| o.ref_entries().keys()) {
                 if map.has(n.as_slice(), false)
-                    && has_own_3(map, n)
+                    && has_own_3(map, &n)
                     && map
                         .get(n.as_slice())
                         .flatten()
@@ -3633,7 +3633,7 @@ pub(super) fn node_lookup_prefix(
                         .map(|value| value.as_deref())
                         == Some(namespace_uri.as_deref())
                 {
-                    return Some(n.clone());
+                    return Some(n);
                 }
             }
         }

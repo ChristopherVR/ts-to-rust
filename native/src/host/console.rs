@@ -1366,6 +1366,17 @@ pub mod __tsr_host_console {
         }
     }
 
+    /// Whether `value` is, or holds, a bigint.
+    fn holds_bigint(value: &Value) -> bool {
+        match value {
+            Value::BigInt(_) => true,
+            Value::Keyed(_, item) => holds_bigint(item),
+            Value::Array(items) => items.iter().any(holds_bigint),
+            Value::Object(object) => object.fields.iter().any(|(_, value)| holds_bigint(value)),
+            _ => false,
+        }
+    }
+
     /// `util.format(first, ...rest)`.
     fn format(args: &[Arg]) -> Vec<u16> {
         let mut out = Vec::new();
@@ -1396,6 +1407,10 @@ pub mod __tsr_host_console {
                     assert!(
                         !matches!(next, 106 | 111) || !holds_error(value),
                         "%j and %o of an Error are unsupported"
+                    );
+                    assert!(
+                        next != 106 || !holds_bigint(value),
+                        "TypeError: Do not know how to serialize a BigInt"
                     );
                     match next {
                         // 's': numbers and bigints as `formatNumber` writes them, objects

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
-use super::paths::{part_of_name, skipped};
+use super::paths::{part_of_name, skipped, waits};
 use crate::types::Scalar;
 
 /// Methods a handle has already, from its type and the traits of the runtime, and those of a
@@ -580,6 +580,7 @@ fn without_steps(source: &str, used: &mut Used) -> String {
         }
         if source[at..].starts_with("{ let __tsr_index = ")
             && let Some((call, end)) = indexed(&source[at..], used)
+            && !waits(source, at + end)
         {
             result.push_str(&source[copied..at]);
             result.push_str(&call);
@@ -663,6 +664,8 @@ fn step(text: &str) -> Option<(String, usize)> {
     let name = &method[..end];
     if values.is_empty()
         || receiver == 0
+        // (What one value makes would be held while another waits.)
+        || values.iter().any(|(_, value)| value.contains(".await"))
         || name != "push"
             && !name.starts_with("set_")
             && !KEYED
@@ -734,7 +737,7 @@ fn indexed(text: &str, used: &mut Used) -> Option<(String, usize)> {
 }
 
 /// Where the statement at the start of `text` ends: at its `;`.
-fn statement_end(text: &str) -> Option<usize> {
+pub(super) fn statement_end(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let (mut at, mut depth) = (0, 0usize);
     while at < bytes.len() && (depth > 0 || bytes[at] != b';') {

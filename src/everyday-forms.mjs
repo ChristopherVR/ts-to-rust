@@ -54,7 +54,7 @@ import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { copiedInstances } from './instance-copies.mjs';
-import { chainedAssignments, dictionarySources } from './assignment-forms.mjs';
+import { chainedAssignments, constantKeys, dictionarySources, filledEntries, possibleMembers } from './assignment-forms.mjs';
 
 const K = ts.SyntaxKind;
 const bare = node => {
@@ -70,7 +70,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, intlTests, intlShapes];
+const FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, constantKeys, possibleMembers, intlTests, intlShapes];
 
 // Those for a program refused because of an object the console shows.
 export const SHOWN_FORMS = [shownArguments];

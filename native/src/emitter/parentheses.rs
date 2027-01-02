@@ -2,7 +2,7 @@
 //! whatever the operand is; this pass takes off those that change nothing: the code without them is
 //! parsed as the same expression.
 
-use super::paths::{part_of_name, runtime_module_end, skipped};
+use super::paths::{part_of_name, runtime_module_end, skipped, waits};
 
 const CAST: u8 = 12;
 const PRODUCT: u8 = 11;
@@ -260,6 +260,7 @@ fn without_braces(source: &str) -> String {
             || inner.contains("//")
             // (Without its braces, `Ok({ f()? })` would be `f()`, if both fail with one type.)
             || inner.ends_with('?') && source[..here].ends_with("Ok")
+            || waits(source, here + 1 + end + 1)
         {
             continue;
         }

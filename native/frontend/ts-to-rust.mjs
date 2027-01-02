@@ -31865,6 +31865,38 @@ function dictionarySources(node, list, { checker, isLibrary: isLibrary3 }) {
   });
   list.push({ start: at, end: node.end, text: lines.length === 1 || statementPlace2(node) ? lines.join(" ") : `{ ${lines.join(" ")} }` });
 }
+function filledEntries(node, list, { checker }) {
+  const call = typescript_default.isExpressionStatement(node) && strip5(node.expression);
+  if (!call || !typescript_default.isCallExpression(call) || call.questionDotToken || !typescript_default.isPropertyAccessExpression(call.expression) || call.expression.questionDotToken) return;
+  const given = strip5(call.expression.expression);
+  if (!typescript_default.isBinaryExpression(given) || ![K33.BarBarEqualsToken, K33.QuestionQuestionEqualsToken].includes(given.operatorToken.kind)) return;
+  const target = targetOf(given.left, checker);
+  const value = strip5(given.right);
+  const fresh2 = typescript_default.isArrayLiteralExpression(value) && !value.elements.length || typescript_default.isObjectLiteralExpression(value) && !value.properties.length || typescript_default.isNewExpression(value) && typescript_default.isIdentifier(value.expression) && ["Map", "Set"].includes(value.expression.text) && !value.arguments?.length;
+  if (!target || typescript_default.isIdentifier(target.node) || !fresh2) return;
+  const place = target.node.getText();
+  const text2 = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}!.${call.expression.name.text}${node.getSourceFile().text.slice(call.expression.end, call.end)};`;
+  list.push({ start: node.getStart(), end: node.end, text: statementPlace2(node) ? text2 : `{ ${text2} }` });
+}
+function constantKeys(node, list, { checker }) {
+  if (!typescript_default.isComputedPropertyName(node) || !typescript_default.isObjectLiteralExpression(node.parent.parent)) return;
+  const name = strip5(node.expression);
+  const member = typescript_default.isPropertyAccessExpression(name) && typescript_default.isIdentifier(name.expression) && symbolOf2(name, checker)?.flags & typescript_default.SymbolFlags.EnumMember;
+  if (!member) return;
+  const type = checker.getTypeAtLocation(name);
+  if (type.isStringLiteral() && type.value !== "__proto__") list.push({ start: node.getStart(), end: node.end, text: JSON.stringify(type.value) });
+  else if (type.isNumberLiteral() && type.value >= 0) list.push({ start: node.getStart(), end: node.end, text: String(type.value) });
+}
+function possibleMembers(node, list, { checker }) {
+  if (!typescript_default.isTypeReferenceNode(node) || !node.typeArguments?.some((argument) => argument.kind === K33.NeverKeyword)) return;
+  const type = checker.getTypeFromTypeNode(node);
+  if (!type.isUnion() || !type.types.every((part) => part.flags & typescript_default.TypeFlags.Object)) return;
+  const possible = type.types.filter((part) => !checker.getPropertiesOfType(part).some((property2) => !(property2.flags & typescript_default.SymbolFlags.Optional) && checker.getTypeOfSymbol(property2).flags & typescript_default.TypeFlags.Never));
+  if (!possible.length || possible.length === type.types.length) return;
+  const text2 = possible.map((part) => checker.typeToString(part, node, typescript_default.TypeFormatFlags.NoTruncation)).join(" | ");
+  if (text2.includes("import(")) return;
+  list.push({ start: node.getStart(), end: node.end, text: possible.length > 1 && !typescript_default.isTypeAliasDeclaration(node.parent) ? `(${text2})` : text2 });
+}
 
 // src/everyday-forms.mjs
 var K34 = typescript_default.SyntaxKind;
@@ -31880,7 +31912,7 @@ var outermost2 = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
-var FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, intlTests, intlShapes];
+var FORMS = [copiedInstances, widerRests, objectKeyLoops, checkedLists, missingObjects, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptySpreads, emptyArms, assignedCopies, anyFunctions, anyDates, plainConstants, restConstants, mixedLists, thisArguments, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, chainedAssignments, dictionarySources, filledEntries, constantKeys, possibleMembers, intlTests, intlShapes];
 var SHOWN_FORMS = [shownArguments];
 var SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
@@ -41398,7 +41430,7 @@ function createHost(ctx) {
         const hazards = shape ? ctx.inspectHazards(shape) : { json: ctx.bigTyped(read4.type) ? "a BigInt64Array or BigUint64Array" : void 0 };
         if (index > 0) {
           for (const [letters, hazard] of [["j", hazards.json], ["s", hazards.string], ["dif", hazards.number], ["o", hazards.hidden]]) {
-            if (hazard && may(letters) && !(hazard === "an Error" && specifiers === "all")) {
+            if (hazard && may(letters) && !(["an Error", "a bigint"].includes(hazard) && specifiers === "all")) {
               fail3(arg, `${what} output of ${hazard} after a format string that may convert it with %${[...letters].join(", %")} is unsupported`);
             }
           }
@@ -41502,6 +41534,12 @@ function createHost(ctx) {
     const type = checker.getTypeAtLocation(node);
     return /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(type.symbol?.name ?? "") && Boolean(type.symbol.declarations?.every((declaration) => declaration.getSourceFile().isDeclarationFile));
   }
+  function ofNodeTypes(callee) {
+    const named3 = typescript_default.isIdentifier(callee) || typescript_default.isPropertyAccessExpression(callee) && typescript_default.isIdentifier(callee.expression);
+    let symbol = named3 && checker.getSymbolAtLocation(callee);
+    if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    return Boolean(symbol?.declarations?.length) && symbol.declarations.every((declaration) => /\/@types\/node\/(?:fs|path|os|crypto|url)\.d\.ts$/u.test(declaration.getSourceFile().fileName.replaceAll("\\", "/")));
+  }
   function settled(node) {
     node = strip27(node);
     if (ctx.isPure(node) || typescript_default.isOmittedExpression(node) || typescript_default.isArrowFunction(node) || typescript_default.isFunctionExpression(node)) return true;
@@ -41520,6 +41558,9 @@ function createHost(ctx) {
     if (typescript_default.isTypeOfExpression(node) || typescript_default.isPropertyAccessExpression(node) || typescript_default.isNonNullExpression(node) || typescript_default.isAsExpression(node) || typescript_default.isSatisfiesExpression(node)) return settled(node.expression);
     if (typescript_default.isElementAccessExpression(node)) return settled(node.expression) && settled(node.argumentExpression);
     if (typescript_default.isCallExpression(node) && readingCall(node)) return true;
+    if (typescript_default.isCallExpression(node) && ofNodeTypes(strip27(node.expression))) {
+      return node.arguments.every((argument) => !typescript_default.isSpreadElement(argument) && scalar(argument) && settled(argument));
+    }
     if (typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node)) {
       const callee = strip27(node.expression);
       if (!typescript_default.isIdentifier(callee)) return false;
@@ -67070,7 +67111,7 @@ function spreadKeys(checker, files, source) {
   const declaration = symbol?.valueDeclaration;
   if (!declaration) return void 0;
   let keys;
-  if (typescript_default.isVariableDeclaration(declaration)) keys = constantKeys(checker, files, symbol);
+  if (typescript_default.isVariableDeclaration(declaration)) keys = constantKeys2(checker, files, symbol);
   else if (typescript_default.isParameter(declaration)) keys = parameterKeys(checker, files, symbol);
   if (!keys) return void 0;
   const type = checker.getTypeAtLocation(source);
@@ -67091,7 +67132,7 @@ function literalKeys3(checker, node) {
   }
   return keys.length ? keys : void 0;
 }
-function constantKeys(checker, files, symbol) {
+function constantKeys2(checker, files, symbol) {
   const declaration = symbol.valueDeclaration;
   if (!typescript_default.isIdentifier(declaration.name) || !declaration.initializer) return void 0;
   if (!(declaration.parent.flags & typescript_default.NodeFlags.Const) && assigned5(checker, files, symbol)) return void 0;
@@ -67125,7 +67166,7 @@ function parameterKeys(checker, files, symbol) {
         if (value && typescript_default.isIdentifier(value)) {
           const held = symbolOf4(checker, value);
           if (held?.valueDeclaration && typescript_default.isVariableDeclaration(held.valueDeclaration)) {
-            const found = constantKeys(checker, files, held);
+            const found = constantKeys2(checker, files, held);
             if (found && usedPlainly(checker, files, held, found)) given = found;
           }
         } else if (value) given = literalKeys3(checker, value);
@@ -80464,6 +80505,34 @@ function declarations2(list) {
   if ((list.flags & typescript_default.NodeFlags.BlockScoped) !== typescript_default.NodeFlags.Const) fail2(list, "only const declarations are supported");
   return list.declarations;
 }
+function constantBigint(node, read4) {
+  const isBigint = (side) => {
+    while (typescript_default.isParenthesizedExpression(side)) side = side.expression;
+    return typescript_default.isBigIntLiteral(side) || typescript_default.isIdentifier(side) || typescript_default.isPrefixUnaryExpression(side) && isBigint(side.operand) || typescript_default.isBinaryExpression(side) && isBigint(side.left) && isBigint(side.right);
+  };
+  const value = (side) => {
+    const constant = isBigint(side) ? read4(side) : void 0;
+    return constant?.type === "bigint" ? BigInt(constant.value) : void 0;
+  };
+  const made2 = (result2) => ({ type: "bigint", value: String(result2) });
+  if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K103.MinusToken && !typescript_default.isNumericLiteral(node.operand)) {
+    const operand = value(node.operand);
+    return operand === void 0 ? void 0 : made2(-operand);
+  }
+  if (!typescript_default.isBinaryExpression(node)) return void 0;
+  const apply = {
+    [K103.MinusToken]: (a, b) => a - b,
+    [K103.AsteriskToken]: (a, b) => a * b,
+    [K103.SlashToken]: (a, b) => b ? a / b : void 0,
+    [K103.PercentToken]: (a, b) => b ? a % b : void 0,
+    [K103.AsteriskAsteriskToken]: (a, b) => b >= 0n && b <= 4096n ? a ** b : void 0,
+    [K103.LessThanLessThanToken]: (a, b) => b >= 0n && b <= 4096n ? a << b : void 0
+  }[node.operatorToken.kind];
+  const left = apply && value(node.left);
+  const right = left === void 0 ? void 0 : value(node.right);
+  const result = right === void 0 ? void 0 : apply(left, right);
+  return result === void 0 ? void 0 : made2(result);
+}
 function leafLiteral(node) {
   if (typescript_default.isNumericLiteral(node)) return { type: "f64", value: numeric(node.getText(), node) };
   if (node.kind === K103.TrueKeyword || node.kind === K103.FalseKeyword) return { type: "bool", value: node.getText() };
@@ -80471,6 +80540,11 @@ function leafLiteral(node) {
   if (node.kind === K103.NullKeyword) return { type: "nullunit", value: "undefined" };
   if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K103.MinusToken && typescript_default.isNumericLiteral(node.operand)) {
     return { type: "f64", value: "-" + numeric(node.operand.getText(), node.operand) };
+  }
+  const digits = typescript_default.isPrefixUnaryExpression(node) && node.operator === K103.MinusToken ? node.operand : node;
+  if (typescript_default.isBigIntLiteral(digits)) {
+    const value = BigInt(digits.text.slice(0, -1).replaceAll("_", ""));
+    return { type: "bigint", value: String(digits === node ? value : -value) };
   }
   fail2(node, "module initializer only supports scalar literals, references, and finite numeric arithmetic");
 }
@@ -80895,6 +80969,8 @@ function analyzeProgram(input, project, options, types) {
           return analyze(source2, program2, unproven, true);
         } catch (failure) {
           if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("held: " + failure.message);
+          const written3 = failure.shownArguments && rewriteEverydayForms(program2, source2, host, errorsOf, SHOWN_FORMS);
+          if (written3) return convert2(written3.getSourceFile(input), written3);
         }
       }
       const all = claims && holdAll(source2, program2);
@@ -87653,6 +87729,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (typescript_default.isParenthesizedExpression(node)) return read4(node.expression);
       const constant = numericConstant(node);
       if (constant !== void 0) return { type: "f64", value: constant };
+      const bigint = constantBigint(node, read4);
+      if (bigint) return bigint;
       if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K103.AsteriskAsteriskToken) {
         return foldNumber(node, numberValue(node.left) ** numberValue(node.right));
       }
@@ -87700,6 +87778,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (lhs.type === "text" || rhs.type === "text") {
           return textUnits2(textValue2(lhs, node.left) + textValue2(rhs, node.right));
         }
+        if (lhs.type === "bigint" && rhs.type === "bigint") return { type: "bigint", value: String(BigInt(lhs.value) + BigInt(rhs.value)) };
         if (lhs.type !== "f64") fail2(node.left, "module arithmetic requires numbers, not coercion");
         if (rhs.type !== "f64") fail2(node.right, "module arithmetic requires numbers, not coercion");
         return foldNumber(node, Number(lhs.value) + Number(rhs.value));
@@ -93398,7 +93477,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return { t: "array", v: shape.t === "opt" && gaps.holdsGaps(defined) ? { t: "hole", v: shape.v } : shape };
     }
     if (dictOf(irType)) {
-      const element = checker.getIndexTypeOfType(defined, typescript_default.IndexKind.String);
+      const values = new Set(checker.getPropertiesOfType(defined).map((property2) => checker.getTypeOfSymbol(property2)));
+      const element = checker.getIndexTypeOfType(defined, typescript_default.IndexKind.String) ?? checker.getIndexTypeOfType(defined, typescript_default.IndexKind.Number) ?? (isEnumSymbol(defined.symbol) || values.size !== 1 ? void 0 : [...values][0]);
       if (!element && isEnumSymbol(defined.symbol)) return { t: "dict", v: { t: unionOf(dictOf(irType)) ? "union" : "text" } };
       if (!element) unsupported3("this dictionary");
       return { t: "dict", v: inspectShape(element, dictOf(irType), node) };

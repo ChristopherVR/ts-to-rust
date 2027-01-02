@@ -56,6 +56,40 @@ pub(super) const fn part_of_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
+/// Whether the statement with the code that ends at `at` waits after it: what that code makes
+/// without naming it is then held for as long, where nothing finds it that looks for cycles.
+/// (`true` also for some that do not.)
+pub(super) fn waits(text: &str, mut at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    while at < bytes.len() {
+        if let Some(end) = skipped(text, at) {
+            at = end;
+            continue;
+        }
+        match bytes[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                let rest = text[at + 1..].trim_start();
+                // (The end of a block, and not of the fields of a value.)
+                if depth == 0
+                    && !rest.starts_with(['.', '?', ',', ')', ']', '}', ';'])
+                    && !rest.starts_with("else")
+                {
+                    return false;
+                }
+            }
+            b';' if depth == 0 => return false,
+            b'.' if text[at..].starts_with(".await") => return true,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
 /// The end of the string, character, lifetime or comment at `at`, if there is one.
 pub(super) fn skipped(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();

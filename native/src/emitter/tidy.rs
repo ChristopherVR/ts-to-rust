@@ -2,40 +2,59 @@
 //! JavaScript's order.
 
 use super::classes::{is_chain, names};
-use super::paths::{part_of_name, skipped};
+use super::paths::{part_of_name, skipped, waits};
 
 /// `source` with these forms in their short way:
 ///
 /// - `{ let callee = f.clone(); (callee.0)(x)? }` as `f(x)?`
+/// - `{ let object = a.b(); object.c() }` as `a.b().c()`
 /// - `operand(key, |key| map.get(key))` as `map.get(key)`
 /// - `F { 0: Arc::new(closure), 1: Default::default(), 2: 0 }` as `F::new(Arc::new(closure))`
 /// - `Vec::<T>::new()` as `Vec::new()` where the type of the variable says `T`
+///
+/// A block lets go of what it names at its end. The blocks of a statement that waits stay for that.
 pub(super) fn tidy(source: &str) -> String {
+    tidied(source, false)
+}
+
+/// `source`, a part of a statement that waits after it if `waiting`.
+fn tidied(source: &str, waiting: bool) -> String {
     let bytes = source.as_bytes();
     let mut output = String::with_capacity(source.len());
     let (mut at, mut copied) = (0, 0);
+    // What the last text that is not blank ends with.
+    let mut last = b';';
     while at < bytes.len() {
         if let Some(end) = skipped(source, at) {
             at = end;
             continue;
         }
         let rest = &source[at..];
+        let waits = |len: usize| waiting || waits(source, at + len);
         let short = match bytes[at] {
-            b'{' => call(rest).or_else(|| lent(rest)),
+            b'{' => call(rest)
+                .or_else(|| lent(rest))
+                .or_else(|| member(rest, matches!(last, b'{' | b'}' | b';')))
+                // (A whole statement holds nothing after it.)
+                .filter(|(text, len)| text.ends_with(';') || !waits(*len)),
             b's' if !source[..at].bytes().last().is_some_and(part_of_name) => {
                 read(rest).or_else(|| function(rest))
             }
-            b':' if rest.starts_with(OK) => passed(rest),
+            b':' if rest.starts_with(OK) => passed(rest).filter(|(_, len)| !waits(*len)),
             b':' if rest.starts_with("::<") => typed(source, at),
             _ => None,
         };
         if let Some((text, len)) = short {
             output.push_str(&source[copied..at]);
             // (What is in it may hold more of them.)
-            output.push_str(&tidy(&text));
+            output.push_str(&tidied(&text, waits(len)));
+            last = text.bytes().last().unwrap_or(last);
             at += len;
             copied = at;
             continue;
+        }
+        if !bytes[at].is_ascii_whitespace() {
+            last = bytes[at];
         }
         at += 1;
     }
@@ -134,6 +153,25 @@ fn call(text: &str) -> Option<(String, usize)> {
         format!("{callee}{arguments}{thrown}"),
         text.len() - rest.len(),
     ))
+}
+
+/// What is read of, or done with, an object the block names first. (`statement`: nothing takes
+/// the value of the block.)
+fn member(text: &str, statement: bool) -> Option<(String, usize)> {
+    let body = text.strip_prefix("{ let __tsr_object")?;
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    let name = &text["{ let ".len()..][.."__tsr_object".len() + digits];
+    let body = body[digits..].strip_prefix(" = ")?;
+    let end = super::accessors::statement_end(body)?;
+    let value = &body[..end];
+    let whole = closed(text)?;
+    let used = body.get(end + 1..body.len() - (text.len() - whole))?;
+    let used = used.trim().strip_prefix(name)?;
+    let done = used.strip_suffix(';').filter(|_| statement).unwrap_or(used);
+    if !used.starts_with('.') || done.contains(';') || names(used, name) || !is_chain(value) {
+        return None;
+    }
+    Some((format!("{value}{used}"), whole + 1))
 }
 
 /// A call that only borrows the text it is given: `names.delete(js!("a"))`.
@@ -291,6 +329,31 @@ mod tests {
         }
         stays("{ let __tsr_callee = f.clone(); (__tsr_callee.0)({ f = g; 1 })? }");
         stays("{ let __tsr_callee = f.clone(); match (__tsr_callee.0)() {} }");
+    }
+
+    #[test]
+    fn keeps_blocks_where_a_statement_waits() {
+        let gives = |source: &str, expected: &str| assert_eq!(tidy(source), expected);
+        gives(
+            "let a = { let __tsr_object = this.child(0); __tsr_object.label() };",
+            "let a = this.child(0).label();",
+        );
+        gives(
+            "a(); { let __tsr_object2 = this.child(0); __tsr_object2.set_label(b); } c().await;",
+            "a(); this.child(0).set_label(b); c().await;",
+        );
+        gives(
+            "if a { { let __tsr_object = this.child(0); __tsr_object.label() } }\nlet b = c().await;",
+            "if a { this.child(0).label() }\nlet b = c().await;",
+        );
+        stays(
+            "match co.suspend({ let __tsr_object = this.child(0); __tsr_object.label() }).await { _ => {} }",
+        );
+        stays("f({ let __tsr_object = this.child(0); __tsr_object.label() }, p.await);");
+        stays("f(A { b: { let __tsr_object = this.child(0); __tsr_object.label() } }, p.await);");
+        stays(
+            "let a = { let __tsr_object = this.child(0); g(__tsr_object.label(), __tsr_object.id()) };",
+        );
     }
 
     #[test]

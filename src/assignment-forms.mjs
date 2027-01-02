@@ -3,6 +3,9 @@
 //   x = y = 3;                              y = 3; x = 3;
 //   const t = a[0] = b[2] = f();            const t = f(); b[2] = t; a[0] = t;
 //   Object.assign(d, a, b);                 for (const [k, v] of Object.entries(a)) d[k] = v; ..., of dictionaries
+//   (groups[k] ||= []).push(v);             groups[k] ||= []; groups[k]!.push(v);
+//   ok<T>(v: T): Result<T, never>           ok<T>(v: T): { ok: true; value: T }, the members an object can have
+//   { [Level.High]: 'h' }                   { 'HIGH': 'h' }, of an enum's member or another constant
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
@@ -122,4 +125,49 @@ export function dictionarySources(node, list, { checker, isLibrary }) {
     return `for (const [${key}, ${value}] of Object.entries(${missing ? `${source} ?? {}` : source})) ${target}[${key}] = ${value};`;
   });
   list.push({ start: at, end: node.end, text: lines.length === 1 || statementPlace(node) ? lines.join(' ') : `{ ${lines.join(' ')} }` });
+}
+
+// `(groups[k] ||= []).push(v)` as a statement: the entry is given its value first, then used.
+export function filledEntries(node, list, { checker }) {
+  const call = ts.isExpressionStatement(node) && strip(node.expression);
+  if (!call || !ts.isCallExpression(call) || call.questionDotToken || !ts.isPropertyAccessExpression(call.expression)
+      || call.expression.questionDotToken) return;
+  const given = strip(call.expression.expression);
+  if (!ts.isBinaryExpression(given) || ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken].includes(given.operatorToken.kind)) return;
+  const target = targetOf(given.left, checker);
+  const value = strip(given.right);
+  const fresh = ts.isArrayLiteralExpression(value) && !value.elements.length
+    || ts.isObjectLiteralExpression(value) && !value.properties.length
+    || ts.isNewExpression(value) && ts.isIdentifier(value.expression) && ['Map', 'Set'].includes(value.expression.text) && !value.arguments?.length;
+  if (!target || ts.isIdentifier(target.node) || !fresh) return;
+  const place = target.node.getText();
+  const text = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}!.${call.expression.name.text}`
+    + `${node.getSourceFile().text.slice(call.expression.end, call.end)};`;
+  list.push({ start: node.getStart(), end: node.end, text: statementPlace(node) ? text : `{ ${text} }` });
+}
+
+// `{ [Level.High]: 'h' }`: the key an enum's member or a constant names, written out.
+export function constantKeys(node, list, { checker }) {
+  if (!ts.isComputedPropertyName(node) || !ts.isObjectLiteralExpression(node.parent.parent)) return;
+  const name = strip(node.expression);
+  const member = ts.isPropertyAccessExpression(name) && ts.isIdentifier(name.expression)
+    && symbolOf(name, checker)?.flags & ts.SymbolFlags.EnumMember;
+  if (!member) return;
+  const type = checker.getTypeAtLocation(name);
+  if (type.isStringLiteral() && type.value !== '__proto__') list.push({ start: node.getStart(), end: node.end, text: JSON.stringify(type.value) });
+  else if (type.isNumberLiteral() && type.value >= 0) list.push({ start: node.getStart(), end: node.end, text: String(type.value) });
+}
+
+// `Result<T, never>`: the members of the union that an object can have (none has a property of
+// type `never`).
+export function possibleMembers(node, list, { checker }) {
+  if (!ts.isTypeReferenceNode(node) || !node.typeArguments?.some(argument => argument.kind === K.NeverKeyword)) return;
+  const type = checker.getTypeFromTypeNode(node);
+  if (!type.isUnion() || !type.types.every(part => part.flags & ts.TypeFlags.Object)) return;
+  const possible = type.types.filter(part => !checker.getPropertiesOfType(part).some(property =>
+    !(property.flags & ts.SymbolFlags.Optional) && checker.getTypeOfSymbol(property).flags & ts.TypeFlags.Never));
+  if (!possible.length || possible.length === type.types.length) return;
+  const text = possible.map(part => checker.typeToString(part, node, ts.TypeFormatFlags.NoTruncation)).join(' | ');
+  if (text.includes('import(')) return;
+  list.push({ start: node.getStart(), end: node.end, text: possible.length > 1 && !ts.isTypeAliasDeclaration(node.parent) ? `(${text})` : text });
 }

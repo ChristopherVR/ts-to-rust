@@ -382,3 +382,24 @@ let a = 0, b = 0; [a, b] = [b + 1, a + 2]; const q = { x: 1, y: 2 }; ({ x: q.x, 
 let c = 1; function swap(): void { [a, c] = [c, a]; } swap(); console.log(a, c); const l = [1, 2, 3]; for (const k of [0, 1]) { [l[k], l[2]] = [l[2]!, l[k]!]; } console.log(l);
   `);
 });
+
+test('the entries of a dictionary are taken as keys and values', t => {
+  const rust = script(t, `
+function f(d: Record<string, string>, o: { m: Record<string, number> }): string { let out = ''; for (const [k, v] of Object.entries(d)) { out += k + v; } for (const [k, v] of Object.entries(o.m)) { out += k; if (v > 1) continue; out += v; } for (const [, v] of Object.entries(d)) out += v; for (const [k] of Object.entries(d)) { d[k + '!'] = 'x'; } for (const e of Object.entries(d)) out += e[0]; Object.entries(o.m).forEach(([k, v]) => { if (v > 1) return; out += k; }); return out; }
+const o = { m: { a: 1 } as Record<string, number> }; const o2 = o; o2.m['b'] = 2; console.log(f({ a: 'b', '1': 'c' }, o));
+  `);
+  assert.match(rust, /for \(k, v\) in d\.(?:entries\(\)|with\(\|o\| o\.ref_entries\(\)\.entries\(\)\)) \{/u);
+  const more = script(t, `
+type P = { n: number }; function m(d: Record<string, number>, p: Record<string, P>, s: Record<string, string>): string { const a = Object.entries(d).map(([k, v]) => \`\${k}=\${v}\`); const b = Object.entries(p).map(([k, { n }]) => ({ k, n })).filter(x => x.n > 1).map(x => x.k); const c = Object.entries(s).map(([k]) => k.toUpperCase()); const e = Object.entries(s).map(([, v]) => { if (v === 'skip') return '-'; return v + v.length; }); const f = Object.entries(d).map(([k, v], i) => k + v * i); const g = Object.entries(d).filter(([, v]) => v > 1).map(([k]) => k); const h = new Map(Object.entries(d).map(([k, v]) => [v, k])); const q = Object.fromEntries(Object.entries(d).map(([k, v]) => [k + '_', v + 1])); const t = Object.entries(d).reduce((acc, [k, v]) => acc + k.length * v, 0); const z = Object.entries(d).sort(([, x], [, y]) => y - x).map(([k]) => k); const fs = Object.entries(d).map(([k, v]) => () => k + v); return [a, b, c, e, f, g, z, fs.map(x => x())].map(x => x.join()).join(';') + [...h.keys()] + JSON.stringify(q) + t; } console.log(m({ b: 1, a: 2, '3': 5 }, { x: { n: 1 }, y: { n: 2 } }, { q: 'w', r: 'skip' })); function bad(d: Record<string, number>): number[] { return Object.entries(d).map(([k, v]) => { if (v < 0) throw new Error(k); return v; }); } try { bad({ a: 1, no: -1 }); } catch (e) { console.log((e as Error).message, bad({ a: 4 })); }
+  `);
+  assert.match(more, /d\.entries\(\)\.into_iter\(\)\.map\(\|\(k, v\)\| join_text!\(/u);
+  assert.match(more, /for \(k, v\) in d\.entries\(\) \{/u);
+});
+
+test('loops over dictionaries keep what closures, labels and await use', t => {
+  script(t, `
+type V = { n: number }; function g(d: Record<string, V>, l: Record<string, string[]>): string { const out: string[] = []; const fs: (() => string)[] = []; for (const k of Object.keys(d)) { fs.push(() => k); out.push(k); } for (const v of Object.values(d)) v.n++; for (const [k, v] of Object.entries(d)) { v.n += 10; fs.push(() => k + v.n); } for (const list of Object.values(l)) { list.push('z'); out.push(list.join('+')); } outer: for (const [k, list] of Object.entries(l)) { for (const x of list) { if (x === 'q') continue outer; if (x === 'stop') break outer; out.push(k + x); } } for (let [k, n] of Object.entries({ a: 1, b: 2 } as Record<string, number>)) { k += '!'; n *= 2; out.push(k + n); } for (const _ of Object.keys(d)) out.push('.'); return out.concat(fs.map(f => f())).join(' '); }
+const d: Record<string, V> = { b: { n: 1 }, '7': { n: 2 } }; const l: Record<string, string[]> = { p: ['x', 'q', 'y'], r: ['w'], s: ['stop'], t: ['no'] }; console.log(g(d, l), d, l);
+async function h(d: Record<string, number>): Promise<number> { let t = 0; for (const [k, v] of Object.entries(d)) { await Promise.resolve(); t += v + k.length; } for (const k of Object.keys(d)) { t += await Promise.resolve(k.length); } return t; } h({ a: 1, bb: 2 }).then(t => console.log(t));
+  `);
+});

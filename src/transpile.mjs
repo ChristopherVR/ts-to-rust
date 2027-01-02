@@ -529,6 +529,38 @@ function declarations(list) {
   return list.declarations;
 }
 
+// `-3n` and `2n ** 64n` of constant bigints. (A division by zero, which throws, and results of a
+// size nobody writes as a constant are left to the program.)
+function constantBigint(node, read) {
+  const isBigint = side => {
+    while (ts.isParenthesizedExpression(side)) side = side.expression;
+    return ts.isBigIntLiteral(side) || ts.isIdentifier(side) || ts.isPrefixUnaryExpression(side) && isBigint(side.operand)
+      || ts.isBinaryExpression(side) && isBigint(side.left) && isBigint(side.right);
+  };
+  const value = side => {
+    const constant = isBigint(side) ? read(side) : undefined;
+    return constant?.type === 'bigint' ? BigInt(constant.value) : undefined;
+  };
+  const made = result => ({ type: 'bigint', value: String(result) });
+  if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken && !ts.isNumericLiteral(node.operand)) {
+    const operand = value(node.operand);
+    return operand === undefined ? undefined : made(-operand);
+  }
+  if (!ts.isBinaryExpression(node)) return undefined;
+  const apply = {
+    [K.MinusToken]: (a, b) => a - b,
+    [K.AsteriskToken]: (a, b) => a * b,
+    [K.SlashToken]: (a, b) => b ? a / b : undefined,
+    [K.PercentToken]: (a, b) => b ? a % b : undefined,
+    [K.AsteriskAsteriskToken]: (a, b) => b >= 0n && b <= 4096n ? a ** b : undefined,
+    [K.LessThanLessThanToken]: (a, b) => b >= 0n && b <= 4096n ? a << b : undefined,
+  }[node.operatorToken.kind];
+  const left = apply && value(node.left);
+  const right = left === undefined ? undefined : value(node.right);
+  const result = right === undefined ? undefined : apply(left, right);
+  return result === undefined ? undefined : made(result);
+}
+
 function leafLiteral(node) {
   if (ts.isNumericLiteral(node)) return { type: 'f64', value: numeric(node.getText(), node) };
   if (node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return { type: 'bool', value: node.getText() };
@@ -537,6 +569,11 @@ function leafLiteral(node) {
   if (node.kind === K.NullKeyword) return { type: 'nullunit', value: 'undefined' };
   if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken && ts.isNumericLiteral(node.operand)) {
     return { type: 'f64', value: '-' + numeric(node.operand.getText(), node.operand) };
+  }
+  const digits = ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken ? node.operand : node;
+  if (ts.isBigIntLiteral(digits)) {
+    const value = BigInt(digits.text.slice(0, -1).replaceAll('_', ''));
+    return { type: 'bigint', value: String(digits === node ? value : -value) };
   }
   fail(node, 'module initializer only supports scalar literals, references, and finite numeric arithmetic');
 }
@@ -1049,6 +1086,8 @@ function analyzeProgram(input, project, options, types) {
           return analyze(source, program, unproven, true);
         } catch (failure) {
           if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('held: ' + failure.message);
+          const written = failure.shownArguments && rewriteEverydayForms(program, source, host, errorsOf, SHOWN_FORMS);
+          if (written) return convert(written.getSourceFile(input), written);
         }
       }
       const all = claims && holdAll(source, program);
@@ -8760,6 +8799,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (ts.isParenthesizedExpression(node)) return read(node.expression);
       const constant = numericConstant(node);
       if (constant !== undefined) return { type: 'f64', value: constant };
+      const bigint = constantBigint(node, read);
+      if (bigint) return bigint;
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AsteriskAsteriskToken) {
         return foldNumber(node, numberValue(node.left) ** numberValue(node.right));
       }
@@ -8813,6 +8854,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         if (lhs.type === 'text' || rhs.type === 'text') {
           return textUnits(textValue(lhs, node.left) + textValue(rhs, node.right));
         }
+        if (lhs.type === 'bigint' && rhs.type === 'bigint') return { type: 'bigint', value: String(BigInt(lhs.value) + BigInt(rhs.value)) };
         if (lhs.type !== 'f64') fail(node.left, 'module arithmetic requires numbers, not coercion');
         if (rhs.type !== 'f64') fail(node.right, 'module arithmetic requires numbers, not coercion');
         return foldNumber(node, Number(lhs.value) + Number(rhs.value));
@@ -15297,7 +15339,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return { t: 'array', v: shape.t === 'opt' && gaps.holdsGaps(defined) ? { t: 'hole', v: shape.v } : shape };
     }
     if (dictOf(irType)) {
-      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      // (`Record<number, T>`, and `Record<Level, T>` of an enum of numbers, whose values have one type.)
+      const values = new Set(checker.getPropertiesOfType(defined).map(property => checker.getTypeOfSymbol(property)));
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String) ?? checker.getIndexTypeOfType(defined, ts.IndexKind.Number)
+        ?? (isEnumSymbol(defined.symbol) || values.size !== 1 ? undefined : [...values][0]);
       if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };

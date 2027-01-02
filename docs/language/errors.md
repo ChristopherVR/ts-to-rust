@@ -176,7 +176,7 @@ In a program that uses [interop packages](../modules/interop.md), a thrown class
 
 `error.stack` is the same text: the header as it is when the stack is first read (as in V8, which builds it then), and the `at <compiled>` line. It can be assigned, and `this.stack` set in a constructor. `Error.captureStackTrace` does nothing. Reading `stack` gives the header Node.js gives; code that parses frames gets the one line.
 
-A constant format string holding `%j` or `%o` before an Error fails at conversion; a format string only known when the program runs stops the program there if it holds one. Printing an error thrown by an interop package stops the program. `console.table` shows an error in a cell with the same frames line, so its column can be narrower than Node.js's.
+A constant format string holding `%j` or `%o` before an Error fails at conversion; a format string only known when the program runs stops the program there if it holds one (as does `%j` of a `bigint`, which Node.js throws a `TypeError` for). Printing an error thrown by an interop package stops the program. `console.table` shows an error in a cell with the same frames line, so its column can be narrower than Node.js's.
 
 ## Built-in RangeErrors
 

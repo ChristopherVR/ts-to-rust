@@ -224,7 +224,7 @@ Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`,
 
 `bigint` values are exact integers of any size (a runtime of their own, std-only, embedded in the output when used):
 
-- literals (decimal, hex, octal, binary, with `_` separators) and `bigint` module data, computed at compile time;
+- literals (decimal, hex, octal, binary, with `_` separators) and `bigint` module data and constants (`const LIMIT = 2n ** 64n`), computed at compile time;
 - `+ - * / % **`, `& | ^ ~ << >>` and unary `-`, with JavaScript's results: truncating division, a remainder with the sign of the dividend, two's complement bitwise operators and flooring right shifts; the compound forms (`+=`, `>>=`, ...) and `++`/`--` statements on `bigint` locals;
 - comparisons of two `bigint`s, and `<`, `<=`, `>`, `>=`, `==`, `!=` between a `bigint` and a `number` by exact mathematical value (`NaN` compares false); `===` between a `bigint` and a `number` is false;
 - truthiness (`0n` is falsy), `typeof`, `String(b)`, template literals, `b.toString(radix)`;

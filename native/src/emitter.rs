@@ -5,6 +5,7 @@ mod bigints;
 mod buffers;
 mod classes;
 mod clones;
+mod dict_loops;
 mod dynamic;
 mod dynamic_host;
 mod else_ifs;
@@ -3346,6 +3347,23 @@ impl<'m> Emitter<'m> {
             Stmt::ForEach {
                 input,
                 callback,
+                live: false,
+            } if callback.index.is_none()
+                && callback.accumulator.is_none()
+                && callback.other.is_none()
+                && self.entry_loop(
+                    input,
+                    callback.element.as_deref().unwrap_or_default(),
+                    &callback.body,
+                    scope,
+                    callback.result,
+                    depth,
+                    Some(self.loop_labels.get()),
+                    &[],
+                )? => {}
+            Stmt::ForEach {
+                input,
+                callback,
                 live,
             } => {
                 let label = self.loop_labels.get();
@@ -3506,7 +3524,10 @@ impl<'m> Emitter<'m> {
                 body,
                 labels,
             } if self
-                .spilled_loop(name, *mutable, input, body, labels, scope, result, depth)? => {}
+                .spilled_loop(name, *mutable, input, body, labels, scope, result, depth)?
+                || !*mutable
+                    && self
+                        .entry_loop(input, name, body, scope, result, depth, None, labels)? => {}
             Stmt::ForOf {
                 name,
                 mutable,
@@ -3589,6 +3610,16 @@ impl<'m> Emitter<'m> {
                             format!("self::__tsr_regex::matches(&__TSR_REGEX_{regex}, {searched})"),
                             false,
                         )
+                    }
+                    ty if !*mutable
+                        && matches!(input, Expr::DictKeys { .. } | Expr::DictValues { .. }) =>
+                    {
+                        // The list is the loop's own, and so is each element.
+                        let items = self
+                            .expression(input, scope)?
+                            .expect(ty, "iterated array")?;
+                        let element = ty.element().expect("keys and values are lists");
+                        (element, items, element.is_owned())
                     }
                     ty if !*mutable
                         && ty.element().is_some_and(Scalar::is_owned)
@@ -4209,6 +4240,70 @@ impl<'m> Emitter<'m> {
         outcome
     }
 
+    /// The pattern for the keys and the values of a dictionary that have a name, and the list of
+    /// those.
+    fn entry_source(
+        &self,
+        dict: &Expr,
+        key: Option<String>,
+        value: Option<String>,
+        scope: &Scopes,
+    ) -> Result<(String, String)> {
+        let (pattern, method) = match (key, value) {
+            (Some(key), Some(value)) => (format!("({key}, {value})"), "entries"),
+            (None, Some(value)) => (value, "values"),
+            (key, None) => (key.unwrap_or_else(|| "_".to_owned()), "keys"),
+        };
+        self.require_helpers(&["dict_order", "dict_keys", "dict_values", "dict_entries"]);
+        let list = match dict {
+            Expr::Load { target } => {
+                let read = |dict: &str| format!("{dict}.{method}()");
+                self.load_view(target, Vec::new(), read, scope)?.1
+            }
+            _ => format!("{}.{method}()", self.receiver(dict, scope)?.0),
+        };
+        Ok((pattern, list))
+    }
+
+    /// A loop over `Object.entries(d)` that names the key and the value of each first.
+    #[allow(clippy::too_many_arguments)]
+    fn entry_loop(
+        &self,
+        input: &Expr,
+        name: &str,
+        body: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        callback: Option<usize>,
+        labels: &[String],
+    ) -> Result<bool> {
+        let Expr::DictEntries { input, .. } = input else {
+            return Ok(false);
+        };
+        let Some(value) = self.expression_type(input, scope)?.dict_value() else {
+            return Ok(false);
+        };
+        let Some(entry) = dict_loops::named_entry(name, body, value) else {
+            return Ok(false);
+        };
+        if let Some(label) = callback {
+            self.loop_labels.set(label + 1);
+        }
+        self.map_loop(
+            input,
+            entry.key,
+            entry.value,
+            entry.body,
+            scope,
+            result,
+            depth,
+            callback.map(|label| (label, None)),
+            labels,
+        )?;
+        Ok(true)
+    }
+
     /// Map and Set borrow their entries. URLSearchParams yields owned pairs
     /// and a handle for the third forEach argument, so the list can change.
     #[allow(clippy::too_many_arguments)]
@@ -4229,8 +4324,13 @@ impl<'m> Emitter<'m> {
         let headers = ty == Scalar::host(crate::types::Host::Headers);
         let formdata = ty == Scalar::host(crate::types::Host::FormData);
         let host_pairs = params || headers || formdata;
+        let dictionary = ty.dict_value();
+        // (Whether each step gets a key and a value of its own.)
+        let owned = host_pairs || dictionary.is_some();
         let (key_ty, value_ty) = if host_pairs {
             (Scalar::Text, Some(Scalar::Text))
+        } else if dictionary.is_some() {
+            (Scalar::Text, dictionary)
         } else if let Some(key_ty) = ty.map_key() {
             if ty.is_set() && callback.is_some() {
                 (key_ty, Some(key_ty))
@@ -4243,18 +4343,25 @@ impl<'m> Emitter<'m> {
         if value.is_some() && value_ty.is_none() {
             return invalid("a Set has no separate values");
         }
-        if !host_pairs
+        if !owned
             && let Expr::Variable { name } = input
             && crate::effects::assigned_names(body).contains(name.as_str())
         {
             return invalid("a Map or Set cannot change while it is iterated");
         }
-        let used = crate::effects::used_names(body);
+        let mut used = crate::effects::used_names(body);
+        if dictionary.is_some() {
+            used.extend(crate::effects::nested_names(body));
+        }
         let owner = callback
             .and_then(|(_, name)| name)
             .filter(|name| used.contains(name.as_str()));
         let source = if host_pairs {
             self.expression(input, scope)?.rust
+        } else if dictionary.is_some() {
+            let named =
+                |name: Option<&String>| name.filter(|name| used.contains(name.as_str())).cloned();
+            self.entry_source(input, named(key), named(value), scope)?.1
         } else if owner.is_some() {
             self.record_borrow(input, scope)?
         } else {
@@ -4275,11 +4382,19 @@ impl<'m> Emitter<'m> {
                     Local {
                         ty,
                         mutable: false,
-                        borrowed: !host_pairs && ty.is_owned(),
+                        borrowed: !owned && ty.is_owned(),
                     },
                 )?;
                 let emitted = self.emitted_name(name, scope);
-                Ok(if host_pairs || ty.is_owned() {
+                if dictionary.is_some()
+                    && ty.is_owned()
+                    && let Some(last) = moves::last_use(body, name)
+                {
+                    self.moving
+                        .borrow_mut()
+                        .push((last as *const Stmt as usize, emitted.to_owned()));
+                }
+                Ok(if owned || ty.is_owned() {
                     emitted.to_owned()
                 } else {
                     format!("&{emitted}")
@@ -4305,6 +4420,17 @@ impl<'m> Emitter<'m> {
                     };
                     format!("for ({key}, {value}, {owner}) in ({source}).{iter}() {{")
                 }
+                Some(value_ty) if dictionary.is_some() => match (key, value) {
+                    (Some(_), Some(_)) => {
+                        let key = pattern(key, key_ty)?;
+                        let value = pattern(value, value_ty)?;
+                        format!("for ({key}, {value}) in {source} {{")
+                    }
+                    (None, Some(_)) => {
+                        format!("for {} in {source} {{", pattern(value, value_ty)?)
+                    }
+                    _ => format!("for {} in {source} {{", pattern(key, key_ty)?),
+                },
                 Some(_) if ty.is_set() => {
                     // Set.forEach supplies the same value as both value and key.
                     if key.is_some() && value.is_some() {
@@ -4843,6 +4969,11 @@ impl<'m> Emitter<'m> {
                 },
             ));
         }
+        // (A `for` takes the list as it is.)
+        let body = match input {
+            Expr::DictEntries { .. } => body.replacen(".into_iter() {\n", " {\n", 1),
+            _ => body,
+        };
         let mut text = String::from("{\n");
         // Resolve the callback's array before evaluating a reducer's seed.
         if !receiver.is_empty() {
@@ -6366,9 +6497,52 @@ impl<'m> Emitter<'m> {
         {
             return invalid("a callback cannot change the array it iterates");
         }
-        let used = crate::effects::used_names(&callback.body);
+        // `Object.entries(d).map(([k, v]) => ..)` takes the key and the value of each.
+        let entry = match (input, &callback.element) {
+            (Expr::DictEntries { input: held, .. }, Some(element))
+                if op == Some(CallbackOp::Map)
+                    && callback.index.is_none()
+                    && callback.accumulator.is_none()
+                    && callback.other.is_none() =>
+            {
+                match self.expression_type(held, scope)?.dict_value() {
+                    Some(value_ty) => dict_loops::named_entry(element, &callback.body, value_ty)
+                        .map(|entry| (&**held, entry, value_ty)),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let (statements, element_name) = match &entry {
+            Some((_, entry, _)) => (entry.body, None),
+            None => (callback.body.as_slice(), callback.element.as_ref()),
+        };
+        let mut used = crate::effects::used_names(statements);
         let mut inner = scope.clone();
         inner.enter();
+        let pair = match entry {
+            Some((held, entry, value_ty)) => {
+                used.extend(crate::effects::nested_names(statements));
+                let mut bind = |name: Option<&String>, ty: Scalar| -> Result<Option<String>> {
+                    let Some(name) = name.filter(|name| used.contains(name.as_str())) else {
+                        return Ok(None);
+                    };
+                    self.bind_local(
+                        &mut inner,
+                        name,
+                        Local {
+                            ty,
+                            mutable: false,
+                            borrowed: false,
+                        },
+                    )?;
+                    Ok(Some(self.emitted_name(name, &inner).to_owned()))
+                };
+                let (key, value) = (bind(entry.key, Scalar::Text)?, bind(entry.value, value_ty)?);
+                Some(self.entry_source(held, key, value, scope)?)
+            }
+            None => None,
+        };
         // A shared array the callback may change: its handle, evaluated once before the loop.
         let live_source = if live_handle {
             let Expr::Load { target } = input else {
@@ -6440,7 +6614,7 @@ impl<'m> Emitter<'m> {
         let mut item = format!("__tsr_item_{label}");
         let position = format!("__tsr_index_{label}");
         let mut prologue = Vec::new();
-        if let Some(name) = &callback.element
+        if let Some(name) = element_name
             && used.contains(name.as_str())
         {
             self.bind_local(
@@ -6492,12 +6666,11 @@ impl<'m> Emitter<'m> {
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);
-            let qualifier =
-                if crate::effects::assigned_names(&callback.body).contains(name.as_str()) {
-                    "mut "
-                } else {
-                    ""
-                };
+            let qualifier = if crate::effects::assigned_names(statements).contains(name.as_str()) {
+                "mut "
+            } else {
+                ""
+            };
             prologue.push(format!(
                 "let {qualifier}{emitted}: {} = __tsr_acc_{label};",
                 callback.result
@@ -6508,13 +6681,13 @@ impl<'m> Emitter<'m> {
             .borrow_mut()
             .push(CallbackFrame { label, void });
         // A body ending in `return` is written with tail expressions, like a function body.
-        let tail = !void && returns_in_tail(&callback.body);
+        let tail = !void && returns_in_tail(statements);
         let outcome = self.callback_frame(|| {
             if tail {
-                self.tail(&callback.body, &mut inner, callback.result, depth + 3)
+                self.tail(statements, &mut inner, callback.result, depth + 3)
             } else {
                 self.statements(
-                    &callback.body,
+                    statements,
                     &mut inner,
                     callback.result,
                     depth + 3,
@@ -6538,6 +6711,8 @@ impl<'m> Emitter<'m> {
             } else {
                 (item.clone(), elements.clone())
             }
+        } else if let Some((pattern, source)) = pair {
+            (pattern, format!("{source}.into_iter()"))
         } else if mapping {
             let source = self.expression(input, scope)?.rust;
             let step = format!("__tsr_step_{label}");
@@ -6606,7 +6781,7 @@ impl<'m> Emitter<'m> {
         };
         let block = if void {
             format!("{labeled}{{\n{body}{pad2}}}")
-        } else if tail || self.leaves(&callback.body) {
+        } else if tail || self.leaves(statements) {
             // (A comment of its own goes before the `let`.)
             let (notes, single) = body
                 .trim()
@@ -9667,26 +9842,21 @@ impl<'m> Emitter<'m> {
                     };
                     format!("{name} {{ {key}: __tsr_key, {value}: __tsr_value }}")
                 };
-                self.require_helpers(&["dict_order", "dict_keys", "dict_values"]);
+                self.require_helpers(&["dict_order", "dict_keys", "dict_values", "dict_entries"]);
                 let pairs = |dict: &str| {
                     format!(
-                        "{{ let __tsr_dict = {dict}; ::std::iter::Iterator::collect::<::std::vec::Vec<_>>(::std::iter::Iterator::map(::std::iter::IntoIterator::into_iter(__tsr_dict.keys()).zip(__tsr_dict.values()), |(__tsr_key, __tsr_value)| {pair})) }}"
+                        "{dict}.entries().into_iter().map(|(__tsr_key, __tsr_value)| {pair}).collect::<::std::vec::Vec<_>>()"
                     )
                 };
                 if let Expr::Load { target } = &**input {
-                    let (_, rust) = self.load_view(
-                        target,
-                        Vec::new(),
-                        |dict| pairs(&format!("&{dict}")),
-                        scope,
-                    )?;
+                    let (_, rust) = self.load_view(target, Vec::new(), pairs, scope)?;
                     (*ty, rust)
                 } else {
                     let (dict, dict_ty) = self.receiver(input, scope)?;
                     if dict_ty.dict_value().is_none() {
                         return invalid("Object.entries requires a dictionary");
                     }
-                    (*ty, pairs(&lend(&dict)))
+                    (*ty, pairs(&dict))
                 }
             }
             Expr::DictKeys { input } | Expr::DictValues { input } => {
@@ -12779,6 +12949,9 @@ impl<'m> Emitter<'m> {
                     });
                     let value = match call {
                         Some(path) => format!("({value}).unwrap_or_else({path})"),
+                        None if default == "::std::vec![]" => {
+                            format!("({value}).unwrap_or_default()")
+                        }
                         None if default.contains(['[', '{', '!'])
                             || default.match_indices('(').any(|(at, _)| {
                                 default[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
@@ -13080,7 +13253,13 @@ fn in_closure(rust: &str) -> bool {
             .any(|word| {
                 matches!(
                     word,
-                    "return" | "break" | "continue" | "await" | "panic" | "unreachable"
+                    "__tsr_catch"
+                        | "return"
+                        | "break"
+                        | "continue"
+                        | "await"
+                        | "panic"
+                        | "unreachable"
                 )
             })
 }
@@ -15653,7 +15832,13 @@ fn iterator_chain(
         None => pattern,
     };
     let name = element.trim_start_matches('&');
-    let shown = if uses(name, value) { element } else { "_" };
+    // (`(key, value)` names two.)
+    let mut names = name.trim_matches(['(', ')']).split(", ");
+    let shown = if names.any(|name| uses(name, value)) {
+        element
+    } else {
+        "_"
+    };
     let pick = |by_reference: bool| {
         let lent = |pattern: &str| {
             if by_reference && pattern != "_" {

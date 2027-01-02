@@ -1093,7 +1093,9 @@ impl<'m> Emitter<'m> {
                         let temp = self.fresh_local_name("__tsr_object", scope);
                         let value = self.expression(object, scope)?.rust;
                         let statement = format!("let {temp} = {value};");
-                        direct = Some(value).filter(|value| is_chain(value));
+                        // (Where a body waits, the object may be held for as long: see `tidy`.)
+                        direct = Some(value)
+                            .filter(|value| is_chain(value) && self.suspending.borrow().is_empty());
                         (vec![statement], temp)
                     }
                 };

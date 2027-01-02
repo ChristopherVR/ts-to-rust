@@ -4642,8 +4642,8 @@ export function createHost(ctx) {
         if (index > 0) {
           for (const [letters, hazard] of [['j', hazards.json], ['s', hazards.string], ['dif', hazards.number], ['o', hazards.hidden]]) {
             // A format string only known when the program runs refuses `%j` and `%o` of an
-            // Error then (native/src/host/console.rs).
-            if (hazard && may(letters) && !(hazard === 'an Error' && specifiers === 'all')) {
+            // Error, and `%j` of a bigint, then (native/src/host/console.rs).
+            if (hazard && may(letters) && !(['an Error', 'a bigint'].includes(hazard) && specifiers === 'all')) {
               fail(arg, `${what} output of ${hazard} after a format string that may convert it with %${[...letters].join(', %')} is unsupported`);
             }
           }
@@ -4729,6 +4729,14 @@ export function createHost(ctx) {
       && Boolean(type.symbol.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile));
   }
 
+  function ofNodeTypes(callee) {
+    const named = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression);
+    let symbol = named && checker.getSymbolAtLocation(callee);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    return Boolean(symbol?.declarations?.length) && symbol.declarations.every(declaration =>
+      /\/@types\/node\/(?:fs|path|os|crypto|url)\.d\.ts$/u.test(declaration.getSourceFile().fileName.replaceAll('\\', '/')));
+  }
+
   function settled(node) {
     node = strip(node);
     if (ctx.isPure(node) || ts.isOmittedExpression(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
@@ -4750,6 +4758,10 @@ export function createHost(ctx) {
         || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return settled(node.expression);
     if (ts.isElementAccessExpression(node)) return settled(node.expression) && settled(node.argumentExpression);
     if (ts.isCallExpression(node) && readingCall(node)) return true;
+    // (Node.js's own functions, given text and numbers, know none of the program's objects.)
+    if (ts.isCallExpression(node) && ofNodeTypes(strip(node.expression))) {
+      return node.arguments.every(argument => !ts.isSpreadElement(argument) && scalar(argument) && settled(argument));
+    }
     if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
       const callee = strip(node.expression);
       if (!ts.isIdentifier(callee)) return false;

@@ -423,6 +423,48 @@ fn borrows(text: &str, uses: &[Use]) -> Option<bool> {
     (!uses.is_empty() && !(borrowed && text.contains("move |"))).then_some(borrowed)
 }
 
+/// Whether the variable `name` may be read after a test at `at` whose branches end at `end`: later
+/// in the function, or at the next turn of a loop it is declared outside of. (A branch that leaves
+/// may take its value then, and a pattern, which takes it at the test, may not.)
+fn read_later(text: &str, at: usize, end: usize, name: &str) -> bool {
+    let mentioned = |from: usize, to: usize| {
+        let mut at = from;
+        while at < to {
+            if let Some(end) = skipped(text, at) {
+                at = end;
+            } else if part_of_name(text.as_bytes()[at]) {
+                let end = word_end(text, at);
+                if &text[at..end] == name && !other_name(text, at, end) {
+                    return true;
+                }
+                at = end;
+            } else {
+                at += 1;
+            }
+        }
+        false
+    };
+    let declaration = format!("{name}: ");
+    let declared = text[..at]
+        .rmatch_indices(&declaration)
+        .map(|(found, _)| found)
+        .find(|found| !text[..*found].bytes().last().is_some_and(part_of_name))
+        .unwrap_or(0);
+    // (A number or boolean is copied, and stays.)
+    let ty = &text[(declared + declaration.len()).min(at)..at];
+    if ["f64>", "bool>"].iter().any(|held| {
+        ty.strip_prefix("::core::option::Option<")
+            .is_some_and(|ty| ty.starts_with(held))
+    }) {
+        return false;
+    }
+    let between = &text[declared..at];
+    let repeated = ["loop {", "while ", "for "]
+        .iter()
+        .any(|word| between.contains(word));
+    repeated || mentioned(end, text.len())
+}
+
 /// How the pattern takes the variable `name`, which is declared before `at`.
 fn taken(
     text: &str,
@@ -475,6 +517,9 @@ fn with_value(text: &str, at: usize) -> Option<(usize, usize, String)> {
         };
         let found = uses(yes, name)?;
         let borrowed = borrows(yes, &found)?;
+        if !borrowed && read_later(text, at, to + 1, name) {
+            return None;
+        }
         let value = taken(text, at, name, borrowed, filter)?;
         let yes = named(yes, name, &found, borrowed);
         return Some((
@@ -512,6 +557,9 @@ fn with_value(text: &str, at: usize) -> Option<(usize, usize, String)> {
         let Some(borrowed) = borrows(&covered, &found) else {
             continue;
         };
+        if !borrowed && read_later(text, at, close, name) {
+            continue;
+        }
         let Some(value) = taken(text, at, name, borrowed, filter) else {
             continue;
         };
@@ -570,7 +618,7 @@ fn filter_free(test: &str) -> bool {
 
 /// Whether `text` can be the body of a closure: it stays in the function it is in.
 fn stays(text: &str) -> bool {
-    !["?", "return", "break", "continue", ".await"]
+    !["?", "return", "break", "continue", ".await", "__tsr_catch!"]
         .iter()
         .any(|word| text.contains(word))
 }
@@ -600,7 +648,10 @@ fn whole_value(name: &str, value: &Taken, yes: &str, no: &str) -> Option<String>
         }
         return Some(if given == name {
             held
-        } else if given == format!("{name}.clone()") && borrowed {
+        } else if borrowed
+            && (given == format!("{name}.clone()")
+                || given == format!("::std::borrow::ToOwned::to_owned({name})"))
+        {
             copy()
         } else {
             format!("{held}.map(|{name}| {given})")
@@ -611,7 +662,9 @@ fn whole_value(name: &str, value: &Taken, yes: &str, no: &str) -> Option<String>
         true if yes == format!("{name}.clone()") => copy(),
         _ => return None,
     };
-    Some(if no.contains(['(', '{', '!']) {
+    Some(if no == "::std::vec![]" {
+        format!("{held}.unwrap_or_default()")
+    } else if no.contains(['(', '{', '!']) {
         format!("{held}.unwrap_or_else(|| {no})")
     } else {
         format!("{held}.unwrap_or({no})")
@@ -766,11 +819,14 @@ fn without_value(text: &str, at: usize) -> Option<(usize, usize, String)> {
         if !copied && tested.iter().any(|one| one.read == Read::Value) {
             return None;
         }
+        let clones = tested.iter().any(|one| one.read == Read::Clone);
         let tested = negated(&named(&rest, name, &tested, true));
         filter = Some(Filter::Other(match filter {
             Some(_) => format!("|{name}| !{name}.is_empty() && {tested}"),
             None if copied && borrowed => format!("|&&{name}| {tested}"),
             None if copied => format!("|&{name}| {tested}"),
+            // (The filter of a borrowed option gets a reference to one, whose copy is no value.)
+            None if borrowed && clones => format!("|&{name}| {tested}"),
             None => format!("|{name}| {tested}"),
         }));
     }
@@ -873,6 +929,16 @@ fn negated(test: &str) -> String {
     {
         return format!("!{test}");
     }
+    // `f(x)` for `!(!f(x))`.
+    if let Some(call) = test.strip_prefix('!')
+        && let Some(open) = call.find('(')
+        && call[..open]
+            .bytes()
+            .all(|byte| part_of_name(byte) || matches!(byte, b':' | b'.'))
+        && closing(call, open) == Some(call.len() - 1)
+    {
+        return call.to_owned();
+    }
     format!("!({test})")
 }
 
@@ -900,6 +966,18 @@ mod tests {
         becomes(
             "fn f(x: ::core::option::Option<f64>) {\n    if (a) && (x.is_some()) && (x.expect(\"value is not undefined\") > 1.0) {\n        g(x.expect(\"value is not undefined\"));\n    } else { h(x); }\n}\n",
             "fn f(x: ::core::option::Option<f64>) {\n    if (a) && let ::core::option::Option::Some(x) = x && (x > 1.0) {\n        g(x);\n    } else { h(x); }\n}\n",
+        );
+    }
+
+    #[test]
+    fn keeps_a_value_that_is_read_again() {
+        const FOUND: &str = "fn f() { let x: ::core::option::Option<A> = g(); ";
+        const TAKEN: &str = "if x.is_some() && a { return x.expect(\"value is not undefined\"); }";
+        stays(&format!("{FOUND}{TAKEN} if x.is_some() {{ h(); }} }}"));
+        stays(&format!("{FOUND}loop {{ {TAKEN} }} }}"));
+        becomes(
+            &format!("{FOUND}{TAKEN} h() }}"),
+            "fn f() { let x: ::core::option::Option<A> = g(); if let ::core::option::Option::Some(x) = x && (a) { return x; } h() }",
         );
     }
 
@@ -970,6 +1048,10 @@ mod tests {
             (
                 "if x.is_none() || x^ > 2.0 || b",
                 "let ::core::option::Option::Some(x) = x.as_ref().filter(|&&x| !((x > 2.0) || (b))) else",
+            ),
+            (
+                "if !x.is_some() || !h(x.clone()^)",
+                "let ::core::option::Option::Some(x) = x.as_ref().filter(|&x| h(x.clone())) else",
             ),
         ] {
             becomes(

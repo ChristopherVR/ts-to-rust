@@ -247,6 +247,13 @@ pub mod __tsr_dict {
         }
 
         // @end-helper
+        // @helper dict_entries
+        /// The keys with their values, in the order of `keys`.
+        pub fn entries(&self) -> Vec<(Vec<u16>, T)> {
+            self.keys().into_iter().zip(self.values()).collect()
+        }
+
+        // @end-helper
         // @helper dict_values
         pub fn values(&self) -> Vec<T> {
             self.ints

@@ -45,6 +45,8 @@ release workflow uses it as the GitHub release notes.
     another that calls it. One that has to differ keeps the names of the parameters.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), the runtime's common types are imported
     (`Error`, `Date`, `Map`), numbers are `3.0`, and lints the program's shapes would raise are allowed once for the file.
+  - Loops over `Object.entries(d)`, `Object.keys(d)` and `Object.values(d)` are `for (k, v) in d.entries()`, `for k in d.keys()` and
+    `for v in d.values()`, and `.map(([k, v]) => ..)` is `d.entries().into_iter().map(|(k, v)| ..)`.
 - Converting is faster in two cases that took minutes: `Intl.NumberFormat` with a locale and a currency both chosen when the
   program runs (2 minutes the first time, now 80 seconds, and 3 seconds from then on: what Node.js's locale data gives is kept
   for the next run), and long `else if` ladders (a thousand of them took 2 minutes, now 30 seconds).
@@ -153,6 +155,12 @@ release workflow uses it as the GitHub release notes.
 - Modules that only give a program types are set aside before its `--compile-package` packages are typed, not
   after. Files that take a type from a large project convert in about half the time, and package code only
   such modules call is left out of the Rust.
+- More everyday code converts: `(groups[key] ||= []).push(item)`, members of enums as keys of object literals,
+  `Result<T, never>` and other types that leave out a case, `bigint` constants of a module (`const LIMIT = 2n ** 64n`), a
+  `bigint` after text in `console.log`, printing a `Record<number, T>`, and printing an object before `existsSync(file)` or
+  another function of `node:fs`, `node:path`, `node:os`, `node:crypto` or `node:url` that is given text and numbers.
+- Memory: an object that was only reached through another, such as in `yield this.child(0).label`, was kept for as long as
+  the function waited, also where nothing else used it any more.
 - Code that an `import()` loads is no longer refused for what a method of another class with the same name does,
   where the class it calls has a private or protected member.
 - A program refused for code that `import()` would run later, or for a module it does not have, is refused at once, not after

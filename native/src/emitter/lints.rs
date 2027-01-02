@@ -260,6 +260,9 @@ fn shapes(item: &str) -> Vec<&'static str> {
     if item.contains(".unwrap_or_else(|| ") {
         lints.push("clippy::unnecessary_lazy_evaluations");
     }
+    if item.contains("::None.unwrap_or") || item.contains("::None).unwrap_or") {
+        lints.push("clippy::unnecessary_literal_unwrap");
+    }
     if item.contains("match ") {
         lints.extend([
             "unreachable_patterns",
