@@ -292,6 +292,47 @@ test('Object.hasOwn with a number key', t => compareStrings(t, C14, ['f']));
 test('Pick of a class is an instance of it', t => compareStrings(t, PICKED_CLASS, ['f']));
 test('Pick of an interface keeps its methods', t => compareStrings(t, PICKED, ['f', 'g']));
 
+// A property that is `null` is there; one that is missing is not.
+const NULL_IS_THERE = `
+interface User { name: string; email: string | null; age?: number; nick?: string | null }
+const users: User[] = [{ name: 'a', email: null }, { name: 'b', email: 'e', age: 2, nick: null }];
+const find = (name: string) => users.find(user => user.name === name);
+const show = (value: string | null | undefined): string => value === null ? 'null' : value === undefined ? 'undefined' : value;
+export function f(): string {
+  return users.map(user => Object.keys(user).join('/') + ['email' in user, Object.hasOwn(user, 'email'), 'nick' in user, 'age' in user].join()
+    + Object.keys({ ...user, age: 1 }).join('/')).join(';');
+}
+export function g(): string {
+  return [show(find('a')?.email), show(find('z')?.email), show(find('b')?.email), show(users[1]?.nick), show(users[5]?.nick),
+    String(find('a')?.email === null), String(find('z')?.email === null), String(find('b')?.email?.length)].join();
+}
+`;
+const NULL_IN_VARIANTS = `
+type Reply = { Ok: string | null } | { Err: string };
+const replies: Reply[] = [{ Ok: null }, { Err: 'bad' }, { Ok: 'x' }];
+type Event = { type: 'A'; s: string | null; n?: number | null } | { type: 'B' } | { type: 'C'; s: string };
+const events: Event[] = [{ type: 'A', s: null }, { type: 'A', s: 'x', n: null }, { type: 'B' }, { type: 'C', s: 'c' }, { type: 'A', s: 'y', n: 3 }];
+export function f(): string { return replies.map(reply => 'Ok' in reply ? 'ok ' + reply.Ok : 'err ' + reply.Err).join(); }
+export function g(): string { return JSON.stringify(events) + events.map(event => Object.keys(event).join('/') + ('s' in event) + ('n' in event)).join(); }
+export function h(): string {
+  return events.filter(event => event.type === 'A').map(event => (event.s === null ? 'null' : event.s) + (event.n === null ? 'N' : event.n === undefined ? 'U' : event.n)).join()
+    + events.filter(event => event.type !== 'B').map(event => event.s ?? '-').join();
+}
+`;
+const FILTERED_UNIONS = `
+const STYLES = [{ id: 'solid', label: 'Solid' }, { id: 'air', label: 'Air', extra: 2 }, { id: 'up', label: 'Up', size: { w: 1 } }] as const;
+type Result = { ok: true; v: number } | { ok: false; e: string };
+const results: Result[] = [{ ok: true, v: 1 }, { ok: false, e: 'x' }];
+export function f(): string {
+  return STYLES.filter(s => 'extra' in s).map(s => s.extra + 1).join() + STYLES.filter(s => 'size' in s).map(s => s.size.w).join()
+    + STYLES.filter(s => s.id !== 'up').find(s => s.label === 'Air')?.id + STYLES.filter(s => 'extra' in s).reduce((sum, s) => sum + s.extra, 0);
+}
+export function g(): string { return results.filter(r => r.ok).map(r => r.v).join() + results.filter(r => !r.ok).map(r => r.e).join(); }
+`;
+test('a property that is null is there, and an optional chain tells it from a missing object', t => compareStrings(t, NULL_IS_THERE, ['f', 'g']));
+test('null in a property of some members of a union', t => compareStrings(t, NULL_IN_VARIANTS, ['f', 'g', 'h']));
+test('filter narrows a union of object types to some of its members', t => compareStrings(t, FILTERED_UNIONS, ['f', 'g']));
+
 test('forms whose missing values could not be told are refused', async t => {
   const REFUSED = [
     ['a slice of a match whose groups may be missing', "export function f(s: string): string { const m = /(a)?(b)?/.exec(s)!; return m.slice(1).map(x => String(x)).join(); }", /expected a string and supported numeric arguments/u],

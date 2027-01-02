@@ -83592,6 +83592,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   const unionRecordsByMembers = /* @__PURE__ */ new Map();
   const unionOfMember = /* @__PURE__ */ new Map();
   const unionMembersOf = /* @__PURE__ */ new Map();
+  const unionTags = /* @__PURE__ */ new Map();
   const looseUnionRecords = /* @__PURE__ */ new Set();
   const anonymousMember = (member) => member.isIntersection() ? !member.aliasSymbol : !member.aliasSymbol && (!member.symbol || member.symbol.name === "__type");
   function unionRecordType(union2, members3, loose = false) {
@@ -83667,13 +83668,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   function unionRecordFields(union2, members3, generic, open2, key, memberKey, loose, pending2) {
     const unit = (type) => type.flags & (typescript_default.TypeFlags.StringLiteral | typescript_default.TypeFlags.NumberLiteral | typescript_default.TypeFlags.BooleanLiteral);
     const discriminant = checker.getPropertiesOfType(members3[0]).find((property2) => {
-      const values = members3.map((member) => {
+      const values2 = members3.map((member) => {
         const own = checker.getPropertyOfType(member, property2.name);
         const type = own && !(own.flags & typescript_default.SymbolFlags.Optional) && checker.getTypeOfSymbol(own);
         return type && (type.isUnion() ? type.types : [type]);
       });
-      if (!values.every((parts3) => parts3 && parts3.every(unit))) return false;
-      return values.every((parts3) => parts3.length === 1) || new Set(values.flat().map((part) => part.isLiteral() ? `${typeof part.value} ${part.value}` : checker.typeToString(part))).size === values.flat().length;
+      if (!values2.every((parts3) => parts3 && parts3.every(unit))) return false;
+      return values2.every((parts3) => parts3.length === 1) || new Set(values2.flat().map((part) => part.isLiteral() ? `${typeof part.value} ${part.value}` : checker.typeToString(part))).size === values2.flat().length;
     });
     const relativePart = union2.aliasSymbol?.name === "RelativeTimeFormatPart" && union2.aliasSymbol.parent?.name === "Intl" && isDefaultLibrary(union2.aliasSymbol.declarations[0].getSourceFile());
     if (!discriminant && !relativePart && !(loose && members3.every((member) => !(member.symbol?.flags & typescript_default.SymbolFlags.Class) && !classInstance(member) && checker.getPropertiesOfType(member).length))) return void 0;
@@ -83683,29 +83684,34 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       for (const property2 of checker.getPropertiesOfType(member)) {
         if (property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor) || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property2.name)) return void 0;
         const declared5 = checker.getTypeOfSymbol(property2);
-        if (declared5.flags & typescript_default.TypeFlags.Undefined) {
-          const known2 = fields2.get(property2.name);
-          fields2.set(property2.name, { defined: known2?.defined, optional: true, count: (known2?.count ?? 0) + 1 });
+        if (declared5.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null)) {
+          const known2 = fields2.get(property2.name), empty2 = Boolean(declared5.flags & typescript_default.TypeFlags.Null);
+          const lacks2 = !empty2 || Boolean(property2.flags & typescript_default.SymbolFlags.Optional);
+          fields2.set(property2.name, { defined: known2?.defined, optional: Boolean(known2?.optional) || lacks2, nulls: Boolean(known2?.nulls) || empty2, count: (known2?.count ?? 0) + 1 });
           continue;
         }
         const type = ownedType(declared5);
         if (!type || type === "bytes" || type === "dataview" || hasFn(type)) return void 0;
-        const defined = definedOf(type) ?? type;
+        const inner3 = nullishOf(type) ?? definedOf(type);
+        const defined = inner3 ?? type;
         const known = fields2.get(property2.name);
+        const empty = inner3 && (declared5.isUnion() ? declared5.types : [declared5]).some((part) => part.flags & typescript_default.TypeFlags.Null);
+        const nulls = Boolean(known?.nulls || empty);
+        const lacks = Boolean(known?.optional || property2.flags & typescript_default.SymbolFlags.Optional || inner3 && !onlyNull(declared5));
         if (known && known.defined === void 0) {
-          fields2.set(property2.name, { defined, optional: true, count: known.count + 1 });
+          fields2.set(property2.name, { defined, optional: lacks, nulls, count: known.count + 1 });
           continue;
         }
         const held2 = known && known.defined !== defined ? mixedDiscriminant(members3, property2.name, known.defined, defined) ?? variantFieldUnion(known.defined, defined, pending2) : defined;
         if (!held2) return void 0;
-        fields2.set(property2.name, { defined: held2, optional: Boolean(known?.optional) || type !== defined || Boolean(property2.flags & typescript_default.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
+        fields2.set(property2.name, { defined: held2, optional: lacks, nulls, count: (known?.count ?? 0) + 1 });
       }
     }
     if ([...fields2.values()].some((field) => field.defined === void 0)) return void 0;
-    const list = [...fields2].map(([name2, field]) => ({
-      name: name2,
-      type: field.optional || field.count < members3.length ? optionalOf2(field.defined) : field.defined
-    }));
+    const list = [...fields2].map(([name2, field]) => {
+      const lacks = field.optional || field.count < members3.length;
+      return { name: name2, type: field.nulls && lacks ? optionalOf2(field.defined) && `nullish<${field.defined}>` : field.nulls || lacks ? optionalOf2(field.defined) : field.defined };
+    });
     if (list.some((field) => !field.type)) return void 0;
     const shapeKey = generic ? `${union2.aliasSymbol.name}:${JSON.stringify(list)}` : void 0;
     if (shapeKey && !pending2.name && genericUnionRecords.has(shapeKey)) {
@@ -83716,6 +83722,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     recordList.push({ name, fields: list });
     unionRecordNames.add(name);
     unionMembersOf.set(name, members3);
+    const values = discriminant && members3.map((member) => checker.getTypeOfSymbol(checker.getPropertyOfType(member, discriminant.name)));
+    const kinds = values?.map((type) => type.flags & typescript_default.TypeFlags.StringLiteral ? type.value : type.flags & typescript_default.TypeFlags.BooleanLiteral ? checker.typeToString(type) : void 0);
+    const boolean = values?.every((type) => type.flags & typescript_default.TypeFlags.BooleanLiteral);
+    if (kinds && new Set(kinds).size === members3.length && (boolean || values.every((type) => type.flags & typescript_default.TypeFlags.StringLiteral))) {
+      unionTags.set(name, { tag: discriminant.name, boolean, members: members3.map((member, index) => ({
+        value: kinds[index],
+        fields: checker.getPropertiesOfType(member).map((property2) => property2.name)
+      })) });
+    }
     if (!discriminant && !relativePart) looseUnionRecords.add(name);
     if (recursiveRecords.has(name)) shareRecord(name, void 0, { mutated: false });
     const result = "record<" + name + ">";
@@ -83977,7 +83992,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
   }
   function canLack(property2, field) {
-    return Boolean(property2.flags & typescript_default.SymbolFlags.Optional) || mayBeUndefined2(field.type);
+    if (property2.flags & typescript_default.SymbolFlags.Optional) return true;
+    if (!mayBeUndefined2(field.type)) return false;
+    const type = checker.getTypeOfSymbol(property2);
+    return !onlyNull(instanceType(type) ?? type);
   }
   function notePresence(key, origin) {
     if (!presence.has(key)) presence.set(key, { facts: /* @__PURE__ */ new Set(), edges: /* @__PURE__ */ new Set() });
@@ -83989,6 +84007,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     facts: [...new Set(origins2.flatMap((origin) => origin.facts))],
     edges: [...new Set(origins2.flatMap((origin) => origin.edges))]
   });
+  function nullEnd(value, node) {
+    const type = emptyTypeAt(node), inner3 = definedOf(value.type);
+    if (!inner3 || nullishOf(value.type) || !(type.isUnion() ? type.types : [type]).some((part) => part.flags & typescript_default.TypeFlags.Null)) return value;
+    return { type: `nullish<${inner3}>`, ir: coerce({ ...value, checked: checker.getNullType() }, `nullish<${inner3}>`, node) };
+  }
   function emptyIsNull(value, node) {
     if (value.type === "undefined") return Boolean(value.null);
     return Boolean(definedOf(value.type)) && emptyOnlyNull(value, node);
@@ -85206,7 +85229,52 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const made2 = name ? { kind: "bind", name, value: value.ir, then: literal } : literal;
     return optional ? { kind: "some", value: made2 } : made2;
   }
+  function narrowedUnion(value, target, node) {
+    const from = recordOf(value.type), to = recordOf(target), tags = unionTags.get(from);
+    if (!tags || !to || from === to || sharedRecords.has(from) || sharedRecords.has(to) || tupleRecords.has(to) || indexedRecords.has(to)) return void 0;
+    const into = unionTags.get(to);
+    const own = unionMembersOf.get(from).findIndex((member) => recordOf(recordsByType.get(member) ?? "") === to);
+    const members3 = into ? into.tag === tags.tag && into.boolean === tags.boolean && tags.members.filter((member) => into.members.some((other) => other.value === member.value)) : own >= 0 && [tags.members[own]];
+    if (!members3 || !members3.length || into && members3.length !== into.members.length) return void 0;
+    const srcFields = recordFields(value.type), dstFields = recordFields(target);
+    const held2 = value.ir.kind === "variable" ? value.ir : { kind: "variable", name: "__tsr_rec" + chainCount++ };
+    const constant = (text2) => tags.boolean ? { kind: "literal", type: "bool", value: text2 } : { kind: "textliteral", units: Array.from({ length: text2.length }, (_, index) => text2.charCodeAt(index)) };
+    const makers = [];
+    for (const member of members3) {
+      const present = /* @__PURE__ */ new Map();
+      const fields2 = dstFields.map((field) => {
+        if (field.name === tags.tag) return constant(member.value);
+        const match = member.fields.includes(field.name) && srcFields.find((candidate) => candidate.name === field.name);
+        if (!match) return mayBeUndefined2(field.type) ? { kind: "undefined", type: field.type } : void 0;
+        if (match.hidden || field.hidden) return void 0;
+        present.set(field.name, match);
+        const ir2 = recordRead(match, held2);
+        return match.type === field.type ? ir2 : definedOf(match.type) === field.type ? { kind: "unwrap", value: ir2 } : nullishOf(match.type) && definedOf(field.type) === nullishOf(match.type) ? { kind: "nullish", op: "flatten", value: ir2 } : nullishOf(match.type) === field.type ? { kind: "unwrap", value: { kind: "nullish", op: "flatten", value: ir2 } } : definedOf(field.type) === match.type ? { kind: "some", value: ir2 } : void 0;
+      });
+      if (fields2.some((field) => !field) || member.fields.some((name) => !dstFields.some((field) => field.name === name))) return void 0;
+      makers.push({ member, fields: fields2, present });
+    }
+    if (srcFields.some((field) => field.hidden)) return void 0;
+    orderFacts(to).includes.add(from);
+    for (const { present } of makers) {
+      for (const field of dstFields) {
+        if (mayBeUndefined2(field.type)) notePresence(presenceKey(target, field.name), present.has(field.name) ? copiedPresence(value.type, present.get(field.name)) : { facts: ["missing"], edges: [] });
+      }
+    }
+    noteFlow(value.type, target, node, srcFields.map((field) => field.name).filter((name) => !members3.some((member) => member.fields.includes(name))));
+    const made2 = makers.map(({ fields: fields2, present }) => recordLiteral(target, fields2, (key) => key === tags.tag ? TRUE : present.has(key) ? ownField(value.type, present.get(key), held2) : FALSE, { names: [], symbols: [], source: { type: value.type, ir: held2 } }));
+    const tag = srcFields.find((field) => field.name === tags.tag);
+    const chosen = made2.reduceRight((no, yes, index) => no === void 0 ? yes : {
+      kind: "conditional",
+      yes,
+      no,
+      test: { kind: "binary", op: "===", left: recordRead(tag, held2), right: constant(makers[index].member.value) }
+    }, void 0);
+    return held2 === value.ir ? chosen : { kind: "bind", name: held2.name, value: value.ir, then: chosen };
+  }
   function narrowedRecord(value, target, node) {
+    const ofUnion = narrowedUnion(value, target, node);
+    if (ofUnion) return ofUnion;
     const srcFields = recordOf(value.type) && recordFields(value.type);
     const list = elementOf(target) && !sharedCollectionOf(target) ? elementOf(target) : void 0;
     const dstFields = list ? srcFields?.map((field) => ({ name: field.name, type: list })) : recordOf(target) && recordFields(target);
@@ -88472,6 +88540,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           chainValues.delete(link.expression);
         }
         if (["void", "bytes", "dataview"].includes(then2.type)) fail2(node, "unsupported optional chain result");
+        then2 = nullEnd(then2, node);
         const test = { kind: "dyn", op: "isnullish", args: [held2] };
         if (then2.type === DYN) {
           return { type: DYN, ir: {
@@ -88507,6 +88576,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         fail2(node, "unsupported optional chain result");
       }
       if (then.type === DYN) return { type: DYN, ir: dynamic.fromOptional({ kind: "optionalchain", input: base.ir, name, then: then.ir }) };
+      then = nullEnd(then, node);
       const type = definedOf(then.type) || nullishOf(then.type) ? then.type : optionalOf2(then.type);
       if (!type) fail2(node, "unsupported optional chain result");
       return { type, ir: { kind: "optionalchain", input: base.ir, name, then: then.ir } };
@@ -93104,8 +93174,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const own = members3.map((member) => checker.getPropertyOfType(member, name)).filter(Boolean);
     const types = own.map((property2) => checker.getTypeOfSymbol(property2));
     const nullable = (part) => valueType(part) !== DYN && (part.isUnion() ? part.types : [part]).some((piece) => piece.flags & typescript_default.TypeFlags.Null);
-    if (!own.length || types.some(nullable) || new Set(types.map((part) => valueType(part))).size !== 1) return void 0;
-    return own[0];
+    const told = nullishOf(recordFields("record<" + record + ">").find((field) => field.name === name)?.type ?? "");
+    if (!own.length || types.some(nullable) && !told) return void 0;
+    const held2 = (part) => told ? nullishOf(valueType(part)) ?? definedOf(valueType(part)) ?? valueType(part) : valueType(part);
+    if (new Set(types.map(held2)).size !== 1) return void 0;
+    return told ? own[types.findIndex(nullable)] ?? own[0] : own[0];
   }
   function variantUnion(type, record, name) {
     const members3 = unionMembersOf.get(record) ?? (type.isUnion() ? type.types : void 0);

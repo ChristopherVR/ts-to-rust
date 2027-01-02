@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- A property that is `null` counts as there again. `'email' in user`, `Object.hasOwn`, `Object.keys` and `Object.entries` left out a
+  `T | null` property holding `null` since 2027-01-01; `users[0]?.email` gave `undefined` for it, and a `null` property of only some
+  members of a union could pick the wrong member. Such objects can now be printed and given to `JSON.stringify` too.
+- `filter`, `find` and type guards narrow a union of object types to some of its members: `shapes.filter(s => s.kind !== 'circle')`.
 - The generated Rust is easier to read and to go on working in:
   - The comments of the TypeScript are kept. `/** */` documentation of functions, types and fields becomes `///`
     documentation, with its tags as a list; other comments stand before the statement they stood at. Comments for

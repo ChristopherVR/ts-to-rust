@@ -3505,6 +3505,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   const unionOfMember = new Map();
   // The variants each union record was made of, by its name.
   const unionMembersOf = new Map();
+  const unionTags = new Map();
   // Those of a union no literal tells apart, which the interop boundary does not copy.
   const looseUnionRecords = new Set();
   const anonymousMember = member => member.isIntersection()
@@ -3621,17 +3622,24 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const declared = checker.getTypeOfSymbol(property);
         // A variant whose field is only `undefined` (`{ done: true; value: undefined }`): the
         // field is absent there, optional in the record.
-        if (declared.flags & ts.TypeFlags.Undefined) {
-          const known = fields.get(property.name);
-          fields.set(property.name, { defined: known?.defined, optional: true, count: (known?.count ?? 0) + 1 });
+        // (And one that is only `null`, which is a value of the field.)
+        if (declared.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) {
+          const known = fields.get(property.name), empty = Boolean(declared.flags & ts.TypeFlags.Null);
+          const lacks = !empty || Boolean(property.flags & ts.SymbolFlags.Optional);
+          fields.set(property.name, { defined: known?.defined, optional: Boolean(known?.optional) || lacks, nulls: Boolean(known?.nulls) || empty, count: (known?.count ?? 0) + 1 });
           continue;
         }
         const type = ownedType(declared);
         if (!type || type === 'bytes' || type === 'dataview' || hasFn(type)) return undefined;
-        const defined = definedOf(type) ?? type;
+        // (`null` is told from a missing field: a field with both is a `T | null | undefined` one.)
+        const inner = nullishOf(type) ?? definedOf(type);
+        const defined = inner ?? type;
         const known = fields.get(property.name);
+        const empty = inner && (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null);
+        const nulls = Boolean(known?.nulls || empty);
+        const lacks = Boolean(known?.optional || property.flags & ts.SymbolFlags.Optional || inner && !onlyNull(declared));
         if (known && known.defined === undefined) {
-          fields.set(property.name, { defined, optional: true, count: known.count + 1 });
+          fields.set(property.name, { defined, optional: lacks, nulls, count: known.count + 1 });
           continue;
         }
         // A discriminant that is a number in some variants and a string (or boolean) in others
@@ -3639,13 +3647,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const held = known && known.defined !== defined ? mixedDiscriminant(members, property.name, known.defined, defined)
           ?? variantFieldUnion(known.defined, defined, pending) : defined;
         if (!held) return undefined;
-        fields.set(property.name, { defined: held, optional: Boolean(known?.optional) || type !== defined
-          || Boolean(property.flags & ts.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
+        fields.set(property.name, { defined: held, optional: lacks, nulls, count: (known?.count ?? 0) + 1 });
       }
     }
     if ([...fields.values()].some(field => field.defined === undefined)) return undefined;
-    const list = [...fields].map(([name, field]) => ({ name,
-      type: field.optional || field.count < members.length ? optionalOf(field.defined) : field.defined }));
+    const list = [...fields].map(([name, field]) => {
+      const lacks = field.optional || field.count < members.length;
+      return { name, type: field.nulls && lacks ? optionalOf(field.defined) && `nullish<${field.defined}>` : field.nulls || lacks ? optionalOf(field.defined) : field.defined };
+    });
     if (list.some(field => !field.type)) return undefined;
     // The instantiations of a generic alias with the same fields are one record.
     const shapeKey = generic ? `${union.aliasSymbol.name}:${JSON.stringify(list)}` : undefined;
@@ -3657,6 +3666,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     recordList.push({ name, fields: list });
     unionRecordNames.add(name);
     unionMembersOf.set(name, members);
+    // The string or boolean that each member has one value of its own of, which tells them apart.
+    const values = discriminant && members.map(member => checker.getTypeOfSymbol(checker.getPropertyOfType(member, discriminant.name)));
+    const kinds = values?.map(type => type.flags & ts.TypeFlags.StringLiteral ? type.value : type.flags & ts.TypeFlags.BooleanLiteral ? checker.typeToString(type) : undefined);
+    const boolean = values?.every(type => type.flags & ts.TypeFlags.BooleanLiteral);
+    if (kinds && new Set(kinds).size === members.length && (boolean || values.every(type => type.flags & ts.TypeFlags.StringLiteral))) {
+      unionTags.set(name, { tag: discriminant.name, boolean, members: members.map((member, index) => ({
+        value: kinds[index], fields: checker.getPropertiesOfType(member).map(property => property.name) })) });
+    }
     if (!discriminant && !relativePart) looseUnionRecords.add(name);
     if (recursiveRecords.has(name)) shareRecord(name, undefined, { mutated: false });
     const result = 'record<' + name + '>';
@@ -3947,9 +3964,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
   }
   // Whether an object may lack the property a type declares: an optional one, or one that may be
-  // `undefined`, which another type of the object can declare optional and delete.
+  // `undefined`, which another type of the object can declare optional and delete. (One that is only
+  // ever `null` is there: `T | null` and `T | undefined` have the same Rust type.)
   function canLack(property, field) {
-    return Boolean(property.flags & ts.SymbolFlags.Optional) || mayBeUndefined(field.type);
+    if (property.flags & ts.SymbolFlags.Optional) return true;
+    if (!mayBeUndefined(field.type)) return false;
+    const type = checker.getTypeOfSymbol(property);
+    return !onlyNull(instanceType(type) ?? type);
   }
   function notePresence(key, origin) {
     if (!presence.has(key)) presence.set(key, { facts: new Set(), edges: new Set() });
@@ -3959,6 +3980,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
   const joinOrigins = (...origins) => ({ facts: [...new Set(origins.flatMap(origin => origin.facts))],
     edges: [...new Set(origins.flatMap(origin => origin.edges))] });
+  // What an optional chain reads, where its end must be told from a `null` read (`users[0]?.email`, of
+  // `email: string | null`): the value has one empty state, which the checked type says is `null`.
+  function nullEnd(value, node) {
+    const type = emptyTypeAt(node), inner = definedOf(value.type);
+    if (!inner || nullishOf(value.type) || !(type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.Null)) return value;
+    return { type: `nullish<${inner}>`, ir: coerce({ ...value, checked: checker.getNullType() }, `nullish<${inner}>`, node) };
+  }
   // Whether an empty `value`, of the expression `node`, is `null` rather than `undefined`.
   function emptyIsNull(value, node) {
     if (value.type === 'undefined') return Boolean(value.null);
@@ -5495,10 +5523,61 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return optional ? { kind: 'some', value: made } : made;
   }
 
+  // A value of a union of object types as one of fewer of them (`shapes.filter(s => s.kind !== 'circle')`):
+  // an object made of each member's own fields, by what tells them apart.
+  function narrowedUnion(value, target, node) {
+    const from = recordOf(value.type), to = recordOf(target), tags = unionTags.get(from);
+    if (!tags || !to || from === to || sharedRecords.has(from) || sharedRecords.has(to) || tupleRecords.has(to) || indexedRecords.has(to)) return undefined;
+    const into = unionTags.get(to);
+    const own = unionMembersOf.get(from).findIndex(member => recordOf(recordsByType.get(member) ?? '') === to);
+    const members = into ? into.tag === tags.tag && into.boolean === tags.boolean && tags.members.filter(member => into.members.some(other => other.value === member.value))
+      : own >= 0 && [tags.members[own]];
+    if (!members || !members.length || into && members.length !== into.members.length) return undefined;
+    const srcFields = recordFields(value.type), dstFields = recordFields(target);
+    const held = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name: '__tsr_rec' + chainCount++ };
+    const constant = text => tags.boolean ? { kind: 'literal', type: 'bool', value: text }
+      : { kind: 'textliteral', units: Array.from({ length: text.length }, (_, index) => text.charCodeAt(index)) };
+    const makers = [];
+    for (const member of members) {
+      const present = new Map();
+      const fields = dstFields.map(field => {
+        if (field.name === tags.tag) return constant(member.value);
+        const match = member.fields.includes(field.name) && srcFields.find(candidate => candidate.name === field.name);
+        if (!match) return mayBeUndefined(field.type) ? { kind: 'undefined', type: field.type } : undefined;
+        if (match.hidden || field.hidden) return undefined;
+        present.set(field.name, match);
+        const ir = recordRead(match, held);
+        return match.type === field.type ? ir : definedOf(match.type) === field.type ? { kind: 'unwrap', value: ir }
+          : nullishOf(match.type) && definedOf(field.type) === nullishOf(match.type) ? { kind: 'nullish', op: 'flatten', value: ir }
+          : nullishOf(match.type) === field.type ? { kind: 'unwrap', value: { kind: 'nullish', op: 'flatten', value: ir } }
+          : definedOf(field.type) === match.type ? { kind: 'some', value: ir } : undefined;
+      });
+      if (fields.some(field => !field) || member.fields.some(name => !dstFields.some(field => field.name === name))) return undefined;
+      makers.push({ member, fields, present });
+    }
+    if (srcFields.some(field => field.hidden)) return undefined;
+    orderFacts(to).includes.add(from);
+    for (const { present } of makers) {
+      for (const field of dstFields) {
+        if (mayBeUndefined(field.type)) notePresence(presenceKey(target, field.name), present.has(field.name) ? copiedPresence(value.type, present.get(field.name)) : { facts: ['missing'], edges: [] });
+      }
+    }
+    // (The fields of the other members: the object has none of them.)
+    noteFlow(value.type, target, node, srcFields.map(field => field.name).filter(name => !members.some(member => member.fields.includes(name))));
+    const made = makers.map(({ fields, present }) => recordLiteral(target, fields, key => key === tags.tag ? TRUE
+      : present.has(key) ? ownField(value.type, present.get(key), held) : FALSE, { names: [], symbols: [], source: { type: value.type, ir: held } }));
+    const tag = srcFields.find(field => field.name === tags.tag);
+    const chosen = made.reduceRight((no, yes, index) => no === undefined ? yes : { kind: 'conditional', yes, no,
+      test: { kind: 'binary', op: '===', left: recordRead(tag, held), right: constant(makers[index].member.value) } }, undefined);
+    return held === value.ir ? chosen : { kind: 'bind', name: held.name, value: value.ir, then: chosen };
+  }
+
   // A record a type guard proved to be of a narrower type (`(e): e is Named => e.note !== undefined`):
   // the same properties, those that are there read as defined. A pair of one type is an array of
   // it. Undefined where the two are no such types.
   function narrowedRecord(value, target, node) {
+    const ofUnion = narrowedUnion(value, target, node);
+    if (ofUnion) return ofUnion;
     const srcFields = recordOf(value.type) && recordFields(value.type);
     const list = elementOf(target) && !sharedCollectionOf(target) ? elementOf(target) : undefined;
     const dstFields = list ? srcFields?.map(field => ({ name: field.name, type: list })) : recordOf(target) && recordFields(target);
@@ -9430,6 +9509,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           chainValues.delete(link.expression);
         }
         if (['void', 'bytes', 'dataview'].includes(then.type)) fail(node, 'unsupported optional chain result');
+        then = nullEnd(then, node);
         const test = { kind: 'dyn', op: 'isnullish', args: [held] };
         if (then.type === DYN) {
           return { type: DYN, ir: { kind: 'bind', name, value: base.ir,
@@ -9458,6 +9538,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       // A dynamic value holds `undefined` itself.
       if (then.type === DYN) return { type: DYN, ir: dynamic.fromOptional({ kind: 'optionalchain', input: base.ir, name, then: then.ir }) };
+      then = nullEnd(then, node);
       // A `T | null | undefined` result stays one: the chain's end is its `undefined`.
       const type = definedOf(then.type) || nullishOf(then.type) ? then.type : optionalOf(then.type);
       if (!type) fail(node, 'unsupported optional chain result');
@@ -14736,8 +14817,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     return nested;
   }
   // The property of a field that only some variants of a union record have, where every variant
-  // having it gives it the same type, without `null` (which a missing field could not be told
-  // from).
+  // having it gives it the same type. (With `null`, where the record tells that from a missing field.)
   // (A value narrowed to one variant still holds a record of the union.)
   function variantProperty(type, record, name) {
     const members = unionMembersOf.get(record) ?? (type.isUnion() ? type.types : undefined);
@@ -14745,8 +14825,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const own = members.map(member => checker.getPropertyOfType(member, name)).filter(Boolean);
     const types = own.map(property => checker.getTypeOfSymbol(property));
     const nullable = part => valueType(part) !== DYN && (part.isUnion() ? part.types : [part]).some(piece => piece.flags & ts.TypeFlags.Null);
-    if (!own.length || types.some(nullable) || new Set(types.map(part => valueType(part))).size !== 1) return undefined;
-    return own[0];
+    const told = nullishOf(recordFields('record<' + record + '>').find(field => field.name === name)?.type ?? '');
+    if (!own.length || types.some(nullable) && !told) return undefined;
+    const held = part => told ? nullishOf(valueType(part)) ?? definedOf(valueType(part)) ?? valueType(part) : valueType(part);
+    if (new Set(types.map(held)).size !== 1) return undefined;
+    return told ? own[types.findIndex(nullable)] ?? own[0] : own[0];
   }
   // The types the variants of a union's record give a field they declare differently (see
   // `variantFieldUnion`), as one union type to take a value's shape from.
