@@ -3,6 +3,25 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.180
+
+- Keep runtime functions a range ends with, and drop the block around a copy after another block (aa2f6720)
+- Write copies as one literal, leave out unused helpers, and fix unions whose Rust did not compile (03178374)
+- Give each value a guard asks for a name of its own, and take keys from written lists at their word (a482307e)
+- Share what a spread copies only where the new object changes it, and leave functions in tables as values (e1fe9f2f)
+- Read elements at whole numbers by index, and join unions for object rest only where nothing else converts them (ef7ffa33)
+- Take number keys and always-empty types everywhere, type empty arrays by their siblings, and keep arrays another name still reads (816a2db1)
+- Share the collections of spread objects of other types, group by unions, and print objects without a prototype (fd6fed9f)
+- Write optional, defaulted and reassigned string unions as enums, and end a covered switch without a fallback (fa35f3c9)
+- Make index signatures with named properties dictionaries, and take dictionaries apart with computed keys and defaults (61099e5d)
+- Take keys that are no identifiers in object types, give JSON.stringify dictionaries with declared keys, and keep null in Object.entries (b194dc0c)
+- Write unions of strings and string enums as Rust enums where nothing else can reach them (0340b58e)
+- Write unions a boolean tells apart as Rust enums (a09c3101)
+- Write unions a string tells apart as Rust enums, narrow them in filter and find, and keep their comments (567626f5)
+- Compare a switch's property in place, write known powers plainly, and fill nested dictionaries (c5e9f48b)
+
+Built from main commit aa2f6720c6fc771367de5dcbcb4ba751d814eb48.
+
 ## Unreleased
 
 - A property that is `null` counts as there again. `'email' in user`, `Object.hasOwn`, `Object.keys` and `Object.entries` left out a
