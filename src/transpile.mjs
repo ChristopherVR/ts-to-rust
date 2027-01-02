@@ -144,6 +144,10 @@ const K = ts.SyntaxKind;
 const LOGICAL_ASSIGNMENTS = new Set([K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken]);
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+// The keys of records: names and indexes, and others of printable characters (`'started-time'`), whose
+// Rust fields have the letters and digits of them.
+const PLAIN_KEY = /^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)$/u;
+const ODD_KEY = /^(?!__)(?=[^A-Za-z0-9]*[A-Za-z0-9])[\x20-\x7e]+$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
 const comparison = new Map([[K.LessThanToken, '<'], [K.LessThanEqualsToken, '<='], [K.GreaterThanToken, '>'], [K.GreaterThanEqualsToken, '>=']]);
@@ -3263,7 +3267,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const key = property.declarations?.[0]?.name;
       const symbol = key && ts.isComputedPropertyName(key) && symbolField(key.expression);
       if (property.flags & ts.SymbolFlags.Accessor || property.flags & ts.SymbolFlags.Method && tableOfFunctions
-          || !symbol && !/^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)$/u.test(property.name)) {
+          || !symbol && !PLAIN_KEY.test(property.name) && !ODD_KEY.test(property.name)) {
         recordsByType.delete(type);
         return undefined;
       }
@@ -3300,6 +3304,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const declared = { name: symbol || property.name, type: field };
       fieldSources.set(declared, [{ type: checker.getTypeOfSymbol(property), subst: typeSubst }]);
       fields.push(declared);
+    }
+    // An object whose keys are no names (`{ 'content-type': string; 'x-id': string }`) is a dictionary where all
+    // its values are of one type and always there.
+    if (fields.some(field => !symbolNames.has(field.name) && !PLAIN_KEY.test(field.name))
+        && !properties.some(property => property.flags & ts.SymbolFlags.Optional)
+        && new Set(fields.map(field => definedOf(field.type) ?? nullishOf(field.type) ?? field.type)).size < 2) {
+      recordsByType.delete(type);
+      return undefined;
     }
     if (!index) fields.push(...hiddenFieldsOf(fields));
     let table;
@@ -3660,7 +3672,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return undefined;
       for (const property of checker.getPropertiesOfType(member)) {
         if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
-            || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name)) return undefined;
+            || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) && !ODD_KEY.test(property.name)) return undefined;
         const declared = checker.getTypeOfSymbol(property);
         // A variant whose field is only `undefined` (`{ done: true; value: undefined }`): the
         // field is absent there, optional in the record.
@@ -14558,8 +14570,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       // (An optional property listed is present: `Object.entries` of `{ a?: number }` gives numbers.)
       const present = held || optional(field) && definedOf(field.type) && value && !definedOf(value) && !nullishOf(value) && value !== DYN;
+      // (And one of `{ a?: number | null }` numbers and `null`.)
+      const declared = definedOf(field.type) && recordProperty(source, field.name);
+      const orNull = optional(field) && nullishOf(field.type) && value && definedOf(value) && value !== DYN;
       const itemValue = !keysOnly && coerce(present ? { type: definedOf(field.type), ir: { kind: 'unwrap', value: read } }
-        : { type: field.type, ir: read }, value, node);
+        : orNull ? { type: optionalOf(nullishOf(field.type)), ir: { kind: 'unwrap', value: read }, checked: checker.getNullType() }
+        : { type: field.type, ir: read, ...(declared ? { checked: checker.getTypeOfSymbol(declared) } : {}) }, value, node);
       const item = keysOnly ? key : method === 'values' ? itemValue
         : pair ? { kind: 'recordliteral', type: element, fields: [key, itemValue] }
         : { kind: 'arrayliteral', type: element, items: [key, itemValue] };
@@ -15295,6 +15311,14 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       describedAs = saved;
     }
   }
+  // The checked type of a dictionary's values: of its index (`Record<number, T>` has a numeric one, its
+  // keys are the same property names), or of the properties it declares (`Record<'up' | 'down', T>`).
+  function dictionaryElement(type, irType) {
+    const index = checker.getIndexTypeOfType(type, ts.IndexKind.String) ?? checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+    if (index || isEnumSymbol(type.symbol)) return index;
+    const values = [...new Set(checker.getPropertiesOfType(type).map(property => checker.getTypeOfSymbol(property)))];
+    return values.length === 1 || ['f64', 'text', 'bool'].includes(dictOf(irType)) ? values[0] : undefined;
+  }
   function jsonShape(type, irType, node) {
     type = substituted(type);
     if (describedAs && funcOf(irType)) return { t: 'function' };
@@ -15352,8 +15376,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return { t: 'array', v: jsonItemShape(element, elementOf(irType), node) };
     }
     if (dictOf(irType)) {
-      // (`Record<number, T>` has a numeric index: its keys are the same property names.)
-      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String) ?? checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
+      const element = dictionaryElement(defined, irType);
       // An enum object's values are numbers and strings (src/enums.mjs).
       if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
@@ -15556,10 +15579,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return { t: 'array', v: shape.t === 'opt' && gaps.holdsGaps(defined) ? { t: 'hole', v: shape.v } : shape };
     }
     if (dictOf(irType)) {
-      // (`Record<number, T>`, and `Record<Level, T>` of an enum of numbers, whose values have one type.)
-      const values = new Set(checker.getPropertiesOfType(defined).map(property => checker.getTypeOfSymbol(property)));
-      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String) ?? checker.getIndexTypeOfType(defined, ts.IndexKind.Number)
-        ?? (isEnumSymbol(defined.symbol) || values.size !== 1 ? undefined : [...values][0]);
+      const element = dictionaryElement(defined, irType);
       if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };

@@ -80688,6 +80688,8 @@ var K104 = typescript_default.SyntaxKind;
 var LOGICAL_ASSIGNMENTS = /* @__PURE__ */ new Set([K104.QuestionQuestionEqualsToken, K104.BarBarEqualsToken, K104.AmpersandAmpersandEqualsToken]);
 var LOCAL_CLASS = "class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)";
 var NAME2 = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+var PLAIN_KEY = /^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)$/u;
+var ODD_KEY = /^(?!__)(?=[^A-Za-z0-9]*[A-Za-z0-9])[\x20-\x7e]+$/u;
 var RESERVED = new Set("_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield".split(" "));
 var arithmetic = /* @__PURE__ */ new Map([[K104.PlusToken, "+"], [K104.MinusToken, "-"], [K104.AsteriskToken, "*"], [K104.SlashToken, "/"], [K104.PercentToken, "%"]]);
 var comparison = /* @__PURE__ */ new Map([[K104.LessThanToken, "<"], [K104.LessThanEqualsToken, "<="], [K104.GreaterThanToken, ">"], [K104.GreaterThanEqualsToken, ">="]]);
@@ -83843,7 +83845,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     for (const property2 of properties2) {
       const key = property2.declarations?.[0]?.name;
       const symbol = key && typescript_default.isComputedPropertyName(key) && symbolField(key.expression);
-      if (property2.flags & typescript_default.SymbolFlags.Accessor || property2.flags & typescript_default.SymbolFlags.Method && tableOfFunctions || !symbol && !/^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)$/u.test(property2.name)) {
+      if (property2.flags & typescript_default.SymbolFlags.Accessor || property2.flags & typescript_default.SymbolFlags.Method && tableOfFunctions || !symbol && !PLAIN_KEY.test(property2.name) && !ODD_KEY.test(property2.name)) {
         recordsByType.delete(type);
         return void 0;
       }
@@ -83871,6 +83873,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const declared5 = { name: symbol || property2.name, type: field };
       fieldSources.set(declared5, [{ type: checker.getTypeOfSymbol(property2), subst: typeSubst }]);
       fields2.push(declared5);
+    }
+    if (fields2.some((field) => !symbolNames.has(field.name) && !PLAIN_KEY.test(field.name)) && !properties2.some((property2) => property2.flags & typescript_default.SymbolFlags.Optional) && new Set(fields2.map((field) => definedOf(field.type) ?? nullishOf(field.type) ?? field.type)).size < 2) {
+      recordsByType.delete(type);
+      return void 0;
     }
     if (!index) fields2.push(...hiddenFieldsOf(fields2));
     let table;
@@ -84160,7 +84166,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     for (const member of members3) {
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return void 0;
       for (const property3 of checker.getPropertiesOfType(member)) {
-        if (property3.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor) || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property3.name)) return void 0;
+        if (property3.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor) || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property3.name) && !ODD_KEY.test(property3.name)) return void 0;
         const declared6 = checker.getTypeOfSymbol(property3);
         if (declared6.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null)) {
           const known2 = fields2.get(property3.name), empty2 = Boolean(declared6.flags & typescript_default.TypeFlags.Null);
@@ -93403,7 +93409,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         fail2(node, `${operation} of an object with a property ${field.name} its type does not declare, which may be null or undefined, is unsupported; give the type that property`);
       }
       const present = held2 || optional(field) && definedOf(field.type) && value && !definedOf(value) && !nullishOf(value) && value !== DYN;
-      const itemValue = !keysOnly && coerce(present ? { type: definedOf(field.type), ir: { kind: "unwrap", value: read4 } } : { type: field.type, ir: read4 }, value, node);
+      const declared5 = definedOf(field.type) && recordProperty(source2, field.name);
+      const orNull = optional(field) && nullishOf(field.type) && value && definedOf(value) && value !== DYN;
+      const itemValue = !keysOnly && coerce(present ? { type: definedOf(field.type), ir: { kind: "unwrap", value: read4 } } : orNull ? { type: optionalOf2(nullishOf(field.type)), ir: { kind: "unwrap", value: read4 }, checked: checker.getNullType() } : { type: field.type, ir: read4, ...declared5 ? { checked: checker.getTypeOfSymbol(declared5) } : {} }, value, node);
       const item = keysOnly ? key : method === "values" ? itemValue : pair ? { kind: "recordliteral", type: element, fields: [key, itemValue] } : { kind: "arrayliteral", type: element, items: [key, itemValue] };
       if (!sparse) return { field: field.name, item };
       const part2 = { kind: "arrayliteral", type, items: [item] };
@@ -94028,6 +94036,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       describedAs = saved;
     }
   }
+  function dictionaryElement(type, irType) {
+    const index = checker.getIndexTypeOfType(type, typescript_default.IndexKind.String) ?? checker.getIndexTypeOfType(type, typescript_default.IndexKind.Number);
+    if (index || isEnumSymbol(type.symbol)) return index;
+    const values = [...new Set(checker.getPropertiesOfType(type).map((property2) => checker.getTypeOfSymbol(property2)))];
+    return values.length === 1 || ["f64", "text", "bool"].includes(dictOf(irType)) ? values[0] : void 0;
+  }
   function jsonShape(type, irType, node) {
     type = substituted(type);
     if (describedAs && funcOf(irType)) return { t: "function" };
@@ -94094,7 +94108,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return { t: "array", v: jsonItemShape(element, elementOf(irType), node) };
     }
     if (dictOf(irType)) {
-      const element = checker.getIndexTypeOfType(defined, typescript_default.IndexKind.String) ?? checker.getIndexTypeOfType(defined, typescript_default.IndexKind.Number);
+      const element = dictionaryElement(defined, irType);
       if (!element && isEnumSymbol(defined.symbol)) return { t: "dict", v: { t: unionOf(dictOf(irType)) ? "union" : "text" } };
       if (!element) unsupported3("this dictionary");
       return { t: "dict", v: jsonItemShape(element, dictOf(irType), node) };
@@ -94301,8 +94315,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return { t: "array", v: shape.t === "opt" && gaps.holdsGaps(defined) ? { t: "hole", v: shape.v } : shape };
     }
     if (dictOf(irType)) {
-      const values = new Set(checker.getPropertiesOfType(defined).map((property2) => checker.getTypeOfSymbol(property2)));
-      const element = checker.getIndexTypeOfType(defined, typescript_default.IndexKind.String) ?? checker.getIndexTypeOfType(defined, typescript_default.IndexKind.Number) ?? (isEnumSymbol(defined.symbol) || values.size !== 1 ? void 0 : [...values][0]);
+      const element = dictionaryElement(defined, irType);
       if (!element && isEnumSymbol(defined.symbol)) return { t: "dict", v: { t: unionOf(dictOf(irType)) ? "union" : "text" } };
       if (!element) unsupported3("this dictionary");
       return { t: "dict", v: inspectShape(element, dictOf(irType), node) };

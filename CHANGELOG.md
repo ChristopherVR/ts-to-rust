@@ -9,6 +9,9 @@ release workflow uses it as the GitHub release notes.
   `T | null` property holding `null` since 2027-01-01; `users[0]?.email` gave `undefined` for it, and a `null` property of only some
   members of a union could pick the wrong member. Such objects can now be printed and given to `JSON.stringify` too.
 - `filter`, `find` and type guards narrow a union of object types to some of its members: `shapes.filter(s => s.kind !== 'circle')`.
+- `Object.entries` and `Object.values` give `null` for a `T | null` property holding it where another property is optional; they gave `undefined`.
+- Object types with keys that are no identifiers (`{ 'started-time': string; n: number }`) convert; their Rust field is `started_time`.
+  `JSON.stringify` takes objects such as `Record<'up' | 'down', string[]>`.
 - The generated Rust is easier to read and to go on working in:
   - The comments of the TypeScript are kept. `/** */` documentation of functions, types and fields becomes `///`
     documentation, with its tags as a list; other comments stand before the statement they stood at. Comments for

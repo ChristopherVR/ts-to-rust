@@ -333,6 +333,39 @@ test('a property that is null is there, and an optional chain tells it from a mi
 test('null in a property of some members of a union', t => compareStrings(t, NULL_IN_VARIANTS, ['f', 'g', 'h']));
 test('filter narrows a union of object types to some of its members', t => compareStrings(t, FILTERED_UNIONS, ['f', 'g']));
 
+const LISTED_NULLS = `
+interface User { name: string; email: string | null; nick?: string | null; age?: number }
+const users: User[] = [{ name: 'a', email: null }, { name: 'b', email: 'e', nick: null, age: 3 }, { name: 'c', email: 'x', nick: 'n' }];
+interface Opts { a?: string | null; b?: string | null }
+const opts: Opts[] = [{ a: null }, { a: 'x', b: 'y' }, {}];
+export function f(): string { return users.map(user => Object.entries(user).map(([key, value]) => key + '=' + value).join('&')).join(';'); }
+export function g(): string { return opts.map(own => Object.entries(own).map(([key, value]) => key + (value === null ? 'null' : value)).join()).join(';')
+  + users.map(user => Object.values(user).filter(value => value === null).length).join(); }
+`;
+const ODD_KEYS = `
+type Timing = { 'started-time': string; n: number; '2d'?: boolean; 'a b'?: string | null };
+const first: Timing = { 'started-time': 't', n: 1 };
+const second: Timing = { ...first, '2d': true, 'a b': null, n: 2 };
+type Tagged = { k: 'a'; 'x-id': number } | { k: 'b'; 'y-id': string };
+const tagged: Tagged[] = [{ k: 'a', 'x-id': 3 }, { k: 'b', 'y-id': 'q' }];
+export function f(): string {
+  const { 'started-time': at, n } = second;
+  return [first, second].map(own => JSON.stringify(own) + Object.keys(own).join('/') + own['2d'] + ('a b' in own)).join() + at + n + tagged.map(own => own.k === 'a' ? own['x-id'] + 1 : own['y-id'].length).join();
+}
+export function g(): string { const own: Timing = { ...first }; own['started-time'] = 'later'; own.n++; return own['started-time'] + own.n + JSON.stringify(own); }
+`;
+const DECLARED_KEYS = `
+const lists: Record<'up' | 'down', string[]> = { up: ['a'], down: [] };
+type Titles = { en?: string | undefined; 'pt-BR'?: string };
+const titles: Titles[] = [{ 'pt-BR': 'x' }, { en: undefined, 'pt-BR': 'y' }, {}];
+const nulls: { 'a-b': number | null; 'c-d': number | null } = { 'a-b': null, 'c-d': 2 };
+const headers: { 'content-type': 'json'; accept: string } = { 'content-type': 'json', accept: '*' };
+export function f(): string { return JSON.stringify(lists) + JSON.stringify(titles) + JSON.stringify(nulls) + JSON.stringify(headers, null, 2); }
+`;
+test('Object.entries and Object.values give null and not undefined for a property that is null', t => compareStrings(t, LISTED_NULLS, ['f', 'g']));
+test('objects with keys that are no identifiers', t => compareStrings(t, ODD_KEYS, ['f', 'g']));
+test('JSON.stringify of dictionaries with declared keys', t => compareStrings(t, DECLARED_KEYS, ['f']));
+
 test('forms whose missing values could not be told are refused', async t => {
   const REFUSED = [
     ['a slice of a match whose groups may be missing', "export function f(s: string): string { const m = /(a)?(b)?/.exec(s)!; return m.slice(1).map(x => String(x)).join(); }", /expected a string and supported numeric arguments/u],

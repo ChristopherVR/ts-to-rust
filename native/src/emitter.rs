@@ -554,7 +554,14 @@ impl<'m> Emitter<'m> {
                 // A Rust keyword (`type`) is emitted with a trailing `_`.
                 let numeric =
                     !field.name.is_empty() && field.name.bytes().all(|b| b.is_ascii_digit());
-                if !numeric && identifier(&field.name).is_err() {
+                // (A key that is no name, as `'started-time'`, has the letters and digits of it.)
+                let plain = field
+                    .name
+                    .split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_')
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("_");
+                if !numeric && identifier(&plain).is_err() && plain == field.name {
                     identifier(&format!("{}_", field.name))?;
                 }
                 if matches!(field.ty, Scalar::Bytes | Scalar::DataView) {
@@ -563,11 +570,15 @@ impl<'m> Emitter<'m> {
                 if field.ty.has_function() {
                     return invalid("record fields cannot hold functions");
                 }
-                let mut emitted = if numeric {
-                    format!("field_{}", field.name)
+                let mut emitted = if plain.starts_with(|first: char| first.is_ascii_digit()) {
+                    format!(
+                        "field_{}",
+                        standardized_name(&plain, false).trim_end_matches('_')
+                    )
                 } else {
-                    standardized_name(&field.name, false)
+                    standardized_name(&plain, false)
                 };
+                identifier(&emitted)?;
                 while !seen.insert(emitted.clone()) {
                     emitted.push('_');
                 }
