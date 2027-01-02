@@ -143,7 +143,9 @@ fn copied(text: &str, from: usize) -> Option<(usize, String)> {
         let bare = before.ends_with(['(', ',', '[', '{', ';', '|'])
             || before.ends_with("=>")
             || before.ends_with(" =")
-            || before.ends_with(" return");
+            || before.ends_with(" return")
+            // (What follows a block on a line of its own.)
+            || before.ends_with('}') && text[before.len()..from].contains('\n');
         return Some((end, if bare { body } else { format!("{{ {body} }}") }));
     }
     let statements: Vec<&str> = locals.iter().map(|local| local.statement).collect();
@@ -281,6 +283,10 @@ mod tests {
             (
                 "break 'a ({ let __tsr_property0 = a.b; R { c: __tsr_property0 } });",
                 "break 'a R { c: a.b };",
+            ),
+            (
+                "{\n    if b {\n        c();\n    }\n    { let __tsr_property0 = a.b; R { c: __tsr_property0 } }\n}",
+                "{\n    if b {\n        c();\n    }\n    R { c: a.b }\n}",
             ),
             // A block that something asks for stays one.
             (

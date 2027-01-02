@@ -61,7 +61,9 @@ fn used_within(text: &str, name: &str) -> bool {
         let whole = !before
             .bytes()
             .last()
-            .is_some_and(|last| part_of_name(last) || last == b'.')
+            .is_some_and(part_of_name)
+            // (A method is none of these, what ends a range is.)
+            && (!before.ends_with('.') || before.ends_with(".."))
             && !after.bytes().next().is_some_and(part_of_name);
         let line = before.rfind('\n').map_or(0, |end| end + 1);
         let comment = before[line..].contains("//");
@@ -175,8 +177,8 @@ mod tests {
 
     #[test]
     fn leaves_out_what_nothing_names() {
-        let given = "\n/// How deep.\nconst DEEP: f64 = 256.0;\n\nconst WIDE: [f64; 2] = [1.0, 2.0];\n\nfn f() -> f64 {\n    self::__tsr_ops::first(WIDE[0])\n}\n\nmod __tsr_ops {\n    fn inner(at: f64) -> f64 {\n        at\n    }\n\n    /// Uses `at(x)`.\n    pub(super) fn first(x: f64) -> f64 {\n        inner(x)\n    }\n\n    /// Gone.\n    #[inline]\n    pub(super) fn at(x: f64) -> f64 {\n        deeper(x)\n    }\n\n    fn deeper(x: f64) -> f64 {\n        x\n    }\n}\n";
-        let wanted = "\nconst WIDE: [f64; 2] = [1.0, 2.0];\n\nfn f() -> f64 {\n    self::__tsr_ops::first(WIDE[0])\n}\n\nmod __tsr_ops {\n    fn inner(at: f64) -> f64 {\n        at\n    }\n\n    /// Uses `at(x)`.\n    pub(super) fn first(x: f64) -> f64 {\n        inner(x)\n    }\n\n}\n";
+        let given = "\n/// How deep.\nconst DEEP: f64 = 256.0;\n\nconst WIDE: [f64; 2] = [1.0, 2.0];\n\nfn f() -> f64 {\n    self::__tsr_ops::first(WIDE[0])\n}\n\nmod __tsr_ops {\n    fn inner(at: f64) -> f64 {\n        at\n    }\n\n    /// Uses `at(x)`.\n    pub(super) fn first(x: f64) -> f64 {\n        ALL[..inner(x)]\n    }\n\n    /// Gone.\n    #[inline]\n    pub(super) fn at(x: f64) -> f64 {\n        deeper(x)\n    }\n\n    fn deeper(x: f64) -> f64 {\n        x\n    }\n}\n";
+        let wanted = "\nconst WIDE: [f64; 2] = [1.0, 2.0];\n\nfn f() -> f64 {\n    self::__tsr_ops::first(WIDE[0])\n}\n\nmod __tsr_ops {\n    fn inner(at: f64) -> f64 {\n        at\n    }\n\n    /// Uses `at(x)`.\n    pub(super) fn first(x: f64) -> f64 {\n        ALL[..inner(x)]\n    }\n\n}\n";
         assert_eq!(without_unused(given), wanted);
     }
 }
