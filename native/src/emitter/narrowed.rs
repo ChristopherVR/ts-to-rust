@@ -60,7 +60,9 @@ fn in_item(item: &str) -> String {
         }
         let end = word_end(&text, at);
         let found = if &text[at..end] == "if" {
-            with_value(&text, at).or_else(|| without_value(&text, at))
+            with_value(&text, at)
+                .or_else(|| split_guard(&text, at))
+                .or_else(|| without_value(&text, at))
         } else if &text[at..end] == "while" {
             popping(&text, at)
         } else if text[end..].starts_with(".is_") {
@@ -856,6 +858,61 @@ fn grouped(test: &str) -> String {
     }
 }
 
+/// The longest block that leaves which is written once for each thing a guard asks.
+const SHORT_LEAVE: usize = 90;
+
+/// `if x.is_none() || test { return; }` at `at` as two guards, of which the first gives `x`, and
+/// the rest of the block they are in.
+fn split_guard(text: &str, at: usize) -> Option<(usize, usize, String)> {
+    let open = opening(text, at + 3)?;
+    let close = closing(text, open)?;
+    let parts = disjuncts(&text[at + 3..open]);
+    let block = &text[open..=close];
+    if parts.len() < 2 || block.len() > SHORT_LEAVE || block.matches(';').count() > 1 {
+        return None;
+    }
+    let line = text[..at].rfind('\n').map_or(0, |found| found + 1);
+    // (What is asked before only compares, so it may be asked later, or not at all.)
+    let compares = |part: &str| {
+        let calls = [".is_some()", ".is_none()", ".is_empty()", ".len()"];
+        let plain = calls
+            .iter()
+            .fold(part.to_owned(), |part, call| part.replace(call, ""));
+        !plain.contains(['(', '[', '{', '!', '/', '%', '"'])
+    };
+    for (index, part) in parts.iter().enumerate() {
+        let missing = missing_test(part).is_some_and(|test| !test.there);
+        if missing {
+            let others = parts
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, part)| {
+                    if parts.len() > 2 && missing_test(part).is_none() {
+                        format!("({part})")
+                    } else {
+                        (*part).to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let split = format!(
+                "{}{part} {block}\n{}if {others} {}",
+                &text[..at + 3],
+                &text[line..at],
+                &text[open..]
+            );
+            if let Some((from, to, new)) = without_value(&split, at) {
+                return Some((from, to - (split.len() - text.len()), new));
+            }
+        }
+        if !compares(part) {
+            break;
+        }
+    }
+    None
+}
+
 /// `if x.is_none() { return .. }` at `at` with the rest of the block it is in.
 fn without_value(text: &str, at: usize) -> Option<(usize, usize, String)> {
     let open = opening(text, at + 3)?;
@@ -1175,7 +1232,9 @@ mod tests {
     #[test]
     fn leaves_where_the_value_is_no_good() {
         let f = |test: &str, rest: &str| {
-            format!("fn f(x: ::core::option::Option<T>) {{\n    {test} {{\n        return;\n    }}{rest}\n}}\n")
+            // (A block that leaves this long is written once.)
+            let leave = "return tell(\"the sites of a region that has none are no sites to look at, so there is none\");";
+            format!("fn f(x: ::core::option::Option<T>) {{\n    {test} {{\n        {leave}\n    }}{rest}\n}}\n")
                 .replace('^', DEFINED)
         };
         for (test, expected) in [
@@ -1235,6 +1294,25 @@ mod tests {
         stays(
             "fn f(x: ::core::option::Option<f64>) {\n    if x.is_none() {\n        g();\n    }\n    h(x.expect(\"value is not undefined\"));\n}\n",
         );
+    }
+
+    #[test]
+    fn splits_guards() {
+        for (given, wanted) in [
+            (
+                "fn f(x: &::core::option::Option<T>, y: f64) -> f64 {\n    if !x.is_some() || y == 0.0 {\n        return 1.0;\n    }\n    x.as_ref().expect(\"value is not undefined\").a\n}\n",
+                "fn f(x: &::core::option::Option<T>, y: f64) -> f64 {\n    let ::core::option::Option::Some(x) = x else {\n        return 1.0;\n    };\n    if y == 0.0 {\n        return 1.0;\n    }\n    x.a\n}\n",
+            ),
+            (
+                "fn f(y: f64) -> f64 {\n    let a: ::core::option::Option<T> = g();\n    let b: ::core::option::Option<T> = h();\n    if y == 0.0 || !a.is_some() || !b.is_some() {\n        return 1.0;\n    }\n    a.as_ref().expect(\"value is not undefined\").n + b.as_ref().expect(\"value is not undefined\").n\n}\n",
+                "fn f(y: f64) -> f64 {\n    let a: ::core::option::Option<T> = g();\n    let b: ::core::option::Option<T> = h();\n    let ::core::option::Option::Some(a) = &a else {\n        return 1.0;\n    };\n    let ::core::option::Option::Some(b) = &b else {\n        return 1.0;\n    };\n    if y == 0.0 {\n        return 1.0;\n    }\n    a.n + b.n\n}\n",
+            ),
+        ] {
+            assert_eq!(with_patterns(given), wanted);
+        }
+        // What runs code first stays first.
+        const CALLS: &str = "fn f(x: &::core::option::Option<T>) -> f64 {\n    if g() || !x.is_some() {\n        return 1.0;\n    }\n    x.as_ref().expect(\"value is not undefined\").a\n}\n";
+        assert_eq!(with_patterns(CALLS), CALLS);
     }
 
     #[test]

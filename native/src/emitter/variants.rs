@@ -84,11 +84,59 @@ impl<'m> Emitter<'m> {
         variant.fields.iter().filter(|name| **name != variants.tag)
     }
 
+    /// About how many bytes a value of the type takes in an object that holds it.
+    fn weight(&self, ty: Scalar) -> usize {
+        if let Some(held) = ty.defined() {
+            return self.weight(held) + 8;
+        }
+        if let Some((name, variants)) = self.enum_of(ty) {
+            return self
+                .variant_weights(&name, variants)
+                .into_iter()
+                .max()
+                .unwrap_or(0)
+                + 8;
+        }
+        if let Some(name) = ty.record_name() {
+            return self.records.get(name.as_str()).map_or(24, |fields| {
+                fields.iter().map(|(field, _)| self.weight(field.ty)).sum()
+            });
+        }
+        match ty {
+            Scalar::Bool => 1,
+            Scalar::F64 => 8,
+            _ if ty.class_name().is_some() => 8,
+            _ if ty.dict_value().is_some() || ty.map_value().is_some() => 120,
+            _ => 24,
+        }
+    }
+
+    fn variant_weights(&self, name: &str, variants: &Variants) -> Vec<usize> {
+        let held = |variant: &Variant| {
+            Self::held_fields(variants, variant)
+                .filter_map(|field| self.held_type(name, variant, field).ok())
+                .map(|ty| self.weight(ty))
+                .sum()
+        };
+        variants.members.iter().map(held).collect()
+    }
+
     pub(super) fn enum_definition(&self, name: &str, variants: &Variants) -> Result<String> {
-        let allowed = if repeats_a_word(name, variants) {
-            "#[allow(clippy::enum_variant_names)]\n"
+        let mut weights = self.variant_weights(name, variants);
+        weights.sort_unstable();
+        // (Clippy finds 200 bytes between the two largest too many. This is an estimate.)
+        let uneven = matches!(weights.as_slice(), [.., second, largest] if largest - second > 120);
+        let allowed: Vec<&str> = [
+            (repeats_a_word(name, variants), "clippy::enum_variant_names"),
+            (uneven, "clippy::large_enum_variant"),
+        ]
+        .into_iter()
+        .filter_map(|(found, lint)| found.then_some(lint))
+        .collect();
+        let allowed = if allowed.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("#[allow({})]\n", allowed.join(", "))
         };
         let mut text =
             format!("\n{allowed}#[derive(Clone, Debug, PartialEq)]\npub enum {name} {{\n");

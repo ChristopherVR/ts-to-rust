@@ -112,7 +112,7 @@ import { readsBack as readsBackAssigned } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
 import { createIdentityRequests } from './identity-keys.mjs';
-import { claimsKeys } from './key-claims.mjs';
+import { claimsKeys, keyOfWrittenList } from './key-claims.mjs';
 import { claimsClasses } from './class-claims.mjs';
 import { recordCycle } from './json-records.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
@@ -14085,6 +14085,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const chosen = names.map(name => name !== undefined && fields.find(field => field.name === name));
     let type = valueType(checker.getTypeAtLocation(node));
     if (!chosen.length || chosen.some(field => !field) || !type) return undefined;
+    // (`if (o[key] !== undefined) String(o[key])`: what takes a missing value is given what is there.)
+    if (handlesMissing(node) && !definedOf(type) && !nullishOf(type) && chosen.some(field => definedOf(field.type))) type = optionalOf(type);
     if (chosen.some(field => funcOf(definedOf(field.type) ?? field.type))) type = toFunc(type) ?? type;
     // A field of an object whose fields change is read under its lock (see `findSharedRecords`).
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
@@ -14118,7 +14120,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   let keysClaimed;
   function mayBeOtherKey(access, key) {
     return key.kind !== 'textliteral' && !ts.isStringLiteralLike(stripParens(access.argumentExpression))
-      && keyParameter(access.argumentExpression) === undefined && claimedKeys();
+      && keyParameter(access.argumentExpression) === undefined && claimedKeys()
+      && (claimedKeys() === 'lists' || !keyOfWrittenList(access.argumentExpression, checker));
   }
   function claimedKeys() {
     return keysClaimed ??= claimsKeys(program.getSourceFiles().filter(file => !file.isDeclarationFile), checker);

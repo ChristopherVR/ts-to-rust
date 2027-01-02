@@ -63703,8 +63703,55 @@ function claimsKeys(files, checker) {
     const target = checker.getTypeFromTypeNode(node.type), source = checker.getTypeAtLocation(node.expression);
     return names2(target) && (Boolean(source.flags & typescript_default.TypeFlags.Any) || !checker.isTypeAssignableTo(source, target));
   };
-  const visit = (node) => claims(node) || Boolean(typescript_default.forEachChild(node, visit));
-  return files.some(visit);
+  const unlocks = (node) => {
+    if (!(typescript_default.isAsExpression(node) || typescript_default.isTypeAssertionExpression(node))) return false;
+    let held = node.expression;
+    while (typescript_default.isParenthesizedExpression(held) || typescript_default.isAsExpression(held) || typescript_default.isTypeAssertionExpression(held)) held = held.expression;
+    const source = checker.getTypeAtLocation(held), target = checker.getTypeFromTypeNode(node.type);
+    const fixed = (type) => Boolean(type.target?.readonly) || type.symbol?.name === "ReadonlyArray";
+    const list = (type) => checker.isArrayType(type) || checker.isTupleType(type);
+    return list(source) && fixed(source) && names2(source) && !typescript_default.isConstTypeReference(node.type) && (Boolean(target.flags & typescript_default.TypeFlags.Any) || list(target) && !fixed(target));
+  };
+  const some = (test) => {
+    const visit = (node) => test(node) || Boolean(typescript_default.forEachChild(node, visit));
+    return files.some(visit);
+  };
+  return some(unlocks) ? "lists" : some(claims);
+}
+var EACH = /* @__PURE__ */ new Set(["forEach", "map", "flatMap", "filter", "some", "every", "find", "findIndex"]);
+function keyOfWrittenList(key, checker) {
+  const plain3 = (node) => {
+    while (typescript_default.isParenthesizedExpression(node) || typescript_default.isSatisfiesExpression(node)) node = node.expression;
+    return node;
+  };
+  key = plain3(key);
+  const symbol = typescript_default.isIdentifier(key) && checker.getSymbolAtLocation(key), declaration = symbol && symbol.valueDeclaration;
+  if (!declaration || !typescript_default.isIdentifier(declaration.name ?? declaration)) return false;
+  let list;
+  if (typescript_default.isVariableDeclaration(declaration) && declaration.parent.flags & typescript_default.NodeFlags.Const && typescript_default.isForOfStatement(declaration.parent.parent)) {
+    list = declaration.parent.parent.expression;
+  } else if (typescript_default.isParameter(declaration) && !declaration.dotDotDotToken && !declaration.initializer) {
+    const callback = declaration.parent, call = callback.parent;
+    if (!(typescript_default.isArrowFunction(callback) || typescript_default.isFunctionExpression(callback)) || callback.parameters[0] !== declaration || !typescript_default.isCallExpression(call) || call.arguments[0] !== callback || !typescript_default.isPropertyAccessExpression(call.expression) || !EACH.has(call.expression.name.text)) return false;
+    const assigned7 = (node) => typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && typescript_default.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind >= typescript_default.SyntaxKind.FirstAssignment && node.parent.operatorToken.kind <= typescript_default.SyntaxKind.LastAssignment || Boolean(typescript_default.forEachChild(node, assigned7));
+    if (assigned7(callback.body)) return false;
+    list = call.expression.expression;
+  }
+  if (!list) return false;
+  list = plain3(list);
+  if (typescript_default.isIdentifier(list)) {
+    let named3 = checker.getSymbolAtLocation(list);
+    if (named3 && named3.flags & typescript_default.SymbolFlags.Alias) named3 = checker.getAliasedSymbol(named3);
+    const made2 = named3?.valueDeclaration;
+    if (!made2 || !typescript_default.isVariableDeclaration(made2) || !(made2.parent.flags & typescript_default.NodeFlags.Const) || made2.type || !made2.initializer) return false;
+    list = plain3(made2.initializer);
+    if (!typescript_default.isAsExpression(list)) return false;
+  }
+  if (typescript_default.isAsExpression(list)) {
+    if (!typescript_default.isConstTypeReference(list.type)) return false;
+    list = plain3(list.expression);
+  }
+  return typescript_default.isArrayLiteralExpression(list) && list.elements.length > 0 && list.elements.every(typescript_default.isStringLiteralLike);
 }
 
 // src/specialize-keys.mjs
@@ -93139,6 +93186,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const chosen = names2.map((name2) => name2 !== void 0 && fields2.find((field) => field.name === name2));
     let type = valueType(checker.getTypeAtLocation(node));
     if (!chosen.length || chosen.some((field) => !field) || !type) return void 0;
+    if (handlesMissing(node) && !definedOf(type) && !nullishOf(type) && chosen.some((field) => definedOf(field.type))) type = optionalOf2(type);
     if (chosen.some((field) => funcOf(definedOf(field.type) ?? field.type))) type = toFunc(type) ?? type;
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
     if (shared && definedOf(input.type)) return void 0;
@@ -93172,7 +93220,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
   let keysClaimed;
   function mayBeOtherKey(access, key) {
-    return key.kind !== "textliteral" && !typescript_default.isStringLiteralLike(stripParens3(access.argumentExpression)) && keyParameter(access.argumentExpression) === void 0 && claimedKeys();
+    return key.kind !== "textliteral" && !typescript_default.isStringLiteralLike(stripParens3(access.argumentExpression)) && keyParameter(access.argumentExpression) === void 0 && claimedKeys() && (claimedKeys() === "lists" || !keyOfWrittenList(access.argumentExpression, checker));
   }
   function claimedKeys() {
     return keysClaimed ??= claimsKeys(program.getSourceFiles().filter((file) => !file.isDeclarationFile), checker);

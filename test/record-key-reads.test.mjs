@@ -52,3 +52,39 @@ function k(): "a" | "b" { calls++; return calls % 2 ? "a" : "b"; }
 function f(r: R): number { return r[k()]; }
 export function a(): string { const r: R = { a: 4, b: 7 }; return [f(r), f(r), f(r) + 1, calls].join(); }`, ['a']);
 });
+
+const WRITTEN_KEYS = `
+interface Style { bold?: boolean; size?: number; face?: string; id: number }
+const KEYS = ['size', 'bold', 'face'] as const;
+function inherit(own: Style, root: Style): Style {
+  const out = { ...own };
+  for (const key of KEYS) { delete out[key]; const value = root[key]; if (value !== undefined) Object.assign(out, { [key]: value }); }
+  return out;
+}
+function seen(s: Style): string[] { const out: string[] = []; KEYS.forEach(key => { if (s[key] !== undefined) out.push(key + String(s[key])); }); return out; }
+export function f(): string { return JSON.stringify(inherit({ id: 1, bold: true }, { id: 2, size: 3 })) + seen({ id: 1, face: 'q', size: 2 }).join(); }
+export function g(key: string): string { return String((JSON.parse('{"a":"b"}') as Record<string, string>)[key as 'a']); }
+`;
+
+test('a key from a list the program writes needs no test, whatever is claimed elsewhere', async t => {
+  await compareStrings(t, WRITTEN_KEYS, ['f']);
+  const space = workspace(t);
+  space.write('entry.ts', WRITTEN_KEYS);
+  const compiled = space.compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.doesNotMatch(space.read('generated.rs'), /a key outside those its type names/u);
+});
+
+test('a list of keys that an assertion made changeable is not taken at its word', t => {
+  const space = workspace(t);
+  space.write('entry.ts', `
+interface Style { bold?: boolean; size?: number; id: number }
+const KEYS = ['size', 'bold'] as const;
+export function f(): string { (KEYS as unknown as string[]).push('id'); const s: Style = { id: 7, size: 1 }; let out = ''; for (const key of KEYS) out += key + String(s[key]); return out; }
+`);
+  const compiled = space.compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const stopped = runRust(space.read('generated.rs'), dependencies(space), ['f']);
+  assert.notEqual(stopped.status, 0, stopped.stdout);
+  assert.match(stopped.stderr, /a key outside those its type names is unsupported/u);
+});

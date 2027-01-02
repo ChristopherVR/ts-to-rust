@@ -20,6 +20,8 @@ release workflow uses it as the GitHub release notes.
   are types. In `[{ next: [2] }, { next: [] }]` the empty array gets the type of the one beside it.
 - An array put in an object while another name for it is still read (`console.log(list, size(), JSON.stringify({ list }))`) no longer gives Rust that does not compile.
 - Elements that TypeScript says are there (`table[round]!`, `words[(i - 3) & 7]!`) are read as `table[round as usize]` wherever the index is a whole number.
+- A key from a list written in the program (`for (const key of ['size', 'bold'] as const)`) is no longer tested against the names of its type,
+  and a key such a list got through an assertion (`(KEYS as unknown as string[]).push('id')`) stops the program; it read as `undefined`.
 - Object types with keys that are no identifiers (`{ 'started-time': string; n: number }`) convert; their Rust field is `started_time`.
   `JSON.stringify` takes objects such as `Record<'up' | 'down', string[]>`.
 - An index signature with named properties of the same type (`{ [key: string]: number; total: number }`, also as an intersection) is a
