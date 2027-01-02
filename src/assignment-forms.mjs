@@ -4,7 +4,12 @@
 //   const t = a[0] = b[2] = f();            const t = f(); b[2] = t; a[0] = t;
 //   Object.assign(d, a, b);                 for (const [k, v] of Object.entries(a)) d[k] = v; ..., of dictionaries
 //   (groups[k] ||= []).push(v);             groups[k] ||= []; groups[k]!.push(v);
+//   a.key < b.key  (string | number)        typeof a.key === 'string' && typeof b.key === 'string'
+//                                             ? a.key < b.key : Number(a.key) < Number(b.key)
 //   ok<T>(v: T): Result<T, never>           ok<T>(v: T): { ok: true; value: T }, the members an object can have
+//   hooks[n] ?? (hooks[n] = [])            hooks[n] ??= []
+//   const list = hooks[n] ??= [];          hooks[n] ??= []; const list = hooks[n]!;
+//   seen.set(k, list = []);                 list = []; seen.set(k, list);
 //   { [Level.High]: 'h' }                   { 'HIGH': 'h' }, of an enum's member or another constant
 import ts from 'typescript';
 
@@ -127,6 +132,14 @@ export function dictionarySources(node, list, { checker, isLibrary }) {
   list.push({ start: at, end: node.end, text: lines.length === 1 || statementPlace(node) ? lines.join(' ') : `{ ${lines.join(' ')} }` });
 }
 
+// `[]`, `{}`, `new Map()` and `new Set()`.
+function isEmptyCollection(node) {
+  const value = strip(node);
+  return ts.isArrayLiteralExpression(value) && !value.elements.length
+    || ts.isObjectLiteralExpression(value) && !value.properties.length
+    || ts.isNewExpression(value) && ts.isIdentifier(value.expression) && ['Map', 'Set'].includes(value.expression.text) && !value.arguments?.length;
+}
+
 // `(groups[k] ||= []).push(v)` as a statement: the entry is given its value first, then used.
 export function filledEntries(node, list, { checker }) {
   const call = ts.isExpressionStatement(node) && strip(node.expression);
@@ -135,11 +148,7 @@ export function filledEntries(node, list, { checker }) {
   const given = strip(call.expression.expression);
   if (!ts.isBinaryExpression(given) || ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken].includes(given.operatorToken.kind)) return;
   const target = targetOf(given.left, checker);
-  const value = strip(given.right);
-  const fresh = ts.isArrayLiteralExpression(value) && !value.elements.length
-    || ts.isObjectLiteralExpression(value) && !value.properties.length
-    || ts.isNewExpression(value) && ts.isIdentifier(value.expression) && ['Map', 'Set'].includes(value.expression.text) && !value.arguments?.length;
-  if (!target || ts.isIdentifier(target.node) || !fresh) return;
+  if (!target || ts.isIdentifier(target.node) || !isEmptyCollection(given.right)) return;
   const place = target.node.getText();
   const text = `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ${place}!.${call.expression.name.text}`
     + `${node.getSourceFile().text.slice(call.expression.end, call.end)};`;
@@ -170,4 +179,68 @@ export function possibleMembers(node, list, { checker }) {
   const text = possible.map(part => checker.typeToString(part, node, ts.TypeFormatFlags.NoTruncation)).join(' | ');
   if (text.includes('import(')) return;
   list.push({ start: node.getStart(), end: node.end, text: possible.length > 1 && !ts.isTypeAliasDeclaration(node.parent) ? `(${text})` : text });
+}
+
+// `x < y` of values that are each a string or a number: two strings compare as text, and anything
+// else as numbers.
+export function mixedOrder(node, list, { checker }) {
+  if (!ts.isBinaryExpression(node) || ![K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken]
+    .includes(node.operatorToken.kind)) return;
+  const sides = [strip(node.left), strip(node.right)];
+  const plain = side => ts.isIdentifier(side) || side.kind === K.ThisKeyword || ts.isPropertyAccessExpression(side) && !side.questionDotToken
+    && !(symbolOf(side, checker)?.flags & ts.SymbolFlags.Accessor) && plain(strip(side.expression));
+  const kinds = sides.map(side => {
+    const type = checker.getTypeAtLocation(side);
+    const parts = type.isUnion() ? type.types : [type];
+    return { text: parts.some(part => part.flags & ts.TypeFlags.StringLike), number: parts.some(part => part.flags & ts.TypeFlags.NumberLike),
+      only: parts.every(part => part.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike)) };
+  });
+  if (!sides.every(plain) || !kinds.every(kind => kind.only) || !kinds.some(kind => kind.text && kind.number) || !kinds.every(kind => kind.text)) return;
+  const [left, right] = sides.map(side => side.getText());
+  const operator = node.operatorToken.getText();
+  const texts = [left, right].filter((_, index) => kinds[index].number).map(side => `typeof ${side} === 'string'`).join(' && ');
+  list.push({ start: node.getStart(), end: node.end,
+    text: `(${texts} ? ${left} ${operator} ${right} : Number(${left}) ${operator} Number(${right}))` });
+}
+
+// `hooks[n] ?? (hooks[n] = [])` is `hooks[n] ??= []`, and so with `||`.
+export function givenWhereMissing(node, list, { checker }) {
+  if (!ts.isBinaryExpression(node) || ![K.QuestionQuestionToken, K.BarBarToken].includes(node.operatorToken.kind)) return;
+  const given = strip(node.right);
+  if (!ts.isBinaryExpression(given) || given.operatorToken.kind !== K.EqualsToken) return;
+  const target = targetOf(given.left, checker);
+  if (!target || target.node.getText() !== strip(node.left).getText()) return;
+  list.push({ start: node.getStart(), end: node.end, text: `(${target.node.getText()} ${node.operatorToken.getText()}= ${given.right.getText()})` });
+}
+
+// `const list = hooks[n] ??= [];`: the entry is given its value first, then named.
+export function namedEntries(node, list, { checker }) {
+  if (!ts.isVariableStatement(node) || node.modifiers?.length || node.declarationList.declarations.length !== 1 || !statementPlace(node)
+      || !(node.declarationList.flags & ts.NodeFlags.BlockScoped) || ts.getCombinedNodeFlags(node.declarationList) & ts.NodeFlags.Using) return;
+  const { initializer } = node.declarationList.declarations[0];
+  const given = initializer && strip(initializer);
+  if (!given || !ts.isBinaryExpression(given) || ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken].includes(given.operatorToken.kind)
+      || !isEmptyCollection(given.right)) return;
+  const target = targetOf(given.left, checker);
+  if (!target || !ts.isElementAccessExpression(target.node)) return;
+  const place = target.node.getText();
+  list.push({ start: node.getStart(), end: node.getStart(), text: `${place} ${given.operatorToken.getText()} ${given.right.getText()}; ` });
+  list.push({ start: initializer.getStart(), end: initializer.end, text: `${place}!` });
+}
+
+// `seen.set(k, list = []);`: the variable is given the new list first, where nothing before it reads it.
+export function assignedArguments(node, list, { checker }) {
+  const call = ts.isExpressionStatement(node) && strip(node.expression);
+  if (!call || !ts.isCallExpression(call) || call.questionDotToken || !call.arguments.length) return;
+  const last = strip(call.arguments.at(-1));
+  if (!ts.isBinaryExpression(last) || last.operatorToken.kind !== K.EqualsToken || !ts.isIdentifier(strip(last.left)) || !isEmptyCollection(last.right)) return;
+  const name = strip(last.left), symbol = symbolOf(name, checker);
+  const before = [call.expression, ...call.arguments.slice(0, -1)].map(at => strip(at));
+  const reads = at => ts.isIdentifier(at) && symbolOf(at, checker) === symbol || Boolean(ts.forEachChild(at, child => reads(child) || undefined));
+  const callee = before[0];
+  if (!(ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) && !callee.questionDotToken && targetOf(callee.expression, checker))
+      || !before.slice(1).every(at => runsNothing(at) || targetOf(at, checker)) || before.some(reads)) return;
+  const text = `${name.text} = ${last.right.getText()}; ${node.getSourceFile().text.slice(call.getStart(), call.arguments.at(-1).getStart())}${name.text}`
+    + `${node.getSourceFile().text.slice(call.arguments.at(-1).end, call.end)};`;
+  list.push({ start: node.getStart(), end: node.end, text: statementPlace(node) ? text : `{ ${text} }` });
 }

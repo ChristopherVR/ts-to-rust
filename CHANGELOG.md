@@ -158,7 +158,11 @@ release workflow uses it as the GitHub release notes.
 - More everyday code converts: `(groups[key] ||= []).push(item)`, members of enums as keys of object literals,
   `Result<T, never>` and other types that leave out a case, `bigint` constants of a module (`const LIMIT = 2n ** 64n`), a
   `bigint` after text in `console.log`, printing a `Record<number, T>`, and printing an object before `existsSync(file)` or
-  another function of `node:fs`, `node:path`, `node:os`, `node:crypto` or `node:url` that is given text and numbers.
+  another function of `node:fs`, `node:path`, `node:os`, `node:crypto` or `node:url` that is given text and numbers; also
+  `default: { const rest: never = action; return rest; }`, `<` and `>` of values that are a string or a number, and a type guard in
+  `filter` or `find` that proves more of a record or a pair (`items.filter((e): e is Noted => e.note !== undefined)`),
+  `hooks[name] ?? (hooks[name] = [])` and `seen.set(key, list = [])`, and tables with a handler for each type of event
+  (`{ [K in Event['type']]: (e: Extract<Event, { type: K }>) => void }`).
 - Memory: an object that was only reached through another, such as in `yield this.child(0).label`, was kept for as long as
   the function waited, also where nothing else used it any more.
 - Code that an `import()` loads is no longer refused for what a method of another class with the same name does,

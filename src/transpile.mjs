@@ -3193,10 +3193,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   }
   // (`Pick<Scheduler, 'flush'>` of an interface is a record of its members, methods included, and
   // `Pick<typeof import('./layout.js'), 'adapt'>` one of a module's.)
+  // (Nor is one whose functions have types of their own, as a handler for each type of event.)
   function isFunctionTable(type, properties) {
     return Boolean(ts.getObjectFlags(type) & ts.ObjectFlags.Mapped) && !properties.every(property => property.declarations?.some(decl =>
       ts.isMethodSignature(decl) || ts.isPropertySignature(decl) || ts.isFunctionDeclaration(decl)
-        || ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent)));
+        || ts.isVariableDeclaration(decl) && ts.isVariableStatement(decl.parent.parent)))
+      && !(properties.length > 1 && properties.every(property => checker.getTypeOfSymbol(property).getCallSignatures().length === 1)
+        && new Set(properties.map(property => ownedType(checker.getTypeOfSymbol(property)))).size > 1);
   }
   // Marks a record and its fields as made of the declaration of `type`, whose comments they keep.
   function markDeclared(record, type) {
@@ -5486,6 +5489,50 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       { names: [], symbols: [], source: { type: value.type, ir: held } });
     const made = name ? { kind: 'bind', name, value: value.ir, then: literal } : literal;
     return optional ? { kind: 'some', value: made } : made;
+  }
+
+  // A record a type guard proved to be of a narrower type (`(e): e is Named => e.note !== undefined`):
+  // the same properties, those that are there read as defined. A pair of one type is an array of
+  // it. Undefined where the two are no such types.
+  function narrowedRecord(value, target, node) {
+    const srcFields = recordOf(value.type) && recordFields(value.type);
+    const list = elementOf(target) && !sharedCollectionOf(target) ? elementOf(target) : undefined;
+    const dstFields = list ? srcFields?.map(field => ({ name: field.name, type: list })) : recordOf(target) && recordFields(target);
+    if (!srcFields || !dstFields || recordOf(value.type) === recordOf(target) || Boolean(tupleOf(value.type)) !== Boolean(list || tupleOf(target))
+        || tupleOf(value.type) && srcFields.length !== dstFields.length
+        || [value.type, target].map(recordOf).some(name => name && (sharedRecords.has(name) || indexedRecords.has(name) || unionRecordNames.has(name)))) return undefined;
+    const name = '__tsr_rec' + chainCount++;
+    const held = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name };
+    const present = new Map();
+    const reads = dstFields.map(field => {
+      const match = srcFields.find(candidate => candidate.name === field.name);
+      if (!match || match.hidden || field.hidden) return undefined;
+      present.set(field.name, match);
+      const ir = recordRead(match, held);
+      if (match.type === field.type) return ir;
+      if (definedOf(match.type) === field.type) return { kind: 'unwrap', value: ir };
+      if (nullishOf(match.type) === field.type) return { kind: 'unwrap', value: { kind: 'nullish', op: 'flatten', value: ir } };
+      if (nullishOf(match.type) && definedOf(field.type) === nullishOf(match.type)) return { kind: 'nullish', op: 'flatten', value: ir };
+      const inner = definedOf(match.type) ?? match.type;
+      if (unionOf(inner) && [definedOf(field.type) ?? field.type].flatMap(type => unionOf(type) ?? [type]).every(member => unionOf(inner).includes(member))) {
+        return unionNarrowed({ type: match.type, ir }, field.type, node);
+      }
+      return undefined;
+    });
+    if (reads.some(read => !read) || !list && srcFields.some(field => !field.hidden && !present.has(field.name))) return undefined;
+    let made;
+    if (list) made = { kind: 'arrayliteral', type: target, items: reads };
+    else {
+      if (!tupleOf(target)) {
+        orderFacts(recordOf(target)).includes.add(recordOf(value.type));
+        for (const field of dstFields) {
+          if (mayBeUndefined(field.type)) notePresence(presenceKey(target, field.name), copiedPresence(value.type, present.get(field.name)));
+        }
+      }
+      noteFlow(value.type, target, node);
+      made = recordLiteral(target, reads, key => ownField(value.type, present.get(key), held), { names: [], symbols: [], source: { type: value.type, ir: held } });
+    }
+    return held === value.ir ? made : { kind: 'bind', name, value: value.ir, then: made };
   }
 
   // A property's value as the hidden field that carries it.
@@ -17802,6 +17849,19 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         return { type: callType, ir: { kind: 'arraycallback', op: 'map', input: ir,
           callback: { element: name, type: elementOf(callType), body: [{ kind: 'return', value: kept }] } } };
       }
+    }
+    // A predicate that proves more of the records it keeps (`(e): e is Named => e.name !== undefined`).
+    if (!typedMap && (op === 'filter' && callType !== arrayOf(element) || (op === 'find' || op === 'findlast') && callType !== optionalOf(element))
+        && recordOf(element) && !bindings.length && callType) {
+      const name = '__tsr_guarded' + forOfEntries++;
+      const wanted = op === 'filter' ? elementOf(callType) : definedOf(callType);
+      const kept = wanted && narrowedRecord({ type: element, ir: { kind: 'variable', name } }, wanted, node);
+      if (kept) {
+        return { type: callType, ir: op === 'filter' ? { kind: 'arraycallback', op: 'map', input: ir,
+          callback: { element: name, type: wanted, body: [{ kind: 'return', value: kept }] } }
+          : { kind: 'optionalchain', input: ir, name, then: { kind: 'some', value: kept } } };
+      }
+      if (wanted && recordOf(wanted)) fail(node, `the elements ${op} keeps have a narrower type than those of the array; give the array that type, or make them with map`);
     }
     const mapped = typedMap ? { kind: 'typednew', type: typedMap, source: ir } : ir;
     return { type: typedMap ?? callType, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), mapped) };
@@ -30926,6 +30986,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (!node.expression) {
         if (!definedOf(result)) fail(node, 'expected a return value');
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
+      }
+      // `default: { const rest: never = action; return rest; }`: only a value outside its type gets here.
+      const nothing = stripAssertions(node.expression);
+      if (ts.isIdentifier(nothing) && result !== 'never' && typeAt(nothing).flags & ts.TypeFlags.Never && result !== valueType(typeAt(nothing))) {
+        return [{ kind: 'unreachable', message: `${nothing.text} holds a value outside its type, never (Node.js returns it)` }];
       }
       const projected = promises.getterReturn(node, locals, result);
       if (projected) return projected;

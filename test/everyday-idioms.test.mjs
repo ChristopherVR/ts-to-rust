@@ -67,3 +67,91 @@ test('bigints are constants of a module and follow text in the console', t => {
     const show = (text: string): void => console.log(text, a); show('x'); show('%d!'); show('%s!');
   `);
 });
+
+test('a default that only a value outside its type reaches gives that value back', t => {
+  script(t, `
+    type Action = { type: 'start' } | { type: 'finish'; result: number } | { type: 'reset' };
+    interface State { name: string; results: readonly number[] } const initial: State = { name: 'idle', results: [] };
+    function reduce(s: State = initial, a: Action): State {
+      switch (a.type) {
+        case 'start': return { ...s, name: 'busy' };
+        case 'finish': return { name: 'done', results: [...s.results, a.result] };
+        case 'reset': return initial;
+        default: { const rest: never = a; return rest; }
+      }
+    }
+    const actions: Action[] = [{ type: 'start' }, { type: 'finish', result: 3 }];
+    console.log(actions.reduce(reduce, initial), reduce(undefined, { type: 'reset' }) === initial);
+  `);
+});
+
+test('strings and numbers are put in order as JavaScript compares them', t => {
+  script(t, `
+    type Value = string | number; interface Row { key: Value; n: number }
+    const rows: Row[] = [{ key: 'b', n: 1 }, { key: 10, n: 2 }, { key: 'a', n: 3 }, { key: 9, n: 4 }, { key: '5', n: 5 }];
+    const out: string[] = [];
+    for (const a of rows) for (const b of rows) { if (a.key < b.key) out.push(a.n + '<' + b.n); if (a.key >= b.key) out.push(a.n + '>=' + b.n); }
+    console.log(out.join());
+    const sortBy = <T>(xs: T[], ...fs: ((x: T) => Value)[]): T[] => [...xs].sort((a, b) => {
+      for (const f of fs) { const x = f(a), y = f(b); if (x < y) return -1; if (x > y) return 1; } return 0;
+    });
+    console.log(sortBy(rows, r => r.n % 2, r => -r.n).map(r => r.n));
+  `);
+});
+
+test('filter and find keep what a type guard proves of records and pairs', t => {
+  const rust = script(t, `
+    interface Item { id: number; note?: string } interface Noted extends Item { note: string }
+    const isNoted = (e: Item): e is Noted => e.note !== undefined;
+    function notes(items: readonly Item[]): string { return items.filter(isNoted).map(b => b.note.toUpperCase() + b.id).join(); }
+    function last(items: readonly Item[]): Noted | undefined { return items.find(isNoted); }
+    console.log(notes([{ id: 1 }, { id: 2, note: 'q' }]), last([{ id: 1, note: 'z' }, { id: 3 }]), last([]));
+    const pairs = Object.entries({ a: 1, b: undefined } as Record<string, number | undefined>).filter((p): p is [string, number] => p[1] !== undefined);
+    console.log(pairs.map(([k, v]) => k + v.toFixed(1)));
+    const texts: (readonly [string, string | null])[] = [['x', null], ['y', 'q']];
+    const full = texts.filter((e): e is readonly [string, string] => e[1] !== null); console.log(full.map(e => e.join(':')), full.length);
+  `);
+  assert.doesNotMatch(rust, /Vec<::core::primitive::u16>/u);
+});
+
+test('a list is printed before a value a getter gives', t => {
+  script(t, `
+    class Signal {
+      #value: number; #listeners = new Set<(n: number) => void>(); constructor(v: number) { this.#value = v; }
+      get value(): number { return this.#value; }
+      set value(v: number) { if (v === this.#value) return; this.#value = v; for (const l of this.#listeners) l(v); }
+      subscribe(l: (n: number) => void): () => void { this.#listeners.add(l); l(this.#value); return () => { this.#listeners.delete(l); }; }
+    }
+    const signal = new Signal(1); const seen: number[] = []; const off = signal.subscribe(n => seen.push(n));
+    signal.value++; signal.value += 3; off(); signal.value = 0; console.log(seen, signal.value);
+  `);
+});
+
+test('a handler for each type of event takes events of that type', t => {
+  script(t, `
+    type Event1 = { t: 'key'; code: string } | { t: 'click'; x: number; y: number };
+    const handlers: { [K in Event1['t']]: (e: Extract<Event1, { t: K }>) => string } = { key: e => 'key ' + e.code, click: ({ x, y }) => \`click \${x},\${y}\` };
+    const run = (e: Event1): string => e.t === 'key' ? handlers.key(e) : handlers.click(e);
+    console.log(run({ t: 'key', code: 'A' }), run({ t: 'click', x: 1, y: 2 }));
+    const names: { [K in 'a' | 'b']: (s: string) => string } = { a: s => 'k' + s, b: s => 'n' + s };
+    const pick = (k: 'a' | 'b'): string => names[k](k); console.log(pick('a'), pick('b'));
+  `);
+});
+
+test('what is missing is made where it is first asked for', t => {
+  script(t, `
+    const hooks: Record<string, number[]> = {};
+    function add(n: string, v: number): number[] { const list = hooks[n] ?? (hooks[n] = []); list.push(v); return list; }
+    add('a', 1); console.log(add('a', 2), hooks);
+    const lines = new Map<string, string[]>();
+    const at = (k: string): string[] => { let list = lines.get(k); if (!list) lines.set(k, list = []); return list; };
+    at('x').push('1'); at('x').push('2'); console.log(lines);
+    let cached: number | undefined; const once = (): number => cached ?? (cached = Math.sqrt(16)); console.log(once(), once(), cached);
+    class Hooks {
+      private all: Record<string, Array<(s: string) => string>> = {};
+      on(n: string, f: (s: string) => string): void { const list = this.all[n] ||= []; list.push(f); }
+      run(n: string, s: string): string { return (this.all[n] ?? []).reduce((v, f) => f(v), s); }
+    }
+    const h = new Hooks(); h.on('t', s => s + '!'); h.on('t', s => s.toUpperCase()); console.log(h.run('t', 'x'), h.run('q', 'y'));
+  `);
+});
